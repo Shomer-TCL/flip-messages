@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="text_primary">#DE12325A</color>
+    <color name="bubble_other">#142A4A70</color>
+
+    <color name="accent_blue">#1565C0</color>
+    <color name="accent_teal">#1B998B</color>
+    <color name="accent_green">#2E7D32</color>
+    <color name="accent_orange">#E65100</color>
+    <color name="accent_red">#C62828</color>
+    <color name="accent_purple">#6A1B9A</color>
+    <color name="accent_pink">#AD1457</color>
+    <color name="accent_gray">#546E7A</color>
+    <color name="divider">#382A4A70</color>
+    <color name="compose_pill">#0D12325A</color>
+    <color name="focus_fill">#2E12325A</color>
+    <color name="ic_launcher_background">#12325A</color>
+    <color name="window_background_app">#D9E6F2</color>
+    <color name="surface_app">#FFFFFF</color>
+    <color name="surface_variant_app">#EDF4FA</color>
+</resources>

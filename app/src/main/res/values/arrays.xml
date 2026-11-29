@@ -1,0 +1,341 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="thumb_entries">
+        <item>Small</item>
+        <item>Medium</item>
+        <item>Large</item>
+    </string-array>
+    <string-array name="thumb_values">
+        <item>110</item>
+        <item>160</item>
+        <item>220</item>
+    </string-array>
+
+    <string-array name="notif_clear_entries">
+        <item>Opening app</item>
+        <item>Opening conversation</item>
+    </string-array>
+    <string-array name="notif_clear_values">
+        <item>app</item>
+        <item>conversation</item>
+    </string-array>
+
+    <string-array name="mms_profile_entries">
+        <item>Off</item>
+        <item>Carrier app (Verizon SIMs)</item>
+        <item>Android default</item>
+        <item>Samsung Galaxy</item>
+        <item>Custom\u2026</item>
+    </string-array>
+    <string-array name="mms_profile_values">
+        <item>off</item>
+        <item>carrier</item>
+        <item>aosp</item>
+        <item>samsung</item>
+        <item>custom</item>
+    </string-array>
+
+    <string-array name="theme_entries">
+        <item>Follow system</item>
+        <item>Light</item>
+        <item>Dark</item>
+    </string-array>
+    <string-array name="theme_values">
+        <item>system</item>
+        <item>light</item>
+        <item>dark</item>
+    </string-array>
+
+    <string-array name="accent_entries">
+        <item>System (Material You, Android 12+)</item>
+        <item>Blue</item>
+        <item>Teal</item>
+        <item>Green</item>
+        <item>Orange</item>
+        <item>Red</item>
+        <item>Purple</item>
+        <item>Pink</item>
+        <item>Gray</item>
+    </string-array>
+    <string-array name="accent_values">
+        <item>system</item>
+        <item>blue</item>
+        <item>teal</item>
+        <item>green</item>
+        <item>orange</item>
+        <item>red</item>
+        <item>purple</item>
+        <item>pink</item>
+        <item>gray</item>
+    </string-array>
+
+    <string-array name="style_entries">
+        <item>Bubbles</item>
+        <item>Accent bar (full width)</item>
+        <item>Plain (indent only)</item>
+            <item>Square</item>
+    </string-array>
+    <string-array name="style_values">
+        <item>bubble</item>
+        <item>accentbar</item>
+        <item>plain</item>
+            <item>square</item>
+    </string-array>
+
+    <string-array name="msg_size_entries">
+        <item>Micro (9)</item>
+        <item>Tiny (10)</item>
+        <item>Extra small (12)</item>
+        <item>Small (13)</item>
+        <item>Medium small (14)</item>
+        <item>Normal (16)</item>
+        <item>Medium large (18)</item>
+        <item>Large (20)</item>
+        <item>Extra large (23)</item>
+        <item>Huge (26)</item>
+        <item>Giant (30)</item>
+    </string-array>
+    <string-array name="msg_size_values">
+        <item>9</item>
+        <item>10</item>
+        <item>12</item>
+        <item>13</item>
+        <item>14</item>
+        <item>16</item>
+        <item>18</item>
+        <item>20</item>
+        <item>23</item>
+        <item>26</item>
+        <item>30</item>
+    </string-array>
+
+    <string-array name="time_size_entries">
+        <item>Micro (7)</item>
+        <item>Mini (8)</item>
+        <item>Tiny (9)</item>
+        <item>Extra small (10)</item>
+        <item>Small (11)</item>
+        <item>Medium (12)</item>
+        <item>Normal (13)</item>
+        <item>Large (15)</item>
+        <item>Extra large (17)</item>
+    </string-array>
+    <string-array name="time_size_values">
+        <item>7</item>
+        <item>8</item>
+        <item>9</item>
+        <item>10</item>
+        <item>11</item>
+        <item>12</item>
+        <item>13</item>
+        <item>15</item>
+        <item>17</item>
+    </string-array>
+
+    <string-array name="density_entries">
+        <item>Compact</item>
+        <item>Comfortable</item>
+        <item>Spacious</item>
+    </string-array>
+    <string-array name="density_values">
+        <item>compact</item>
+        <item>comfortable</item>
+        <item>spacious</item>
+    </string-array>
+
+    <string-array name="scale_entries">
+        <item>50%</item>
+        <item>55%</item>
+        <item>60%</item>
+        <item>65%</item>
+        <item>70%</item>
+        <item>75%</item>
+        <item>80%</item>
+        <item>85%</item>
+        <item>90%</item>
+        <item>100%</item>
+        <item>110%</item>
+        <item>115%</item>
+        <item>130%</item>
+        <item>150%</item>
+    </string-array>
+    <string-array name="scale_values">
+        <item>0.5</item>
+        <item>0.55</item>
+        <item>0.6</item>
+        <item>0.65</item>
+        <item>0.7</item>
+        <item>0.75</item>
+        <item>0.8</item>
+        <item>0.85</item>
+        <item>0.9</item>
+        <item>1.0</item>
+        <item>1.1</item>
+        <item>1.15</item>
+        <item>1.3</item>
+        <item>1.5</item>
+    </string-array>
+
+    <string-array name="stroke_entries">
+        <item>Thin (1)</item>
+        <item>Normal (2)</item>
+        <item>Thick (3)</item>
+        <item>Extra thick (5)</item>
+    </string-array>
+    <string-array name="stroke_values">
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>5</item>
+    </string-array>
+
+    <string-array name="direction_entries">
+        <item>Automatic (by language)</item>
+        <item>Left to right</item>
+        <item>Right to left</item>
+    </string-array>
+    <string-array name="direction_values">
+        <item>auto</item>
+        <item>ltr</item>
+        <item>rtl</item>
+    </string-array>
+
+    <string-array name="group_mode_entries">
+        <item>Broadcast (separate SMS)</item>
+        <item>Group MMS (shared thread)</item>
+    </string-array>
+    <string-array name="group_mode_values">
+        <item>broadcast</item>
+        <item>group_mms</item>
+    </string-array>
+
+    <string-array name="link_entries">
+        <item>Open automatically</item>
+        <item>Ask first</item>
+        <item>Never open (copy only)</item>
+    </string-array>
+    <string-array name="link_values">
+        <item>auto</item>
+        <item>ask</item>
+        <item>never</item>
+    </string-array>
+
+    <string-array name="compose_lines_entries">
+        <item>2 lines</item>
+        <item>3 lines</item>
+        <item>4 lines</item>
+        <item>5 lines</item>
+        <item>6 lines</item>
+    </string-array>
+    <string-array name="compose_lines_values">
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+        <item>5</item>
+        <item>6</item>
+    </string-array>
+
+    <string-array name="bin_entries">
+        <item>After 7 days</item>
+        <item>After 30 days</item>
+        <item>After 90 days</item>
+        <item>Never (manual only)</item>
+    </string-array>
+    <string-array name="bin_values">
+        <item>7</item>
+        <item>30</item>
+        <item>90</item>
+        <item>0</item>
+    </string-array>
+
+    <string-array name="softkey_entries">
+        <item>Auto detect</item>
+        <item>Always show</item>
+        <item>Never show</item>
+        <item>Touch screen phone</item>
+    </string-array>
+    <string-array name="softkey_values">
+        <item>auto</item>
+        <item>always</item>
+        <item>never</item>
+        <item>touch</item>
+    </string-array>
+
+    <string-array name="vibrate_entries">
+        <item>@string/vibrate_always</item>
+        <item>@string/vibrate_only_mode</item>
+        <item>@string/vibrate_never</item>
+    </string-array>
+    <string-array name="vibrate_values">
+        <item>always</item>
+        <item>vibrate_only</item>
+        <item>never</item>
+    </string-array>
+
+    <string-array name="notif_mode_entries">
+        <item>@string/notif_mode_single</item>
+        <item>@string/notif_mode_per_convo</item>
+    </string-array>
+    <string-array name="notif_mode_values">
+        <item>single</item>
+        <item>per_convo</item>
+    </string-array>
+    <string-array name="voice_format_entries">
+        <item>M4A / AAC (modern phones)</item>
+        <item>3GP / AMR</item>
+        <item>AMR (legacy)</item>
+    </string-array>
+    <string-array name="voice_format_values">
+        <item>m4a</item>
+        <item>3gp</item>
+        <item>amr</item>
+    </string-array>
+    <string-array name="image_compress_entries">
+        <item>Original — no shrinking</item>
+        <item>Large — fit the carrier limit</item>
+        <item>Medium — about half the carrier limit</item>
+        <item>Small — about a quarter of the carrier limit</item>
+    </string-array>
+    <string-array name="image_compress_values">
+        <item>original</item>
+        <item>large</item>
+        <item>medium</item>
+        <item>small</item>
+    </string-array>
+    <!-- Auto-reply -->
+    <string-array name="ar_mode_entries">
+        <item>@string/ar_mode_everyone</item>
+        <item>@string/ar_mode_whitelist</item>
+        <item>@string/ar_mode_blacklist</item>
+    </string-array>
+    <string-array name="ar_mode_values">
+        <item>always</item>
+        <item>whitelist</item>
+        <item>blacklist</item>
+    </string-array>
+    <string-array name="ar_freq_entries">
+        <item>@string/ar_freq_once</item>
+        <item>@string/ar_freq_interval</item>
+        <item>@string/ar_freq_every</item>
+    </string-array>
+    <string-array name="ar_freq_values">
+        <item>once_conversation</item>
+        <item>interval</item>
+        <item>every</item>
+    </string-array>
+    <string-array name="ar_unit_entries">
+        <item>Minutes</item>
+        <item>Hours</item>
+        <item>Days</item>
+        <item>Weeks</item>
+        <item>Months</item>
+    </string-array>
+    <string-array name="ar_unit_values">
+        <item>minutes</item>
+        <item>hours</item>
+        <item>days</item>
+        <item>weeks</item>
+        <item>months</item>
+    </string-array>
+
+</resources>

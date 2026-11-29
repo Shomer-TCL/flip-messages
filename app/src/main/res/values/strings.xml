@@ -1,0 +1,679 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Flip Messages</string>
+
+    <!-- gate / first run -->
+    <string name="gate_message">Flip Messages needs to be your default messaging app to send and receive SMS and MMS.</string>
+    <string name="gate_button">Set as default SMS app</string>
+    <string name="import_title">Importing messages</string>
+    <string name="import_running">Copying your existing messages into Flip Messages. This runs once.</string>
+    <string name="battery_title">Reliable notifications</string>
+    <string name="battery_message">To make sure new messages alert you instantly, allow Flip Messages to ignore battery optimizations.</string>
+    <string name="allow">Allow</string>
+    <string name="later">Later</string>
+
+    <!-- softkeys -->
+    <string name="softkey_options">Options</string>
+    <string name="softkey_open">Open</string>
+    <string name="softkey_compose">Compose</string>
+    <string name="softkey_attach">Attach</string>
+    <string name="softkey_send">Send</string>
+    <string name="softkey_select">Select</string>
+
+    <!-- main -->
+    <string name="no_conversations">No conversations yet</string>
+    <string name="menu_search">Search</string>
+    <string name="menu_archived">Archived</string>
+    <string name="menu_sort">Sort</string>
+    <string name="menu_filter">Filter</string>
+    <string name="menu_mark_all_read">Mark all read</string>
+    <string name="menu_settings">Settings</string>
+    <string name="sort_recent">Most recent</string>
+    <string name="sort_unread">Unread first</string>
+    <string name="sort_alpha">Alphabetical</string>
+    <string name="sort_oldest">Oldest first</string>
+    <string name="filter_all">All</string>
+    <string name="filter_unread">Unread</string>
+    <string name="filter_unknown">Unknown senders</string>
+    <string name="filter_groups">Groups</string>
+    <string name="no_archived">No archived conversations</string>
+    <string name="you_prefix">You:</string>
+    <string name="draft_prefix">Draft:</string>
+
+    <!-- conversation options -->
+    <string name="open">Open</string>
+    <string name="call_contact">Call %1$s</string>
+    <string name="pin">Pin</string>
+    <string name="unpin">Unpin</string>
+    <string name="archive">Archive</string>
+    <string name="block_and_menu">Notifications</string>
+    <string name="customize_menu">Customize</string>
+    <string name="subtitle_broadcast">Broadcast</string>
+    <string name="subtitle_group">Group message</string>
+    <string name="loading_more">Loading\u2026</string>
+    <string name="zoom">Zoom</string>
+    <string name="zoom_out_label">*</string>
+    <string name="zoom_in_label">#</string>
+    <string name="action_reply">Reply</string>
+    <string name="attach_menu_gallery">From gallery</string>
+    <string name="attach_menu_emoji">Emoji</string>
+    <string name="tone_pick_system">System sounds</string>
+    <string name="tone_pick_file">Choose a file\u2026</string>
+    <string name="status_retrying">Retrying\u2026</string>
+    <string name="status_compressing">Compressing\u2026</string>
+    <string name="video_too_long">Video is too long for MMS (about %1$d seconds max)</string>
+    <string name="cut_video_title">Cut video to fit?</string>
+    <string name="cut_video_msg">This video is %1$d seconds; about %2$d seconds fit this carrier\u2019s MMS limit. Cut a %2$d-second piece \u2014 type the starting second below.</string>
+    <string name="cut_start_hint">Start at (seconds)</string>
+    <string name="cut_and_send">Cut &amp; send</string>
+    <string name="cut_failed">Couldn\u2019t cut the video</string>
+    <string name="filter_active">Filtered: %1$s \u2715 </string>
+    <string name="save_all_attachments">Save all attachments</string>
+    <string name="retry_on_service">Retry when service returns</string>
+    <string name="retry_on_service_armed">Will retry when service is back</string>
+    <string name="detail_sent_at">Sent (sender\u2019s time)</string>
+    <string name="pref_save_to_sd">Save to SD card</string>
+    <string name="pref_save_to_sd_summary">Saved attachments go to the SD card. When no SD card is present they go to phone storage</string>
+    <string name="pref_save_to_sd_none">No SD card detected</string>
+    <string name="saved_to_sd">SD card (%1$s)</string>
+    <string name="pref_send_on_left">Send on the left</string>
+    <string name="pref_send_on_left_summary">Left softkey sends. With the softkey bar off, the Send and + buttons sit to the left of the message box, reachable with the left arrow. For keyboards that use the right arrow as Space</string>
+    <string name="pref_t9_match">Number keys find names</string>
+    <string name="pref_t9_match_summary">When adding recipients, typed digits also match names by their keypad letters — 2 finds A, B, or C; 3 finds D, E, or F, and so on</string>
+    <string name="block_number_warning">Block this number? You won\u2019t receive any messages or calls in this app from them while blocked.</string>
+    <string name="unarchive">Unarchive</string>
+    <string name="mute">Mute (silent notifications)</string>
+    <string name="unmute">Unmute</string>
+    <string name="block_notifications">Block notifications</string>
+    <string name="unblock_notifications">Allow notifications</string>
+    <string name="hide_conversation">Hide conversation</string>
+    <string name="hide_confirm">Hide this conversation? It will keep receiving messages silently. Find it under Settings, Hidden conversations.</string>
+    <string name="hide">Hide</string>
+    <string name="unhide">Unhide</string>
+    <string name="mark_read">Mark read</string>
+    <string name="mark_unread">Mark unread</string>
+    <string name="block_number">Block number</string>
+    <string name="number_blocked">Number blocked</string>
+    <string name="unblock_number">Unblock number</string>
+    <string name="number_unblocked">Number unblocked</string>
+    <string name="number_blocked_local">Number blocked in this app (the system block list refused)</string>
+    <string name="delete_thread">Delete conversation</string>
+    <string name="delete_thread_confirm">Delete all messages with %1$s? They move to the recycle bin.</string>
+    <string name="delete_thread_locked">This conversation has %1$d locked messages. Delete those too?</string>
+    <string name="delete_all">Delete all</string>
+    <string name="keep_locked">Keep locked</string>
+
+    <!-- thread -->
+    <string name="no_messages">No messages</string>
+    <string name="compose_hint">Message</string>
+    <string name="draft_continues">… draft continues below</string>
+    <string name="back">Back</string>
+    <string name="overflow_glyph" translatable="false">\u22EE</string>
+    <string name="group_send_mode">Group send mode</string>
+    <string name="mode_broadcast">Broadcast (separate SMS, replies come one-to-one)</string>
+    <string name="mode_group_mms">Group MMS (shared thread, replies to all)</string>
+    <string name="switched_broadcast">Switched to broadcast for future messages</string>
+    <string name="carrier_rejected_note">\u2014 carrier rejected this message (spam policy) \u2014</string>
+    <string name="switched_group_mms">Switched to group MMS for future messages</string>
+    <string name="schedule_send">Schedule</string>
+    <string name="schedule_needs_text">Type the message first, then choose Schedule</string>
+    <string name="schedule_in_past">That time is in the past</string>
+    <string name="scheduled_for">Scheduled for %1$s</string>
+    <string name="send_now">Send now</string>
+    <string name="cancel_schedule">Cancel scheduled send</string>
+    <string name="view_media">View media</string>
+
+    <!-- message actions -->
+    <string name="message_options">Message options</string>
+    <string name="retry">Retry</string>
+    <string name="resend">Resend</string>
+    <string name="cancel_sending">Cancel sending</string>
+    <string name="forward">Forward</string>
+    <string name="forward_to">Forward to</string>
+    <string name="forwarded">Forwarded</string>
+    <string name="save_attachment">Save attachment</string>
+    <string name="lock">Lock</string>
+    <string name="unlock">Unlock</string>
+    <string name="details">Details</string>
+    <string name="delete">Delete</string>
+    <string name="delete_message_confirm">Delete this message? It moves to the recycle bin.</string>
+    <string name="delete_locked_confirm">This message is locked. Delete it anyway? It moves to the recycle bin and loses its lock.</string>
+    <string name="detail_type">Type</string>
+    <string name="detail_from">From</string>
+    <string name="detail_to">To</string>
+    <string name="detail_date">Date</string>
+    <string name="detail_status">Status</string>
+    <string name="detail_locked">Locked</string>
+
+    <!-- statuses -->
+    <string name="status_sending">Sending…</string>
+    <string name="status_sent">Sent</string>
+    <string name="status_delivered">Delivered</string>
+    <string name="status_failed">Failed</string>
+    <string name="status_canceled">Canceled</string>
+    <string name="status_scheduled">Scheduled</string>
+
+    <!-- attachments -->
+    <string name="snippet_attachment">Attachment</string>
+    <string name="attach_vcard">Contact card</string>
+    <string name="attach_file">[File: %1$s]</string>
+    <string name="more_attachments">%1$d attachments</string>
+    <string name="attachments_title">Attachments</string>
+    <string name="attach_kind_image">Picture %1$d</string>
+    <string name="attach_kind_video">Video %1$d</string>
+    <string name="attach_kind_audio">Audio %1$d</string>
+    <string name="attach_kind_file">File %1$d</string>
+    <string name="attach_contact">Contact</string>
+    <string name="attach_contact_named">Contact: %1$s</string>
+    <string name="mms_downloading">Downloading\u2026</string>
+    <string name="mms_download_unavailable">Download link unavailable</string>
+    <string name="open_in_contacts">Open in Contacts</string>
+    <string name="save">Save</string>
+    <string name="play">Play</string>
+    <string name="media_counter">%1$d / %2$d</string>
+    <string name="saved_to_downloads">Saved to Downloads/FlipMessages</string>
+    <string name="save_failed">Could not save</string>
+
+    <!-- elements -->
+    <string name="elements_title">In this message</string>
+    <string name="el_phone">Number: %1$s</string>
+    <string name="el_email">Email: %1$s</string>
+    <string name="el_link">Link: %1$s</string>
+    <string name="el_address">Address: %1$s</string>
+    <string name="act_call">Call</string>
+    <string name="act_message">Send message</string>
+    <string name="act_copy">Copy</string>
+    <string name="act_email">Send email</string>
+    <string name="act_open_link">Open link</string>
+    <string name="act_open_maps">Open in maps</string>
+    <string name="open_link_confirm">Open %1$s in the browser?</string>
+    <string name="copied">Copied</string>
+
+    <!-- compose (new message) -->
+    <string name="new_message">New message</string>
+    <string name="recipient_hint">Name or number</string>
+    <string name="add">Add</string>
+    <string name="no_recipients">No recipients yet</string>
+    <string name="remove_recipient">Remove recipient</string>
+
+    <!-- search -->
+    <string name="no_results">No results</string>
+
+    <!-- notifications -->
+    <string name="channel_messages">Messages</string>
+    <string name="action_mark_read">Mark read</string>
+
+    <!-- settings -->
+    <string name="settings_appearance">Appearance</string>
+    <string name="pref_theme">Theme</string>
+    <string name="pref_accent">Accent color</string>
+    <string name="pref_message_style">Message style</string>
+    <string name="pref_msg_text_size">Message text size</string>
+    <string name="pref_time_text_size">Timestamp size</string>
+    <string name="pref_list_density">List density</string>
+    <string name="pref_ui_scale">Overall text scale</string>
+    <string name="pref_focus_stroke">Focus outline thickness</string>
+    <string name="pref_layout_direction">Layout direction</string>
+    <string name="pref_default_group_mode">Default for new groups</string>
+    <string name="pref_compose_max_lines">Compose box max lines</string>
+    <string name="pref_bin_retention">Recycle bin auto-empty</string>
+    <string name="pref_softkey_mode">Softkey bar</string>
+    <string name="open_softkey_config">Softkey key capture</string>
+    <string name="open_keywords_pref">Blocked keywords</string>
+    <string name="open_blocked_pref">Blocked messages</string>
+    <string name="open_bin_pref">Recycle bin</string>
+    <string name="open_hidden_pref">Hidden conversations</string>
+    <string name="resync_pref">Re-sync with system messages</string>
+    <string name="resync_started">Sync started</string>
+    <string name="refresh_contacts_pref">Refresh contact names</string>
+    <string name="contacts_refreshing">Refreshing contact names</string>
+
+    <!-- keywords -->
+    <string name="keywords_title">Blocked keywords</string>
+    <string name="add_keyword">Add keyword</string>
+    <string name="remove_keyword_confirm">Remove keyword \"%1$s\"?</string>
+    <string name="remove">Remove</string>
+
+    <!-- recycle bin -->
+    <string name="bin_title">Recycle bin</string>
+    <string name="deleted_on">Deleted %1$s</string>
+    <string name="restore">Restore</string>
+    <string name="delete_forever">Delete forever</string>
+    <string name="empty_bin">Empty bin</string>
+    <string name="empty_bin_confirm">Permanently delete %1$d messages?</string>
+
+    <!-- hidden -->
+    <string name="hidden_title">Hidden conversations</string>
+
+    <!-- blocked messages -->
+    <string name="blocked_title">Blocked messages</string>
+
+    <!-- softkey config -->
+    <string name="softkey_config_title">Softkey capture</string>
+    <string name="press_left_softkey">Press your phone\'s LEFT softkey now (Back cancels)</string>
+    <string name="press_right_softkey">Press your phone\'s RIGHT softkey now (Back cancels)</string>
+
+    <string name="nothing_here">Nothing here</string>
+
+    <!-- v0.2 additions -->
+    <string name="open_in_player">Open in music player</string>
+    <string name="no_app_for_file">No app on this phone can open that file type</string>
+    <string name="skip">Skip</string>
+    <string name="start_over">Start over</string>
+    <string name="softkey_captured_both">Captured! Left key code: %1$d, right key code: %2$d.\nPress Save to use them.</string>
+    <string name="softkeys_saved">Softkeys saved</string>
+    <string name="not_a_softkey">That looks like a regular key — press the softkey under the screen label</string>
+    <string name="same_key_twice">That\'s the same key as the left softkey — press the other one</string>
+
+    <!-- v0.3 additions -->
+    <string name="attached_label">Attached: %1$s</string>
+    <string name="clear_glyph" translatable="false">\u2715</string>
+    <string name="softkey_new_message">New msg</string>
+    <string name="pref_show_search_short">Search bar on main screen</string>
+
+    <!-- v0.4 additions -->
+    <string name="attached_n">Attached: %1$d files</string>
+    <string name="remove_all">Remove all</string>
+    <string name="remove_one_confirm">Remove \"%1$s\"?</string>
+    <string name="select_messages">Select messages</string>
+    <string name="n_selected">%1$d selected</string>
+    <string name="softkey_cancel">Cancel</string>
+    <string name="delete_selected_confirm">Delete %1$d selected messages? They move to the recycle bin.</string>
+    <string name="delete_selected_locked">%1$d selected, including %2$d locked. Delete the locked ones too?</string>
+    <string name="pref_backup">Back up messages</string>
+    <string name="pref_restore">Restore from backup</string>
+    <string name="restore_title">Restore backup</string>
+    <string name="restore_warning">Restoring writes the backup\'s messages into this phone\'s message storage (so they\'re real messages, visible to re-import), then rebuilds the app from it. Anything currently in the app is replaced. Messages already on this phone are kept and not duplicated. Recycle-bin contents from the backup are not restored. Continue?</string>
+    <string name="backing_up">Backing up…</string>
+    <string name="restoring">Restoring…</string>
+    <string name="backup_done">Backup saved</string>
+    <string name="backup_failed">Backup failed</string>
+    <string name="restore_done">Restore complete</string>
+    <string name="restore_failed">Restore failed — is that a Flip Messages backup zip?</string>
+
+    <string name="no_backups_found">No Flip Messages backups found in Downloads/FlipMessages</string>
+    <string name="group_mode_line">Group mode: %1$s — press to change</string>
+    <string name="mode_broadcast_short">Broadcast</string>
+    <string name="mode_group_mms_short">Group MMS</string>
+
+    <!-- v0.6 additions -->
+    <string name="desc_msg_text_size">Size of the message text in conversations and the thread list</string>
+    <string name="desc_time_text_size">Size of timestamps, statuses and other small labels</string>
+    <string name="desc_list_density">Vertical spacing between rows — compact fits more on screen</string>
+    <string name="desc_ui_scale">Scales all text in the app at once, on top of the sizes above</string>
+    <string name="desc_focus_stroke">Thickness of the colored outline around the focused item</string>
+    <string name="desc_compose_max_lines">How tall the typing box grows before it scrolls inside</string>
+    <string name="accent_system">System (Material You, Android 12+)</string>
+    <string name="accent_blue_name">Blue</string>
+    <string name="accent_teal_name">Teal</string>
+    <string name="accent_green_name">Green</string>
+    <string name="accent_orange_name">Orange</string>
+    <string name="accent_red_name">Red</string>
+    <string name="accent_purple_name">Purple</string>
+    <string name="accent_pink_name">Pink</string>
+    <string name="accent_gray_name">Gray</string>
+
+    <!-- v0.7: sound settings -->
+    <string name="settings_sound">Sound</string>
+    <string name="pref_default_tone">Notification tone</string>
+    <string name="pref_vibrate">Vibrate</string>
+    <string name="sound_and_vibration">Sound &amp; vibration</string>
+    <string name="sound_and_vibration_title">Sound &amp; vibration</string>
+    <string name="tone_title">Notification tone</string>
+    <string name="tone_row">Tone: %1$s</string>
+    <string name="vibration_row">Vibration: %1$s</string>
+    <string name="vibration_title">Vibration</string>
+    <string name="tone_app_default">App default</string>
+    <string name="tone_system_default">System default</string>
+    <string name="tone_silent">Silent</string>
+    <string name="vib_on">On</string>
+    <string name="vib_off">Off</string>
+    <string name="tone_saved">Saved</string>
+
+    <!-- v0.8 additions -->
+    <string name="softkey_trouble_hint">If a softkey doesn\'t respond even after setup (this happens on some phones), turn the softkey bar off: Settings → Softkey bar → Never. On-screen buttons appear instead, and they work with the D-pad.</string>
+
+    <!-- v0.9 additions -->
+    <string name="mms_not_downloaded">[Multimedia message — not downloaded. Auto-download is off in Settings.]</string>
+    <string name="mms_tap_to_download">Tap to download</string>
+    <string name="snippet_mms_pending">Picture message</string>
+    <string name="settings_mms">MMS</string>
+    <string name="settings_messages">Messages</string>
+    <string name="settings_other">Other</string>
+    <string name="settings_advanced">Advanced settings</string>
+    <string name="pref_mms_advanced">Advanced MMS settings</string>
+    <string name="pref_mms_advanced_summary">Client spoof, voice note format</string>
+    <string name="pref_mms_spoof">MMS client spoof</string>
+    <string name="pref_mms_spoof_summary">Identify to the carrier as a different messaging client. Can fix incoming picture/audio that arrives over-compressed or unplayable. If one identity doesn\u2019t help, try another.</string>
+    <string name="pref_delivery_group">Delivery &amp; read reports</string>
+    <string name="pref_delivery_group_summary">Request and respond to delivery and read reports</string>
+    <string name="pref_request_delivery">Request delivery reports</string>
+    <string name="pref_respond_read">Send read reports</string>
+    <string name="pref_respond_read_summary">When someone asks for a read report on a picture message, confirm once you\u2019ve read it</string>
+    <string name="delivered_to_n">Delivered to %1$d</string>
+    <string name="read_by_n">Read by %1$d</string>
+    <string name="auto_delete_count_summary">How many recent messages each conversation keeps when auto-delete is on</string>
+    <string name="invalid_recipient">Not a valid phone number or email: %1$s</string>
+    <string name="onions_toast">The Onions Are Watching\u2026\n\uD83D\uDC40 \uD83D\uDC40</string>
+    <string name="pref_request_read">Request read reports (picture messages)</string>
+    <string name="pref_request_read_summary">Ask the recipient\u2019s phone to confirm when a picture message is opened. Off by default: on some carriers this causes duplicate messages to appear. Read confirmations that arrive on their own are always shown either way.</string>
+    <string name="pref_request_delivery_summary">Ask the carrier to confirm when your messages are delivered</string>
+    <string name="pref_softkey_settings">Physical keys</string>
+    <string name="pref_softkey_settings_summary">Softkey mode, key mapping, D-pad reachability</string>
+    <string name="pref_advanced_group">Advanced settings</string>
+    <string name="pref_advanced_group_summary">Storage, backup, diagnostics, contacts</string>
+    <string name="pref_auto_delete">Auto-delete old messages</string>
+    <string name="pref_auto_delete_summary">Keep only the most recent messages per conversation. Off by default.</string>
+    <string name="pref_clear_cache">Clear MMS cache</string>
+    <string name="pref_clear_cache_summary">Remove downloaded MMS media files. Messages are kept; media re-downloads when opened.</string>
+    <string name="pref_advanced_display">Advanced display settings</string>
+    <string name="pref_advanced_display_summary">Layout direction, thumbnail and text sizes</string>
+    <string name="pref_sent_colored">Color sent messages</string>
+    <string name="pref_sent_colored_summary">Tint your own message bubbles (light theme)</string>
+    <string name="pref_color_incoming">Color incoming messages</string>
+    <string name="pref_color_incoming_summary">Tint received message bubbles too (light theme)</string>
+    <string name="pref_group_colors">Per-member colors in groups</string>
+    <string name="pref_group_colors_summary">Give each sender in a group a distinct bubble color</string>
+    <string name="pref_thumb_size">Picture/video thumbnail size</string>
+    <string name="pref_thumb_size_summary">How large image and video previews appear in conversations</string>
+    <string name="auto_delete_warning">This will keep only the most recent messages in each conversation and permanently delete older ones as new messages arrive. Locked messages are kept. This cannot be undone. Turn on?</string>
+    <string name="auto_delete_count_title">Messages to keep per conversation</string>
+    <string name="auto_delete_apply_warning">Apply now? Conversations longer than %1$d messages will have their oldest messages permanently deleted.</string>
+    <string name="clear_cache_warning">Remove all downloaded MMS media files from the cache? Your messages stay; media will re-download when you open those messages. Continue?</string>
+    <string name="clear_cache_done">MMS cache cleared</string>
+    <string name="notif_status">Notification status</string>
+    <string name="about_open_repo">Project page</string>
+    <string name="about_details">Flip Messages\n\nA privacy-respecting SMS/MMS app.\n\nVersion %1$s\n\nBased on NovaLox by theOnionsAreWatching, licensed under the PolyForm Noncommercial License 1.0.0. This app stores your messages only on your device and sends nothing to any server other than your carrier\u2019s messaging service.\n\nUpstream: github.com/theOnionsAreWatching/NovaLox</string>
+    <string name="pref_incoming_color">Incoming message color</string>
+    <string name="pref_incoming_color_summary">Choose the color of received message bubbles (when incoming coloring is on)</string>
+    <string name="incoming_color_accent">Accent color</string>
+    <string name="incoming_color_set">Incoming color set</string>
+    <string name="pref_message_color">Message color</string>
+    <string name="pref_message_color_summary">Bubble colors for sent, incoming, and group members</string>
+    <string name="sent_color_accent">Accent color</string>
+    <string name="bg_dark_same">Same as light theme</string>
+    <string name="enter_code_manually">Enter key code</string>
+    <string name="key_code_hint">Key code number</string>
+    <string name="last_key_seen">Last key press seen: code %1$d</string>
+    <string name="pref_resize">Resize</string>
+    <string name="pref_resize_summary">Make everything in the app bigger or smaller</string>
+    <string name="pref_auto_mms">Auto-download multimedia messages</string>
+    <string name="pref_auto_mms_summary">Download picture/video messages as they arrive. Turn off to save data.</string>
+    <string name="pref_reimport">Re-import all messages</string>
+    <string name="pref_reimport_summary">Rebuild conversations from the phone\'s message store (fixes mixed-up group messages)</string>
+    <string name="reimport_warning">This clears the app\'s copy of your messages and re-imports everything from the phone\'s message store. Message locks and scheduled sends are lost; keywords and settings are kept. Continue?</string>
+    <string name="reimporting">Re-importing…</string>
+    <string name="reimport_done">Re-import complete</string>
+    <string name="pref_check_updates">Check for updates</string>
+    <string name="checking_updates">Checking…</string>
+    <string name="update_available">Update available: v%1$s</string>
+    <string name="update_prompt">A newer version is on the releases page. Download it now? You\'ll be asked to confirm the install when it finishes.</string>
+    <string name="download">Download</string>
+    <string name="update_downloading">Downloading — watch the notification bar</string>
+    <string name="open_with_system">Open with system player</string>
+
+    <!-- v0.9.1 additions -->
+    <string name="participants_title">Participants (%1$d)</string>
+    <string name="message_privately">Message privately</string>
+    <string name="call">Call</string>
+    <string name="resize_restart_confirm">Resize to %1$s? The app will close and reopen so everything changes at once.</string>
+    <string name="resize_and_restart">Resize &amp; restart</string>
+
+    <!-- v0.9.2 additions -->
+    <string name="up_to_date_detail">You\'re up to date — installed v%1$s, newest release v%2$s</string>
+    <string name="update_check_failed">Couldn\'t reach the update server — check your connection and try again</string>
+
+    <!-- v0.9.4 additions -->
+    <string name="pref_delete_apk">Delete update file after installing</string>
+    <string name="pref_delete_apk_summary">Removes the downloaded APK from Downloads once the update is installed</string>
+
+    <!-- v0.9.6 additions -->
+    <string name="restore_writing_detail">Message %1$d of %2$d</string>
+    <string name="restore_rebuilding">Rebuilding conversations…</string>
+    <string name="restore_finishing">Restoring locks and settings…</string>
+
+    <!-- v0.9.7 additions -->
+    <string name="run_in_background">Run in background</string>
+    <string name="background_warning">Continuing in the background — messages may look incomplete until it finishes</string>
+    <string name="search_hint">Search messages</string>
+
+    <!-- v0.9.8 additions -->
+    <string name="import_finished">Import complete</string>
+    <string name="pause">Pause</string>
+
+    <!-- v0.9.10 additions -->
+    <string name="select_conversations">Select conversations</string>
+    <string name="select">Select</string>
+    <string name="delete_n">Delete (%1$d)</string>
+    <string name="delete_convos_confirm">Delete the selected conversations? All their messages are deleted, including locked ones.</string>
+
+    <!-- v0.9.11 additions -->
+    <string name="cancel_selection">Cancel selection</string>
+
+    <!-- v0.9.12 additions -->
+    <string name="saved_to">Saved to %1$s</string>
+    <string name="chat_background">Chat background</string>
+    <string name="bg_default">App default</string>
+    <string name="bg_color">Color</string>
+    <string name="no_file_picker">This phone has no file picker app</string>
+
+    <!-- v0.9.14 additions -->
+    <string name="detail_delivery_header">Delivery reports received:</string>
+
+    <!-- v0.9.15 additions -->
+    <string name="pref_save_log">Save diagnostic log</string>
+    <string name="pref_save_log_summary">Saves a small technical log to Downloads — send it to the developer when reporting a problem</string>
+    <string name="log_saved">Log saved to Downloads as novalox-log.txt</string>
+    <string name="log_empty">Nothing logged yet</string>
+
+    <!-- v0.9.16 additions -->
+    <string name="attachment_too_large">Attachment is too large to send by MMS (limit is about 800 KB). Videos usually need to be shared another way.</string>
+
+    <!-- v0.9.22 additions -->
+    <string name="bg_all_title">Background for all chats</string>
+    <string name="bg_choose_picture">Choose picture</string>
+    <string name="bg_dark_theme">Dark theme</string>
+    <string name="no_gallery">No gallery app found</string>
+    <string name="pref_all_backgrounds">Chat background (all chats)</string>
+    <string name="pref_all_backgrounds_summary">Set one background for every conversation</string>
+    <string name="respond_delivery">Respond to delivery requests</string>
+    <string name="respond_delivery_summary">Send a delivery confirmation when others request one</string>
+
+    <!-- v0.9.23 additions -->
+    <string name="bg_pick_app">Choose an app</string>
+    <string name="next">Next</string>
+    <string name="about_title">About</string>
+    <string name="about_app_name">Flip Messages</string>
+    <string name="about_summary">Based on NovaLox by theOnionsAreWatching</string>
+    <string name="about_summary_fmt">Version %1$s · PolyForm Noncommercial 1.0.0 · fork of NovaLox</string>
+
+    <!-- v0.9.24 additions -->
+    <string name="schedule_summary_fmt">%1$s at %2$s</string>
+    <string name="schedule_confirm">Schedule</string>
+    <string name="sched_day">Day</string>
+    <string name="sched_hour">Hour</string>
+    <string name="sched_min">Minute</string>
+
+    <!-- v0.9.25 additions -->
+    <string name="sched_today">Today</string>
+    <string name="sched_change_date">Change date</string>
+    <string name="sched_year">Year</string>
+    <string name="sched_month">Month</string>
+    <string name="sched_ampm">AM / PM</string>
+    <string name="sched_am">AM</string>
+    <string name="sched_pm">PM</string>
+
+    <!-- v0.9.26 additions -->
+    <string name="pref_search_messages">Search messages</string>
+    <string name="pref_customize">Customize</string>
+    <string name="pref_customize_summary">Accent color, message style, chat backgrounds</string>
+    <string name="vibrate_always">Always</string>
+    <string name="vibrate_only_mode">Only on vibrate</string>
+    <string name="vibrate_never">Never</string>
+    <string name="color_gray">Gray</string>
+    <string name="color_red">Red</string>
+    <string name="color_orange">Orange</string>
+    <string name="color_yellow">Yellow</string>
+    <string name="color_green">Green</string>
+    <string name="color_teal">Teal</string>
+    <string name="color_blue">Blue</string>
+    <string name="color_purple">Purple</string>
+    <string name="color_pink">Pink</string>
+
+    <!-- v0.9.28 additions -->
+    <string name="pref_notif_mode">New message notifications</string>
+    <string name="notif_mode_single">One notification for all messages</string>
+    <string name="notif_mode_per_convo">Separate notification per conversation</string>
+    <string name="new_messages_count">%1$d new messages</string>
+    <string name="default_lost_title">Flip Messages is no longer your messaging app</string>
+    <string name="default_lost_text">This phone reset the default messaging app. Tap to make Flip Messages the default again so messages keep arriving here.</string>
+    <string name="pref_softkeys_focusable">Softkeys reachable by D-pad</string>
+    <string name="pref_softkeys_focusable_summary">Let the arrow keys move onto the on-screen softkey labels</string>
+    <string name="softkeys_focusable_warning">The softkey labels will become extra stops for the arrow keys on every screen, which can make moving around slower. The physical softkeys keep working either way. Turn on?</string>
+
+    <!-- v0.9.29 additions -->
+    <string name="settings_notifications">Notifications</string>
+    <string name="action_mark_all_read">Mark all read</string>
+    <string name="new_messages_divider">— New messages —</string>
+
+    <string name="kw_mode_everyone">Block from everyone</string>
+    <string name="kw_mode_non_contacts">Block non-contacts</string>
+    <string name="kw_mode_except">Allowed numbers…</string>
+    <string name="kw_mode_only">Block specific numbers…</string>
+    <string name="kw_case_on">Case sensitive: on (tap to turn off)</string>
+    <string name="kw_case_off">Case sensitive: off (tap to turn on)</string>
+    <string name="kw_sub_everyone">Blocks everyone</string>
+    <string name="kw_sub_non_contacts">Only non-contacts</string>
+    <string name="kw_sub_allows">allows %1$d</string>
+    <string name="kw_sub_only">Blocks %1$d number(s)</string>
+
+    <!-- v0.9.30 additions -->
+    <string name="np_hint">Enter a number or name</string>
+    <string name="np_chosen">Selected:</string>
+
+    <!-- v0.9.31 additions -->
+    <string name="delivery_delivered_at">Delivered \u2713  (%1$s)</string>
+    <string name="delivery_yes">confirmed</string>
+    <string name="delivery_rejected">Not sent \u2014 the carrier rejected it: %1$s</string>
+    <string name="delivery_failed_plain">Failed to send</string>
+    <string name="delivery_sent_no_report">Sent \u2014 no delivery confirmation received</string>
+
+    <!-- v0.9.40 additions -->
+    <string name="paste">Paste</string>
+    <string name="status_read">Read</string>
+    <string name="delivery_read_at">Read \u2713  (%1$s)</string>
+
+    <!-- v0.9.41 additions -->
+    <string name="add_number_row">Add number</string>
+    <string name="view_contact">View contact</string>
+    <string name="add_to_contacts">Add to contacts</string>
+    <string name="name_group">Name group</string>
+    <string name="rename_group">Rename group</string>
+    <string name="name_group_hint">Group name (leave empty to remove)</string>
+    <string name="group_name_set">Group name set</string>
+    <string name="group_name_removed">Group name removed</string>
+    <string name="view_message">View message</string>
+    <string name="pref_sent_color">Sent message color</string>
+    <string name="pref_sent_color_summary">Pick a color for your own bubbles</string>
+    <string name="sent_color_set">Sent message color set</string>
+    <string name="background_set">Background set</string>
+    <string name="pref_export_contacts">Export contacts</string>
+    <string name="pref_export_contacts_summary">Save every contact to one .vcf file in Downloads</string>
+    <string name="export_contacts_empty">No contacts to export</string>
+    <string name="export_contacts_done">Contacts saved to Downloads</string>
+    <string name="export_contacts_failed">Could not save the export</string>
+    <string name="setting_updated_fmt">%1$s \u2014 updated</string>
+
+    <!-- v0.9.42 additions -->
+    <string name="attach_menu_photo">Photo</string>
+    <string name="attach_menu_video">Video</string>
+    <string name="attach_menu_contact">Contact</string>
+    <string name="attach_menu_audio">Audio</string>
+    <string name="attach_menu_file">File</string>
+    <string name="export_contacts_confirm">Save every contact into a single .vcf file in your Downloads folder?</string>
+    <string name="export_go">Export</string>
+
+    <!-- v0.9.43 additions -->
+    <string name="attach_menu_record">Record audio</string>
+    <string name="exporting_contacts">Exporting contacts\u2026</string>
+
+    <!-- v0.9.44 additions -->
+    <string name="rec_ready">Press Record to start</string>
+    <string name="rec_start">\u25CF Record</string>
+    <string name="rec_stop">\u25A0 Stop</string>
+    <string name="rec_done_fmt">Recorded %1$d:%2$02d \u2014 press Attach</string>
+    <string name="rec_failed">Recording failed \u2014 check the microphone</string>
+    <string name="rec_nothing">Nothing recorded yet</string>
+    <string name="attach_recording">Attach</string>
+    <string name="mic_permission_hint">Allow microphone access, then press Record audio again</string>
+
+    <!-- v0.9.45 additions -->
+    <string name="player_play">\u25B6 Play</string>
+    <string name="player_pause">\u2759\u2759 Pause</string>
+    <string name="player_cant_play">This phone can\u2019t decode this audio format</string>
+    <string name="player_open_with">Open with\u2026</string>
+    <string name="close">Close</string>
+
+    <!-- v0.9.45 UA additions -->
+    <string name="pref_notif_clear">Clear notification upon:</string>
+    <string name="contact_create_new">Create new contact</string>
+    <string name="contact_add_existing">Add to existing contact</string>
+    <string name="pref_mms_custom_ua">Custom identity \u2014 User-Agent</string>
+    <string name="pref_mms_custom_ua_summary">Used when the identity above is Custom. Example: vzmmms1.0</string>
+    <string name="pref_mms_custom_uaprof">Custom identity \u2014 profile URL</string>
+    <string name="pref_mms_custom_uaprof_summary">Optional capability profile URL (x-wap-profile) sent with the custom identity.</string>
+    <string name="pref_voice_format">Voice note format</string>
+    <string name="pref_image_compress">Image compression (MMS)</string>
+    <string name="hold_rec_hint">Recording… release OK to attach</string>
+    <string name="hold_rec_too_short">Recording too short, discarded</string>
+    <string name="forward_n">Forward %d</string>
+    <string name="quick_reply">Quick reply</string>
+    <string name="qr_add">Add a reply\u2026</string>
+    <string name="qr_remove">Remove replies\u2026</string>
+    <string name="nothing_to_forward">Nothing to forward</string>
+    <!-- Auto-reply -->
+    <string name="settings_auto_reply">Auto-reply</string>
+    <string name="pref_auto_reply">Auto-reply</string>
+    <string name="pref_auto_reply_summary">Reply to incoming texts automatically, with rules you set</string>
+    <string name="ar_enable">Enable auto-reply</string>
+    <string name="ar_enable_summary">Master switch for all auto-reply behavior</string>
+    <string name="ar_message">Reply message</string>
+    <string name="ar_alt1">Alternate message 2</string>
+    <string name="ar_alt2">Alternate message 3</string>
+    <string name="ar_mode">Who gets a reply</string>
+    <string name="ar_mode_everyone">Everyone (except short codes)</string>
+    <string name="ar_mode_whitelist">Whitelist only</string>
+    <string name="ar_mode_blacklist">Everyone except the blacklist</string>
+    <string name="ar_whitelist">Whitelist</string>
+    <string name="ar_whitelist_summary">Comma-separated numbers; used in whitelist mode</string>
+    <string name="ar_blacklist">Blacklist</string>
+    <string name="ar_blacklist_summary">Comma-separated numbers; used in blacklist mode</string>
+    <string name="ar_frequency">How often</string>
+    <string name="ar_freq_once">Once per conversation</string>
+    <string name="ar_freq_interval">Once per interval</string>
+    <string name="ar_freq_every">Every message (5-minute window)</string>
+    <string name="ar_interval_value">Interval length</string>
+    <string name="ar_interval_unit">Interval unit</string>
+    <string name="ar_delay">Wait before replying (seconds)</string>
+    <string name="ar_delay_summary">Cancelled if you answer yourself first</string>
+    <string name="ar_skip_groups">Skip group conversations</string>
+    <string name="ar_skip_groups_summary">Auto-reply only to one-on-one messages</string>
+    <string name="ar_schedules">Scheduled replies</string>
+    <string name="ar_schedules_summary">Time windows with their own message, like 10:00-14:00</string>
+    <string name="ar_sched_add">Add a schedule</string>
+    <string name="ar_sched_edit">Edit</string>
+    <string name="ar_sched_delete">Delete</string>
+    <string name="ar_sched_start_hint">Start time (HH:MM)</string>
+    <string name="ar_sched_end_hint">End time (HH:MM)</string>
+    <string name="ar_sched_days_hint">Days: all, weekdays, weekends, or 0-6 (Sun=0)</string>
+    <string name="ar_sched_msg_hint">Message to send in this window</string>
+    <string name="ar_sched_invalid">Check the times (HH:MM) and the message</string>
+    <string name="ar_per_convo">Auto-reply for this chat</string>
+    <string name="ar_ov_default">Use the app\'s rules</string>
+    <string name="ar_ov_off">Never auto-reply to this number</string>
+    <string name="ar_ov_msg">Custom message for this number</string>
+    <string name="ar_ov_state_off">currently: never reply</string>
+    <string name="ar_ov_state_custom">currently: custom message</string>
+    <string name="ar_ov_state_default">currently: app rules</string>
+
+</resources>

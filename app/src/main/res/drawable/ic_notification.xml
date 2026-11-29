@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <!-- Matches the launcher icon: rounded speech bubble with three dots.
+         A status-bar icon is drawn as a flat silhouette, so the dots are cut
+         OUT of the bubble with evenOdd rather than drawn in a second colour. -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M12,2.6c5.4,0 9.6,3.5 9.6,7.9c0,4.4 -4.2,7.9 -9.6,7.9c-1.1,0 -2.2,-0.15 -3.2,-0.42l-3.9,2.55c-0.35,0.23 -0.8,-0.1 -0.67,-0.5l0.93,-3.1c-2.1,-1.45 -3.3,-3.6 -3.3,-6.43c0,-4.4 4.2,-7.9 9.6,-7.9zM6.85,10.5a1.55,1.55 0 1,0 3.1,0a1.55,1.55 0 1,0 -3.1,0zM10.45,10.5a1.55,1.55 0 1,0 3.1,0a1.55,1.55 0 1,0 -3.1,0zM14.05,10.5a1.55,1.55 0 1,0 3.1,0a1.55,1.55 0 1,0 -3.1,0z" />
+</vector>

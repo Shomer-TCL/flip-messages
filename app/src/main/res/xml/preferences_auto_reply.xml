@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <SwitchPreferenceCompat
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false"
+        android:key="ar_enabled"
+        android:title="@string/ar_enable"
+        android:summary="@string/ar_enable_summary"
+        android:defaultValue="false" />
+
+    <EditTextPreference
+        app:iconSpaceReserved="false"
+        android:key="ar_message"
+        android:title="@string/ar_message"
+        app:useSimpleSummaryProvider="true" />
+
+    <EditTextPreference
+        app:iconSpaceReserved="false"
+        android:key="ar_alt1"
+        android:title="@string/ar_alt1"
+        app:useSimpleSummaryProvider="true" />
+
+    <EditTextPreference
+        app:iconSpaceReserved="false"
+        android:key="ar_alt2"
+        android:title="@string/ar_alt2"
+        app:useSimpleSummaryProvider="true" />
+
+    <ListPreference
+        app:iconSpaceReserved="false"
+        android:key="ar_mode"
+        android:title="@string/ar_mode"
+        android:entries="@array/ar_mode_entries"
+        android:entryValues="@array/ar_mode_values"
+        android:defaultValue="always"
+        android:summary="%s" />
+
+    <EditTextPreference
+        app:iconSpaceReserved="false"
+        android:key="ar_whitelist"
+        android:title="@string/ar_whitelist"
+        android:summary="@string/ar_whitelist_summary"
+        app:useSimpleSummaryProvider="true" />
+
+    <EditTextPreference
+        app:iconSpaceReserved="false"
+        android:key="ar_blacklist"
+        android:title="@string/ar_blacklist"
+        android:summary="@string/ar_blacklist_summary"
+        app:useSimpleSummaryProvider="true" />
+
+    <ListPreference
+        app:iconSpaceReserved="false"
+        android:key="ar_frequency"
+        android:title="@string/ar_frequency"
+        android:entries="@array/ar_freq_entries"
+        android:entryValues="@array/ar_freq_values"
+        android:defaultValue="once_conversation"
+        android:summary="%s" />
+
+    <EditTextPreference
+        app:iconSpaceReserved="false"
+        android:key="ar_interval_value"
+        android:title="@string/ar_interval_value"
+        app:useSimpleSummaryProvider="true" />
+
+    <ListPreference
+        app:iconSpaceReserved="false"
+        android:key="ar_interval_unit"
+        android:title="@string/ar_interval_unit"
+        android:entries="@array/ar_unit_entries"
+        android:entryValues="@array/ar_unit_values"
+        android:defaultValue="hours"
+        android:summary="%s" />
+
+    <EditTextPreference
+        app:iconSpaceReserved="false"
+        android:key="ar_delay_seconds"
+        android:title="@string/ar_delay"
+        android:summary="@string/ar_delay_summary"
+        app:useSimpleSummaryProvider="true" />
+
+    <SwitchPreferenceCompat
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false"
+        android:key="ar_skip_groups"
+        android:title="@string/ar_skip_groups"
+        android:summary="@string/ar_skip_groups_summary"
+        android:defaultValue="true" />
+
+    <Preference
+        app:iconSpaceReserved="false"
+        android:key="ar_schedules"
+        android:title="@string/ar_schedules"
+        android:summary="@string/ar_schedules_summary" />
+
+</PreferenceScreen>
