@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.fliptools.messages"
         minSdk = 23
         targetSdk = 34
-        versionCode = 121
-        versionName = "0.9.114"
+        versionCode = 127
+        versionName = "0.9.127"
         vectorDrawables.useSupportLibrary = true
         // GitHub "owner/repo" whose releases the in-app updater reads.
         // Empty (the default for local builds) switches the updater off;
