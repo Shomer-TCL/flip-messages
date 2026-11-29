@@ -85,6 +85,7 @@ class App : Application(), ImageLoaderFactory {
         val repo = Repo.get(this)
         repo.cleanRecycleBin()
         repo.rescheduleAllAlarms()
+        io.github.theonionsarewatching.nova.util.Reminders.rescheduleAll(this)
         repo.runElementBacklog()
 
         // reconciliation safety net: another app wrote to the telephony store

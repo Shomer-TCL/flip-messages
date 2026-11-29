@@ -24,14 +24,19 @@ import java.util.Calendar
  */
 object ScheduleTimePicker {
 
-    fun show(activity: Activity, onPicked: (Long) -> Unit) {
+    fun show(
+        activity: Activity,
+        title: Int = R.string.schedule_send,
+        confirm: Int = R.string.schedule_confirm,
+        onPicked: (Long) -> Unit
+    ) {
         val cal = Calendar.getInstance().apply {
             add(Calendar.MINUTE, 30)
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
         }
         AlertDialog.Builder(activity)
-            .setTitle(R.string.schedule_send)
+            .setTitle(title)
             .setItems(
                 arrayOf(
                     activity.getString(R.string.sched_today),
@@ -39,8 +44,8 @@ object ScheduleTimePicker {
                 )
             ) { _, which ->
                 when (which) {
-                    0 -> timeDialog(activity, cal, onPicked)
-                    1 -> dateDialog(activity, cal) { timeDialog(activity, cal, onPicked) }
+                    0 -> timeDialog(activity, cal, title, confirm, onPicked)
+                    1 -> dateDialog(activity, cal) { timeDialog(activity, cal, title, confirm, onPicked) }
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
@@ -129,7 +134,9 @@ object ScheduleTimePicker {
             .show()
     }
 
-    private fun timeDialog(activity: Activity, cal: Calendar, onPicked: (Long) -> Unit) {
+    private fun timeDialog(
+        activity: Activity, cal: Calendar, title: Int, confirm: Int, onPicked: (Long) -> Unit
+    ) {
         val is24 = DateFormat.is24HourFormat(activity)
         val fmtTime = DateFormat.getTimeFormat(activity)
         val fmtDate = DateFormat.getMediumDateFormat(activity)
@@ -169,7 +176,7 @@ object ScheduleTimePicker {
         }
         summaryRefresh = {}  // summary text set in buildDialog
 
-        buildDialog(activity, R.string.schedule_send, rows, summaryFn, R.string.schedule_confirm) {
+        buildDialog(activity, title, rows, summaryFn, confirm) {
             if (cal.timeInMillis <= System.currentTimeMillis()) {
                 android.widget.Toast.makeText(activity, R.string.schedule_in_past, android.widget.Toast.LENGTH_SHORT).show()
             } else onPicked(cal.timeInMillis)

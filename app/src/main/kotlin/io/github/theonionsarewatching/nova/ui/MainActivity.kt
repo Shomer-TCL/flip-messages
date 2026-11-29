@@ -445,6 +445,7 @@ class MainActivity : BaseActivity(), io.github.theonionsarewatching.nova.ui.Chat
             getString(R.string.menu_sort),
             getString(R.string.menu_filter),
             getString(R.string.menu_mark_all_read),
+            getString(R.string.reminders),
             getString(R.string.menu_settings)
         )
         AlertDialog.Builder(this)
@@ -462,7 +463,8 @@ class MainActivity : BaseActivity(), io.github.theonionsarewatching.nova.ui.Chat
                         }
                         ChangeBus.ping()
                     }
-                    5 -> startActivity(Intent(this, io.github.theonionsarewatching.nova.ui.settings.SettingsActivity::class.java))
+                    5 -> RemindMe.showList(this)
+                    6 -> startActivity(Intent(this, io.github.theonionsarewatching.nova.ui.settings.SettingsActivity::class.java))
                 }
             }
             .show()
@@ -769,6 +771,9 @@ class MainActivity : BaseActivity(), io.github.theonionsarewatching.nova.ui.Chat
                 .putExtra(MediaViewerActivity.EXTRA_CONVO_ID, c.id))
         }
         items += getString(R.string.schedule_send) to { scheduleForConvo(c) }
+        items += getString(R.string.remind_me) to {
+            RemindMe.pick(this, c.id, -1L, c.displayTitle(), "")
+        }
         items += getString(R.string.select_conversations) to { enterConvoSelection(c.id) }
         val hasUnread = c.unreadCount > 0
         items += (if (hasUnread) getString(R.string.mark_read) else getString(R.string.mark_unread)) to {

@@ -392,6 +392,7 @@ class BootReceiver : BroadcastReceiver() {
             intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
         ) {
             Repo.get(context).rescheduleAllAlarms()
+            io.github.theonionsarewatching.nova.util.Reminders.rescheduleAll(context)
             // some phones silently drop the default-SMS role across reboots;
             // if the user HAD made us default and we lost it, say so
             try {

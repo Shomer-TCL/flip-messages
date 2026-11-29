@@ -676,4 +676,23 @@
     <string name="ar_ov_state_custom">currently: custom message</string>
     <string name="ar_ov_state_default">currently: app rules</string>
 
+    <!-- Remind me -->
+    <string name="remind_me">Remind me</string>
+    <string name="remind_in_1h">In 1 hour (%1$s)</string>
+    <string name="remind_in_3h">In 3 hours (%1$s)</string>
+    <string name="remind_this_evening">This evening (%1$s)</string>
+    <string name="remind_tomorrow_morning">Tomorrow morning (%1$s)</string>
+    <string name="remind_pick_time">Pick date &amp; time…</string>
+    <string name="remind_confirm">Remind me</string>
+    <string name="remind_set_fmt">Reminder set: %1$s</string>
+    <string name="remind_today_fmt">Today %1$s</string>
+    <string name="remind_tomorrow_fmt">Tomorrow %1$s</string>
+    <string name="remind_notif_title">Reminder: %1$s</string>
+    <string name="remind_notif_chat">Look at this chat</string>
+    <string name="reminders">Reminders</string>
+    <string name="reminders_none">No reminders set.\n\nTo add one, hold OK on a message (or open a chat\'s menu) and pick Remind me.</string>
+    <string name="remind_open_chat">Open chat</string>
+    <string name="remind_cancel">Cancel reminder</string>
+    <string name="remind_cancelled">Reminder cancelled</string>
+    <string name="channel_reminders">Reminders</string>
 </resources>

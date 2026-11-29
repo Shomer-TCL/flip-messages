@@ -193,6 +193,7 @@
         <receiver android:name=".sms.SmsSentStatusReceiver" android:exported="false" />
         <receiver android:name=".sms.SmsDeliveredStatusReceiver" android:exported="false" />
         <receiver android:name=".sms.ScheduledSendReceiver" android:exported="false" />
+        <receiver android:name=".util.ReminderReceiver" android:exported="false" />
 
         <receiver
             android:name=".sms.BootReceiver"

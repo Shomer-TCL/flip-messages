@@ -1659,6 +1659,7 @@ class ThreadActivity : BaseActivity(), io.github.theonionsarewatching.nova.ui.Ch
             items += getString(R.string.act_copy) to { ElementActions.copy(this, m.body) }
         }
         items += getString(R.string.forward) to { forward(row) }
+        items += getString(R.string.remind_me) to { remindAbout(row) }
         if (row.parts.isNotEmpty()) {
             // already saves every part; the label just owns up to it now
             items += getString(
@@ -1681,6 +1682,20 @@ class ThreadActivity : BaseActivity(), io.github.theonionsarewatching.nova.ui.Ch
             .setCustomTitle(Dialogs.title(this, getString(R.string.message_options)))
             .setItems(items.map { it.first }.toTypedArray()) { _, which -> items[which].second() }
             .show()
+    }
+
+    /** "Remind me" on one message: the notification shows its text and sender. */
+    private fun remindAbout(row: MessageRow) {
+        val m = row.msg
+        val c = convo ?: return
+        val body = when {
+            io.github.theonionsarewatching.nova.data.MmsStub.isStub(m.body) ->
+                getString(R.string.snippet_mms_pending)
+            m.body.isNotBlank() -> m.body
+            else -> getString(R.string.snippet_attachment)
+        }
+        val text = if (c.isGroup && !m.isMine) "${row.senderName.ifBlank { m.address }}: $body" else body
+        RemindMe.pick(this, convoId, m.id, c.displayTitle(), text)
     }
 
     private fun deleteMessage(m: MessageEntity) {
@@ -2062,6 +2077,9 @@ class ThreadActivity : BaseActivity(), io.github.theonionsarewatching.nova.ui.Ch
                 .putExtra(MediaViewerActivity.EXTRA_CONVO_ID, convoId))
         }
         items += getString(R.string.schedule_send) to { scheduleSend() }
+        items += getString(R.string.remind_me) to {
+            RemindMe.pick(this, convoId, -1L, c.displayTitle(), "")
+        }
         items += getString(R.string.mark_unread) to {
             lifecycleScope.launch {
                 repo.db.messages().newest(convoId)?.let { repo.db.messages().setRead(it.id, false) }
