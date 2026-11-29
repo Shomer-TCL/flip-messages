@@ -706,6 +706,14 @@ abstract class AppDb : RoomDatabase() {
             instance ?: Room.databaseBuilder(context.applicationContext, AppDb::class.java, "dsms.db")
                 .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
                 .fallbackToDestructiveMigration()
+                .addCallback(object : RoomDatabase.Callback() {
+                    // the schema had no migration path and Room wiped the tables:
+                    // ask the conversation list to copy the phone's messages in again
+                    override fun onDestructiveMigration(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                        androidx.preference.PreferenceManager.getDefaultSharedPreferences(context.applicationContext)
+                            .edit().putBoolean(io.github.theonionsarewatching.nova.util.Prefs.KEY_DB_REBUILT, true).apply()
+                    }
+                })
                 .build().also { instance = it }
         }
     }

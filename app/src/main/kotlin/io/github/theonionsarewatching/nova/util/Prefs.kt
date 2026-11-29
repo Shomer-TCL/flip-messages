@@ -12,6 +12,10 @@ class Prefs(context: Context) {
     var importDone: Boolean
         get() = sp.getBoolean("import_done", false)
         set(v) = sp.edit().putBoolean("import_done", v).apply()
+    /** Set by the database when a schema change wiped its tables; cleared after the quiet re-import. */
+    var dbRebuilt: Boolean
+        get() = sp.getBoolean(KEY_DB_REBUILT, false)
+        set(v) = sp.edit().putBoolean(KEY_DB_REBUILT, v).apply()
     var permissionsAsked: Boolean
         get() = sp.getBoolean("permissions_asked", false)
         set(v) = sp.edit().putBoolean("permissions_asked", v).apply()
@@ -325,6 +329,7 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putLong("contacts_refreshed_at", v).apply()
 
     companion object {
+        const val KEY_DB_REBUILT = "db_rebuilt"
         @Volatile private var instance: Prefs? = null
         fun get(context: Context): Prefs = instance ?: synchronized(this) {
             instance ?: Prefs(context.applicationContext).also { instance = it }
