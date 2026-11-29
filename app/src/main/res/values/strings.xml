@@ -624,7 +624,7 @@
     <string name="pref_mms_custom_uaprof_summary">Optional capability profile URL (x-wap-profile) sent with the custom identity.</string>
     <string name="pref_voice_format">Voice note format</string>
     <string name="pref_image_compress">Image compression (MMS)</string>
-    <string name="hold_rec_hint">Recording… release OK to attach</string>
+    <string name="hold_rec_hint">Release OK to attach</string>
     <string name="hold_rec_too_short">Recording too short, discarded</string>
     <string name="forward_n">Forward %d</string>
     <string name="quick_reply">Quick reply</string>
