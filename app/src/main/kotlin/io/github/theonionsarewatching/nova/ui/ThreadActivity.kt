@@ -528,7 +528,7 @@ class ThreadActivity : BaseActivity(), io.github.theonionsarewatching.nova.ui.Ch
 
     /** "New number…": open the new-message screen with every text joined and
      *  every attachment staged (limits applied there). */
-    private fun forwardManyToNew(picked: List<MessageRow>) {
+    private fun forwardManyToNew(picked: List<MessageRow>, exit: Boolean = true) {
         lifecycleScope.launch {
             val atts = repo.scope.async { picked.flatMap { copyParts(it) } }.await()
             val text = picked.map { it.msg.body.trim() }.filter { it.isNotEmpty() }.joinToString("\n\n")
@@ -537,7 +537,7 @@ class ThreadActivity : BaseActivity(), io.github.theonionsarewatching.nova.ui.Ch
                 .putStringArrayListExtra(EXTRA_SHARED_PATHS, ArrayList(atts.map { it.first }))
                 .putStringArrayListExtra(EXTRA_SHARED_MIMES, ArrayList(atts.map { it.second }))
                 .putStringArrayListExtra(EXTRA_SHARED_NAMES, ArrayList(atts.map { it.third })))
-            exitSelection()
+            if (exit) exitSelection()
         }
     }
 
@@ -2574,10 +2574,8 @@ class ThreadActivity : BaseActivity(), io.github.theonionsarewatching.nova.ui.Ch
         // Cancel on the LEFT soft key, Send on the RIGHT
         ChatTargetPicker.show(
             this, getString(R.string.forward_to),
-            onNew = {
-                startActivity(Intent(this@ThreadActivity, ComposeActivity::class.java)
-                    .putExtra("prefill_body", row.msg.body))
-            },
+            // body AND every attachment go into the new-message draft
+            onNew = { forwardManyToNew(listOf(row), exit = false) },
             // tick several chats, Send forwards to all of them at once
             onPickMany = { chats ->
                 lifecycleScope.launch {
@@ -2593,20 +2591,9 @@ class ThreadActivity : BaseActivity(), io.github.theonionsarewatching.nova.ui.Ch
         ) { c -> lifecycleScope.launch { doForward(row, c.id) } }
     }
 
+    /** Forwards the whole message (body + every attachment, one send). */
     private suspend fun doForward(row: MessageRow, destConvoId: Long, toast: Boolean = true) {
-        val part = row.parts.firstOrNull()
-        if (part != null) {
-            try {
-                val src = File(part.filePath)
-                val dir = File(filesDir, "parts").apply { mkdirs() }
-                val copy = File(dir, "fwd_${System.currentTimeMillis()}_${part.fileName}")
-                src.copyTo(copy, overwrite = true)
-                repo.sendAttachment(destConvoId, row.msg.body,
-                    listOf(Triple(copy.absolutePath, part.mimeType, part.fileName)))
-            } catch (_: Exception) {}
-        } else if (row.msg.body.isNotBlank()) {
-            repo.sendText(destConvoId, row.msg.body)
-        }
+        repo.scope.async { forwardOne(row, destConvoId) }.await()
         if (toast) io.github.theonionsarewatching.nova.ui.DsmsToast.makeText(this, R.string.forwarded, android.widget.Toast.LENGTH_SHORT).show()
     }
 

@@ -182,7 +182,6 @@ class MainActivity : BaseActivity(), io.github.theonionsarewatching.nova.ui.Chat
             } catch (_: Exception) {}
         }
         binding.searchRow.visibility = if (prefs.showSearchBar) View.VISIBLE else View.GONE
-        binding.btnCompose.visibility = View.VISIBLE
         applyListLook()
         val isDefault = isDefaultSmsApp()
         binding.gateView.visibility = if (isDefault) View.GONE else View.VISIBLE
