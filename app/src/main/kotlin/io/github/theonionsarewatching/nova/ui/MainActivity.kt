@@ -299,74 +299,12 @@ class MainActivity : BaseActivity(), io.github.theonionsarewatching.nova.ui.Chat
 
     // ============================== first import ==============================
 
+    /** Imports the phone's texts in the background (notification, no popup)
+     *  when the app has none yet. PhoneImport keeps it from looping on an
+     *  empty phone store. Settings > Import from phone runs it by hand. */
     private fun maybeImport() {
-        val bt = io.github.theonionsarewatching.nova.util.BackgroundTasks
-        if (prefs.importDone) {
-            // Imported once already. An empty database is normal (a wiped phone,
-            // every thread deleted) and is never a reason to import again. Only a
-            // schema rebuild that wiped the tables brings the phone's messages
-            // back, quietly, with no dialog.
-            if (prefs.dbRebuilt && !bt.running) quietReimport()
-            return
-        }
-        if (bt.running) {
-            TaskDialogs.attach(this)
-            return
-        }
-        lifecycleScope.launch {
-            // nothing on the phone to copy: mark it done, no popup
-            if (!phoneHasMessages()) {
-                prefs.importDone = true
-                prefs.dbRebuilt = false
-                return@launch
-            }
-            if (prefs.importDone || bt.running) return@launch
-            if (!bt.start(this@MainActivity, R.string.import_title, R.string.import_finished, R.string.import_finished)) return@launch
-            bt.report(-1, getString(R.string.import_running))
-            TaskDialogs.attach(this@MainActivity)
-            bt.scope.launch {
-                try {
-                    repo.importFromTelephony(onProgress = { p -> bt.report(p, null) })
-                    prefs.importDone = true
-                    prefs.dbRebuilt = false
-                    repo.runElementBacklog()
-                    bt.finish(true)
-                } catch (_: Exception) {
-                    bt.finish(false)
-                }
-                runOnUiThread { loadConversations() }
-            }
-        }
+        io.github.theonionsarewatching.nova.util.PhoneImport.autoIfNeeded(this)
     }
-
-    /** Re-import after a schema rebuild: no dialog, no toast. */
-    private fun quietReimport() {
-        val bt = io.github.theonionsarewatching.nova.util.BackgroundTasks
-        if (!bt.start(this, R.string.import_title, 0, 0)) return
-        bt.scope.launch {
-            try {
-                repo.importFromTelephony(onProgress = { p -> bt.report(p, null) })
-                prefs.dbRebuilt = false
-                repo.runElementBacklog()
-                bt.finish(true)
-            } catch (_: Exception) {
-                bt.finish(false)
-            }
-            runOnUiThread { loadConversations() }
-        }
-    }
-
-    /** True when the phone's own SMS/MMS store holds at least one message. */
-    private suspend fun phoneHasMessages(): Boolean =
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            fun any(uri: android.net.Uri): Boolean = try {
-                contentResolver.query(uri, arrayOf("_id"), null, null, "_id LIMIT 1")
-                    ?.use { it.moveToFirst() } ?: false
-            } catch (_: Exception) {
-                true // can't tell: let the import run as before
-            }
-            any(android.provider.Telephony.Sms.CONTENT_URI) || any(android.provider.Telephony.Mms.CONTENT_URI)
-        }
 
 
     // ============================== list ==============================

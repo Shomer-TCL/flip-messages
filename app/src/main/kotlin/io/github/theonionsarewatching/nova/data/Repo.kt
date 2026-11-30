@@ -2604,6 +2604,11 @@ class Repo private constructor(private val context: Context) {
         onSteps: ((phase: Int, done: Int, total: Int) -> Unit)?
     ) = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
+        // Import can run again any time (Settings > Import from phone). With
+        // messages already here, an SMS is also skipped when the same chat
+        // already holds the same text, same direction, within 5 seconds (a copy
+        // the app stored itself under another phone _id or none).
+        val dbWasEmpty = db.messages().count() == 0
 
         // learn this phone's own number(s) from sent MMS senders FIRST — without
         // this, sent and received group messages computed different conversation
@@ -2695,6 +2700,8 @@ class Repo private constructor(private val context: Context) {
                     val addresses = address.split("|").filter { it.isNotBlank() }.ifEmpty { listOf(address) }
                     // one lookup per address set, not one per message
                     val convo = convoCache.getOrPut(address) { getOrCreateConversation(addresses) }
+                    if (!dbWasEmpty &&
+                        db.messages().existsSimilar(convo.id, isMine, body, date - 5000, date + 5000)) continue
                     db.messages().insert(
                         MessageEntity(
                             convoId = convo.id, address = address, body = body, date = date,
@@ -2729,7 +2736,8 @@ class Repo private constructor(private val context: Context) {
         val all = db.conversations().all()
         // one recount per chat, once (counts, snippet, date)
         all.forEachIndexed { i, convo ->
-            db.messages().markThreadRead(convo.id) // imported history starts read
+            // imported history starts read; on a re-run, keep what is unread unread
+            if (dbWasEmpty) db.messages().markThreadRead(convo.id)
             refreshConversation(convo.id)
             if (i % 5 == 0 || i == all.size - 1) onSteps?.invoke(2, i + 1, all.size)
         }

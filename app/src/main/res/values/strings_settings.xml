@@ -5,6 +5,8 @@
     <string name="st_settings">Settings</string>
     <string name="st_search">Search</string>
     <string name="st_search_sum">Find words in your messages</string>
+    <string name="st_import_phone">Import from phone</string>
+    <string name="st_import_phone_sum">Copy texts on the phone that aren\'t in Flip Messages yet. Runs in the background; nothing is copied twice.</string>
 
     <string name="st_notifications">Notifications</string>
     <string name="st_notifications_sum">Style, tone, vibrate</string>

@@ -547,6 +547,11 @@ class SettingsActivity : BaseActivity() {
                     }
                 }
             }
+            find("import_phone") {
+                val ok = io.github.theonionsarewatching.nova.util.PhoneImport.startManual(requireContext())
+                io.github.theonionsarewatching.nova.ui.DsmsToast.makeText(requireContext(),
+                    if (ok) R.string.import_started else R.string.import_busy, Toast.LENGTH_LONG).show()
+            }
             find("resync") {
                 Repo.get(requireContext()).syncRecentFromTelephony()
                 io.github.theonionsarewatching.nova.ui.DsmsToast.makeText(requireContext(), R.string.resync_started, Toast.LENGTH_SHORT).show()

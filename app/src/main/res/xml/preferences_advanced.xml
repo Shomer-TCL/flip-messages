@@ -10,6 +10,11 @@
         android:summary="@string/st_resync_sum" />
     <Preference
         app:iconSpaceReserved="false"
+        android:key="import_phone"
+        android:title="@string/st_import_phone"
+        android:summary="@string/st_import_phone_sum" />
+    <Preference
+        app:iconSpaceReserved="false"
         android:key="reimport"
         android:title="@string/st_rebuild"
         android:summary="@string/st_rebuild_sum" />

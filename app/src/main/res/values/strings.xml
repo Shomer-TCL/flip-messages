@@ -6,7 +6,13 @@
     <string name="gate_message">Flip Messages needs to be your default messaging app to send and receive SMS and MMS.</string>
     <string name="gate_button">Set as default SMS app</string>
     <string name="import_title">Importing messages</string>
-    <string name="import_running">Copying your existing messages into Flip Messages. This runs once.</string>
+    <string name="import_running">Copying your existing messages into Flip Messages in the background.</string>
+    <string name="import_notif_running">Copying texts from the phone</string>
+    <string name="import_n_of_m">%1$d of %2$d texts</string>
+    <string name="import_failed">Import from phone did not finish</string>
+    <string name="import_started">Import started. Progress is in the notification.</string>
+    <string name="import_busy">Another task is still running. Try again when it finishes.</string>
+    <string name="channel_import">Import</string>
     <string name="battery_title">Reliable notifications</string>
     <string name="battery_message">To make sure new messages alert you instantly, allow Flip Messages to ignore battery optimizations.</string>
     <string name="allow">Allow</string>
@@ -807,6 +813,10 @@
     <string name="unread_new">%1$d new</string>
     <string name="unread_new_max">99+ new</string>
     <string name="main_all_read">All read</string>
+    <plurals name="import_notif_added">
+        <item quantity="one">%d new message added</item>
+        <item quantity="other">%d new messages added</item>
+    </plurals>
     <plurals name="main_chats">
         <item quantity="one">%1$d chat</item>
         <item quantity="other">%1$d chats</item>
