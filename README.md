@@ -1,60 +1,48 @@
-# Flip Messages
+# Shomer Messages
 
-A messaging app for keypad (flip) phones: texts and picture messages, fully usable
-with just the D-pad. It is a fork of
-[NovaLox](https://github.com/theOnionsAreWatching/NovaLox) by theOnionsAreWatching.
-Kotlin, Gradle, minSdk 23.
+The SMS/MMS app of the Shomer ROM for the TCL Flip 2 (4058G, Android 11): texts and
+picture messages, fully usable with the D-pad and softkeys. It is a modified version of
+[NovaLox](https://github.com/theOnionsAreWatching/NovaLox) (D-SMS) by theOnionsAreWatching.
 
-## What this fork adds on top of NovaLox
+- Package name: `com.shomer.messages` (debug build: `com.shomer.messages.debug`)
+- Kotlin, Gradle, minSdk 23, compileSdk/targetSdk 34
 
-- **Auto-reply** and **quick replies**.
-- **Hold to record** voice messages.
-- D-pad navigation work throughout the app.
-- A navy and teal theme in both light and night mode (the Settings accent picker still
-  offers the other colors).
+## What this version adds to NovaLox
 
-Identity: package `io.github.fliptools.messages`, label **Flip Messages**. The
-debug build installs as `io.github.fliptools.messages.debug`. The Kotlin namespace is
-still upstream's (`io.github.theonionsarewatching.nova`).
+- Auto-reply and quick replies
+- Hold OK to record a voice message, with an on-screen indicator
+- "Remind me": snooze a text so it comes back at a set time
+- Forward a whole message from its menu
+- Import of the phone's existing messages that runs in the background, can be re-run
+  and shows a progress notification
+- Navy and teal default theme
+
+The device-management link of the build this came from (policy client, incoming SMS/MMS
+filters, outgoing per-recipient gates) was removed; the app behaves as if everything is
+allowed.
 
 ## Building
 
-```
-./gradlew assembleRelease        # or assembleDebug
-```
-
-Needs JDK 17 and the Android SDK (compileSdk 34). Release signing reads
-`SIGNING_KEYSTORE_PATH`, `SIGNING_KEYSTORE_PASSWORD`, `SIGNING_KEY_ALIAS` and
-`SIGNING_KEY_PASSWORD` from the environment; without them the release build is
-signed with the debug key.
-
-The in-app update checker is off unless you pass the GitHub repo that publishes
-releases:
+Needs JDK 17 and the Android SDK.
 
 ```
-./gradlew assembleRelease -PupdateRepo=owner/repo
+./gradlew assembleRelease        # app/build/outputs/apk/release/app-release.apk
+./gradlew assembleDebug          # app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The release workflow in `.github/workflows/` passes its own repository, and expects
-a release asset named `FlipMessages-vX.Y.Z.apk`.
+Release signing reads `SIGNING_KEYSTORE_PATH`, `SIGNING_KEYSTORE_PASSWORD`,
+`SIGNING_KEY_ALIAS` and `SIGNING_KEY_PASSWORD` from the environment; without them the
+release build is signed with the debug key. The in-app update checker is off unless you
+pass `-PupdateRepo=owner/repo` (a GitHub repo whose releases carry the APK).
 
-## What was removed
-
-This app came out of a ROM where it obeyed a device-management agent. That link is
-gone; the app now behaves as if everything is allowed:
-
-- The policy client (a content provider lookup, the policy-changed broadcast
-  receiver, the refresh at startup) and its manifest permission.
-- Incoming filters: the SMS filter (one-time codes only / whitelist) and the MMS
-  refusal before download.
-- Outgoing gates: per-recipient SMS and MMS checks in the sender, the respond-via-message
-  service and the compose screen, and the group MMS block.
-- The auto-reply and scheduled-send switch (scheduled sends were cancelled, the
-  schedule option refused).
-- The "one-time codes only" conversation list and the hidden compose button.
+Design notes from upstream are in `docs/`.
 
 ## Credits and license
 
-Based on NovaLox, (c) theOnionsAreWatching. Licensed under the PolyForm
-Noncommercial License 1.0.0 (see `LICENSE.md`). The upstream README is kept as
-`UPSTREAM-README.md`, and the original design notes live in `docs/`.
+Based on [NovaLox](https://github.com/theOnionsAreWatching/NovaLox), copyright
+theOnionsAreWatching, modified by Shomer in 2026. Licensed under the
+[PolyForm Noncommercial License 1.0.0](LICENSE.md): use, copying and changes are allowed
+for noncommercial purposes only. See [NOTICE](NOTICE) and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Required Notice: Copyright theOnionsAreWatching (https://github.com/theOnionsAreWatching/NovaLox)

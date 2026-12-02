@@ -1,0 +1,27 @@
+Shomer Messages (com.shomer.messages)
+
+Required Notice: Copyright theOnionsAreWatching (https://github.com/theOnionsAreWatching/NovaLox)
+
+This is a modified version of NovaLox (D-SMS) by theOnionsAreWatching,
+https://github.com/theOnionsAreWatching/NovaLox, licensed under the PolyForm
+Noncommercial License 1.0.0 (see LICENSE.md, or
+https://polyformproject.org/licenses/noncommercial/1.0.0).
+Modified by Shomer in 2026 (package renamed to com.shomer.messages, keypad features
+added, device-management hooks removed).
+
+The NovaLox license allows noncommercial use only. Upstream's README asks anyone who
+wants to use or distribute it commercially (for example preinstalled on phones that are
+sold) to ask the author for permission.
+
+Third-party material in this source tree (details in THIRD_PARTY_NOTICES.md):
+- Reaction parsing ported from DPAD Messaging (https://github.com/UncleAndy123/DPAD-Messaging),
+  MIT License, Copyright (c) 2025 DPAD Messaging.
+- app/src/main/kotlin/net/ypresto/androidtranscoder/engine/*.java: EGL surface helpers
+  from android-transcoder (https://github.com/ypresto/android-transcoder), originally
+  from the Android Open Source Project CTS, Copyright (C) 2013 The Android Open Source
+  Project, Apache License 2.0.
+
+Libraries pulled in at build time (not in this tree) include android-smsmms
+(https://github.com/tibbi/android-smsmms, fork of klinker41/android-smsmms, Apache
+License 2.0), AndroidX, Material Components, Kotlin coroutines, Room and Coil (Apache
+License 2.0).

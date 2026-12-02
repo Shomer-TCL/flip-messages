@@ -80,10 +80,10 @@ object SystemMmsSender {
             // SIM won't say the number, the trustworthy learned set (send-path
             // + majority vote since 0.9.99) can.
             selfNumber = try {
-                io.github.theonionsarewatching.nova.util.Prefs.get(context)
+                com.shomer.messages.util.Prefs.get(context)
                     .learnedOwnNumbers.firstOrNull()?.takeIf { it.length >= 7 }
             } catch (_: Exception) { null }
-            io.github.theonionsarewatching.nova.util.DiagLog.log(
+            com.shomer.messages.util.DiagLog.log(
                 context, "mms-email",
                 "email send: SIM gave no number, learned supplied=" + (selfNumber != null)
             )
@@ -103,12 +103,12 @@ object SystemMmsSender {
             else selfNumber
             req.from = EncodedStringValue(fromVal)
             if (fromVal != selfNumber) {
-                io.github.theonionsarewatching.nova.util.DiagLog.log(
+                com.shomer.messages.util.DiagLog.log(
                     context, "mms-email", "email From normalized: $selfNumber -> $fromVal"
                 )
             }
         }
-        io.github.theonionsarewatching.nova.util.DiagLog.log(
+        com.shomer.messages.util.DiagLog.log(
             context, "mms-send",
             "from=" + (selfNumber ?: "insert-address-token")
         )
@@ -116,8 +116,8 @@ object SystemMmsSender {
         // subscription itself, not from a message row someone else wrote
         if (selfNumber != null) {
             try {
-                val p = io.github.theonionsarewatching.nova.util.Prefs.get(context)
-                val n = io.github.theonionsarewatching.nova.util.PhoneUtils.normalize(selfNumber)
+                val p = com.shomer.messages.util.Prefs.get(context)
+                val n = com.shomer.messages.util.PhoneUtils.normalize(selfNumber)
                 if (n.isNotBlank() && n !in p.learnedOwnNumbers) {
                     p.learnedOwnNumbers = p.learnedOwnNumbers + n
                 }
@@ -185,7 +185,7 @@ object SystemMmsSender {
                 String(pp.contentType ?: ByteArray(0)) + ":" +
                     (pp.contentLocation?.let { String(it) } ?: "<no-name>")
             }
-            io.github.theonionsarewatching.nova.util.DiagLog.log(
+            com.shomer.messages.util.DiagLog.log(
                 context, "mms-email", "email pdu parts: $partDesc"
             )
         }
@@ -243,7 +243,7 @@ object SystemMmsSender {
             putBoolean(SmsManager.MMS_CONFIG_GROUP_MMS_ENABLED, groupMms)
             putInt(
                 SmsManager.MMS_CONFIG_MAX_MESSAGE_SIZE,
-                io.github.theonionsarewatching.nova.util.CarrierMms.limits(context).maxBytes
+                com.shomer.messages.util.CarrierMms.limits(context).maxBytes
             )
             // Carrier transcoding (Verizon -> QCELP audio, heavy image
             // recompression) is driven by the capabilities we advertise. These
@@ -251,14 +251,14 @@ object SystemMmsSender {
             // HTTP headers — the same channel Verizon Message+ uses. The
             // library never passes them, which is why setting MmsConfig's
             // static UA had no effect on the wire.
-            io.github.theonionsarewatching.nova.util.MmsUserAgent
+            com.shomer.messages.util.MmsUserAgent
                 .applyToOverrides(context, this)
         }
 
         val sentIntent = Intent(
-            context, io.github.theonionsarewatching.nova.sms.MmsSentReceiverImpl::class.java
+            context, com.shomer.messages.sms.MmsSentReceiverImpl::class.java
         ).apply {
-            putExtra(io.github.theonionsarewatching.nova.sms.Sender.EXTRA_MESSAGE_ID, appMessageId)
+            putExtra(com.shomer.messages.sms.Sender.EXTRA_MESSAGE_ID, appMessageId)
             putExtra("content_uri", messageUri?.toString())
             putExtra("file_path", sendFile.absolutePath)
         }

@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "io.github.theonionsarewatching.nova"
+    namespace = "com.shomer.messages"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "io.github.fliptools.messages"
+        applicationId = "com.shomer.messages"
         minSdk = 23
         targetSdk = 34
         versionCode = 129
