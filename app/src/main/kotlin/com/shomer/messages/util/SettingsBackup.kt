@@ -40,7 +40,7 @@ object SettingsBackup {
         "learned_own_numbers", "learned_numbers_reset_v99", "phantoms_purged",
         "snippet_words_fixed", "bg_legacy_normalized", "broadcast_copy_map",
         "auto_retry_ids", "contacts_refreshed_at",
-        // update-check bookkeeping (device-specific, never restored)
+        // left over from the removed in-app updater (device-specific, never restored)
         "pending_update_dl_id", "pending_update_tag", "last_notified_update_tag",
         "last_update_check", "zoom_labels_v2"
     )

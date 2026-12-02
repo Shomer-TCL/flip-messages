@@ -515,38 +515,6 @@ class SettingsActivity : BaseActivity() {
                         Toast.LENGTH_LONG).show()
                 }
             }
-            find("check_updates") {
-                val ctx = requireContext()
-                com.shomer.messages.ui.DsmsToast.makeText(ctx, R.string.checking_updates, Toast.LENGTH_SHORT).show()
-                viewLifecycleOwner.lifecycleScope.launch {
-                    val current = try {
-                        ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "0"
-                    } catch (_: Exception) { "0" }
-                    val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        com.shomer.messages.util.UpdateChecker.check(current)
-                    }
-                    when (result) {
-                        is com.shomer.messages.util.UpdateChecker.Check.UpToDate ->
-                            com.shomer.messages.ui.DsmsToast.makeText(ctx,
-                                getString(R.string.up_to_date_detail, current, result.latestTag),
-                                Toast.LENGTH_LONG).show()
-                        is com.shomer.messages.util.UpdateChecker.Check.Failed ->
-                            com.shomer.messages.ui.DsmsToast.makeText(ctx, R.string.update_check_failed, Toast.LENGTH_LONG).show()
-                        is com.shomer.messages.util.UpdateChecker.Check.UpdateAvailable -> {
-                            val release = result.release
-                            DsmsAlertBuilder(ctx)
-                                .setTitle(getString(R.string.update_available, release.tag))
-                                .setMessage(R.string.update_prompt)
-                                .setPositiveButton(R.string.download) { _, _ ->
-                                    com.shomer.messages.util.UpdateChecker.download(ctx, release)
-                                    com.shomer.messages.ui.DsmsToast.makeText(ctx, R.string.update_downloading, Toast.LENGTH_LONG).show()
-                                }
-                                .setNegativeButton(R.string.later, null)
-                                .show()
-                        }
-                    }
-                }
-            }
             find("import_phone") {
                 val ok = com.shomer.messages.util.PhoneImport.startManual(requireContext())
                 com.shomer.messages.ui.DsmsToast.makeText(requireContext(),
@@ -1922,6 +1890,5 @@ class SoftkeyConfigActivity : BaseActivity() {
 }
 
 
-/** The repo the About screen links to: this build's release repo, else upstream NovaLox. */
-internal fun aboutRepo(): String =
-    com.shomer.messages.BuildConfig.UPDATE_REPO.ifBlank { "theOnionsAreWatching/NovaLox" }
+/** The repo the About screen links to: upstream NovaLox. */
+internal fun aboutRepo(): String = "theOnionsAreWatching/NovaLox"

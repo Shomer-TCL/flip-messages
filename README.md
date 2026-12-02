@@ -32,8 +32,8 @@ Needs JDK 17 and the Android SDK.
 
 Release signing reads `SIGNING_KEYSTORE_PATH`, `SIGNING_KEYSTORE_PASSWORD`,
 `SIGNING_KEY_ALIAS` and `SIGNING_KEY_PASSWORD` from the environment; without them the
-release build is signed with the debug key. The in-app update checker is off unless you
-pass `-PupdateRepo=owner/repo` (a GitHub repo whose releases carry the APK).
+release build is signed with the debug key. The app has no in-app updater; Shomer
+updates come from the phone's own updater.
 
 Design notes from upstream are in `docs/`.
 

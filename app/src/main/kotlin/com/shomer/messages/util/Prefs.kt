@@ -49,20 +49,6 @@ class Prefs(context: Context) {
     }
     val autoDownloadMms: Boolean
         get() = sp.getBoolean("auto_download_mms", true)
-    val deleteApkAfterUpdate: Boolean
-        get() = sp.getBoolean("delete_apk_after_update", true)
-    var pendingUpdateDownloadId: Long
-        get() = sp.getLong("pending_update_dl_id", -1L)
-        set(v) = sp.edit().putLong("pending_update_dl_id", v).apply()
-    var pendingUpdateTag: String
-        get() = sp.getString("pending_update_tag", "") ?: ""
-        set(v) = sp.edit().putString("pending_update_tag", v).apply()
-    var lastNotifiedUpdateTag: String
-        get() = sp.getString("last_notified_update_tag", "") ?: ""
-        set(v) = sp.edit().putString("last_notified_update_tag", v).apply()
-    var lastUpdateCheck: Long
-        get() = sp.getLong("last_update_check", 0L)
-        set(v) = sp.edit().putLong("last_update_check", v).apply()
     val appZoom: Float
         // default = real 0.9, labelled "100%"
         get() = ZoomSteps.snapZoom(sp.getString("app_zoom", "0.9")).toFloat()

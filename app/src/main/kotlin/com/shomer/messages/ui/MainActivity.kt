@@ -191,14 +191,6 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
             askFirstRunPermissions()
             runOnboardingChain()
             loadConversations()
-            maybeCheckUpdates()
-            lifecycleScope.launch {
-                val current = try {
-                    packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
-                } catch (_: Exception) { "0" }
-                com.shomer.messages.util.UpdateChecker
-                    .cleanupInstalledUpdate(this@MainActivity, current)
-            }
             repo.cleanRecycleBin()
             repo.refreshContactNames()
             if (binding.gateView.visibility == View.GONE && binding.convoList.childCount == 0) {
@@ -429,42 +421,6 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     }
 
     // ============================== menus ==============================
-
-    /** Quiet weekly update check; only speaks up when there IS an update. */
-    private fun maybeCheckUpdates() {
-        val now = System.currentTimeMillis()
-        if (now - prefs.lastUpdateCheck < 7L * 24 * 60 * 60 * 1000) return
-        prefs.lastUpdateCheck = now
-        lifecycleScope.launch {
-            val current = try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
-            } catch (_: Exception) { "0" }
-            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                com.shomer.messages.util.UpdateChecker.check(current)
-            }
-            val release = (result as? com.shomer.messages.util.UpdateChecker.Check.UpdateAvailable)?.release
-            if (release != null && release.tag == prefs.lastNotifiedUpdateTag) return@launch
-            if (release != null && !isFinishing) {
-                // the "asked already" flag is written in the BUTTONS, not
-                // before showing: a prompt that dies without interaction
-                // (rotation, backgrounding) asks again next launch, and
-                // "Later" silences THIS version until a newer tag appears
-                DsmsAlertBuilder(this@MainActivity)
-                    .setTitle(getString(R.string.update_available, release.tag))
-                    .setMessage(R.string.update_prompt)
-                    .setPositiveButton(R.string.download) { _, _ ->
-                        prefs.lastNotifiedUpdateTag = release.tag
-                        com.shomer.messages.util.UpdateChecker.download(this@MainActivity, release)
-                        com.shomer.messages.ui.DsmsToast.makeText(this@MainActivity, R.string.update_downloading,
-                            android.widget.Toast.LENGTH_LONG).show()
-                    }
-                    .setNegativeButton(R.string.later) { _, _ ->
-                        prefs.lastNotifiedUpdateTag = release.tag
-                    }
-                    .show()
-            }
-        }
-    }
 
     private fun setHeaderFocusable(on: Boolean) {
         binding.btnSettings.isFocusable = on

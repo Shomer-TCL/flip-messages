@@ -15,11 +15,6 @@ android {
         versionCode = 129
         versionName = "0.9.129"
         vectorDrawables.useSupportLibrary = true
-        // GitHub "owner/repo" whose releases the in-app updater reads.
-        // Empty (the default for local builds) switches the updater off;
-        // the release workflow passes -PupdateRepo=<this repository>.
-        val updateRepo = (project.findProperty("updateRepo") as String?).orEmpty()
-        buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
     }
 
     signingConfigs {
