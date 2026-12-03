@@ -9,9 +9,9 @@ import android.view.KeyEvent
 import android.view.View
 import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
-import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.shomer.messages.R
+import com.shomer.messages.dpad.Dpad
 import com.shomer.messages.data.GroupMode
 import com.shomer.messages.data.Repo
 import com.shomer.messages.databinding.ActivityComposeBinding
@@ -54,7 +54,7 @@ class ComposeActivity : BaseActivity() {
         groupMode = if (prefs.defaultGroupMode == "group_mms") GroupMode.GROUP_MMS else GroupMode.BROADCAST
 
         suggestionAdapter = SuggestionAdapter { pick(it) }
-        binding.suggestionList.layoutManager = LinearLayoutManager(this)
+        binding.suggestionList.layoutManager = SteadyLinearLayoutManager(this)
         binding.suggestionList.adapter = suggestionAdapter
 
         binding.btnBack.setOnClickListener { goBack() }
@@ -787,10 +787,7 @@ class ComposeActivity : BaseActivity() {
                 return true
             }
             // OK in the box confirms what was typed (acts on key-up)
-            if (binding.recipientInput.hasFocus() &&
-                (event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
-                    event.keyCode == KeyEvent.KEYCODE_ENTER)
-            ) {
+            if (binding.recipientInput.hasFocus() && Dpad.isOk(event.keyCode)) {
                 if (event.action == KeyEvent.ACTION_UP) confirmTypedInPick()
                 return true
             }

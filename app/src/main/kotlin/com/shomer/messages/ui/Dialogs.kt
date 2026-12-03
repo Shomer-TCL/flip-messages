@@ -231,6 +231,8 @@ object Dialogs {
             setPadding(dp(22), dp(8), dp(22), dp(8))
         }
         scroll.addView(tv)
+        // fixed 60 dp steps through the text, then on to the buttons
+        scroll.setOnKeyListener { _, _, ev -> com.shomer.messages.dpad.Dpad.stepTextScroll(scroll, ev) }
         return scroll
     }
 

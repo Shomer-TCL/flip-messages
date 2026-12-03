@@ -80,7 +80,7 @@ object LongTextReader {
                     true
                 }
                 // OK closes the reader (on key-up)
-                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                     if (ev.action == KeyEvent.ACTION_UP && ev.repeatCount == 0) dialog.dismiss()
                     true
                 }

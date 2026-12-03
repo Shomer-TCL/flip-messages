@@ -374,7 +374,7 @@ object AudioPlayerDialog {
         dialog.setOnKeyListener { _, code, event ->
             val up = event.action == KeyEvent.ACTION_UP && !event.isCanceled
             when (code) {
-                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                     if (up) togglePlay(); return@setOnKeyListener true
                 }
                 KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {

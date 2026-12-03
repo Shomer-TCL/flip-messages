@@ -281,7 +281,8 @@ object EmojiPicker {
         dialog.setOnKeyListener { _, code, event ->
             val action: (() -> Unit)? = when (code) {
                 android.view.KeyEvent.KEYCODE_BACK -> { { back() } }
-                android.view.KeyEvent.KEYCODE_DPAD_CENTER, android.view.KeyEvent.KEYCODE_ENTER -> { { select() } }
+                android.view.KeyEvent.KEYCODE_DPAD_CENTER, android.view.KeyEvent.KEYCODE_ENTER,
+                android.view.KeyEvent.KEYCODE_NUMPAD_ENTER -> { { select() } }
                 android.view.KeyEvent.KEYCODE_DEL, android.view.KeyEvent.KEYCODE_CLEAR -> { {
                     if (session.picks.isNotEmpty()) {
                         session.picks.removeAt(session.picks.lastIndex)

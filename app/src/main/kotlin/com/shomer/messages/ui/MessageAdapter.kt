@@ -675,9 +675,7 @@ class MessageAdapter(
                 }
             }
             holder.itemView.setOnKeyListener { v, keyCode, ev ->
-                if (keyCode != android.view.KeyEvent.KEYCODE_DPAD_CENTER &&
-                    keyCode != android.view.KeyEvent.KEYCODE_ENTER
-                ) return@setOnKeyListener false
+                if (!com.shomer.messages.dpad.Dpad.isOk(keyCode)) return@setOnKeyListener false
                 when {
                     ev.action == android.view.KeyEvent.ACTION_DOWN && ev.repeatCount == 0 -> {
                         fired = false; v.postDelayed(fire, half); false

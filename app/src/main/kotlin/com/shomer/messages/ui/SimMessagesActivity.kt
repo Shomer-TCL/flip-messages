@@ -3,6 +3,7 @@ package com.shomer.messages.ui
 import android.os.Bundle
 import android.view.View
 import android.widget.*
+import com.shomer.messages.dpad.Dpad
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -25,7 +26,7 @@ class SimMessagesActivity : BaseActivity() {
         })
         status = TextView(this).apply { textSize = 13f; setPadding(8, 4, 8, 4) }
         root.addView(status)
-        list = ListView(this).apply { divider = null }
+        list = ListView(this).apply { divider = null; Dpad.clearSelector(this) }
         root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
         val keys = com.shomer.messages.databinding.ViewSoftkeyBarBinding.inflate(layoutInflater)
         root.addView(keys.root); setContentView(root)
@@ -35,6 +36,10 @@ class SimMessagesActivity : BaseActivity() {
         list.setOnItemClickListener { _, _, pos, _ -> if (!busy) rows.getOrNull(pos)?.let { read(it) } }
         chooseSim()
     }
+    // one row per Up/Down press on the message list
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean =
+        (::list.isInitialized && Dpad.stepList(list, event)) || super.dispatchKeyEvent(event)
+
     private fun failure(code: SimFailure) = when (code) {
         SimFailure.ROLE -> "Set D-SMS as the default SMS app first."
         SimFailure.PHONE_PERMISSION -> "Phone permission missing. Check app permissions."
@@ -90,7 +95,7 @@ class SimMessagesActivity : BaseActivity() {
                                 val v = super.getView(pos, old, parent)
                                 v.findViewById<TextView>(android.R.id.text1).apply { text = rows[pos].address.ifBlank { "Unknown sender" }; textSize = 16f }
                                 v.findViewById<TextView>(android.R.id.text2).apply { text = rows[pos].body; textSize = 13f; maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }
-                                v.background = ThemeUtils.dialogRowBackground(this@SimMessagesActivity)
+                                Dpad.paintRow(v)
                                 return v
                             }
                         }

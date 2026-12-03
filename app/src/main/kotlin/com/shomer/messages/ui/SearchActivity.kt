@@ -5,7 +5,6 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.lifecycle.lifecycleScope
-import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.shomer.messages.R
 import com.shomer.messages.data.Repo
@@ -28,7 +27,7 @@ class SearchActivity : BaseActivity() {
         repo = Repo.get(this)
 
         adapter = ResultAdapter { open(it) }
-        binding.resultList.layoutManager = LinearLayoutManager(this)
+        binding.resultList.layoutManager = SteadyLinearLayoutManager(this)
         binding.resultList.adapter = adapter
 
         binding.btnBack.setOnClickListener { finish() }

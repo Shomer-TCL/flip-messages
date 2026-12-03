@@ -553,7 +553,7 @@ class MediaViewerActivity : BaseActivity() {
                 }
                 return true
             }
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                 if (event.action == KeyEvent.ACTION_UP) {
                     if (iv != null) { iv.toggle(); onZoomChanged() } else playCurrent()
                 }

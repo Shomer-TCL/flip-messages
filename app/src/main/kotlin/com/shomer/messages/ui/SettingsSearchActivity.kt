@@ -6,6 +6,7 @@ import android.view.View
 import android.widget.*
 import androidx.preference.PreferenceManager
 import com.shomer.messages.R
+import com.shomer.messages.dpad.Dpad
 import com.shomer.messages.ui.settings.SettingsActivity
 
 /** A keypad-first setting index, independent of private message search. */
@@ -14,6 +15,14 @@ class SettingsSearchActivity : BaseActivity() {
     private val entries = ArrayList<Entry>()
     private var openedSetting = false
     private var queryBeforeEdit = ""
+    private var resultsList: ListView? = null
+
+    // one row per Up/Down press on the results; at the top, Up goes back to the field
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        val list = resultsList
+        if (list != null && Dpad.stepList(list, event)) return true
+        return super.dispatchKeyEvent(event)
+    }
     override fun onRestart() {
         super.onRestart()
         if (openedSetting) recreate()
@@ -29,7 +38,8 @@ class SettingsSearchActivity : BaseActivity() {
         b.searchInput.hint = "Find a setting"
         b.btnBack.visibility = View.GONE
         b.btnSearchGo.visibility = View.GONE
-        val list = ListView(this).apply { divider = null }
+        val list = ListView(this).apply { divider = null; Dpad.clearSelector(this) }
+        resultsList = list
         val parent = b.resultList.parent as android.view.ViewGroup
         parent.addView(list, android.view.ViewGroup.LayoutParams(-1, -1))
         b.resultList.visibility = View.GONE
@@ -72,7 +82,7 @@ class SettingsSearchActivity : BaseActivity() {
                     val v = super.getView(pos, old, parent)
                     v.findViewById<TextView>(android.R.id.text1).apply { text = shown[pos].title; textSize = 16f }
                     v.findViewById<TextView>(android.R.id.text2).apply { text = shown[pos].detail; textSize = 13f; maxLines = 3 }
-                    v.background = ThemeUtils.dialogRowBackground(this@SettingsSearchActivity)
+                    Dpad.paintRow(v)
                     return v
                 }
             }
