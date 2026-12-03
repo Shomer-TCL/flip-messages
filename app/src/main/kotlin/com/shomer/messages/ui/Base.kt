@@ -20,7 +20,7 @@ object ThemeUtils {
     /** Theme pref value ("system" / "light" / "dark") -> AppCompat mode. */
     fun nightModeFor(pref: String?): Int = when (pref) {
         "light" -> AppCompatDelegate.MODE_NIGHT_NO
-        "dark", "black", "midnight", "forest", "graphite", "dusk" -> AppCompatDelegate.MODE_NIGHT_YES
+        "dark", "black", "midnight", "forest", "graphite", "dusk", "shomer" -> AppCompatDelegate.MODE_NIGHT_YES
         "paper", "linen" -> AppCompatDelegate.MODE_NIGHT_NO
         else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
     }
@@ -74,6 +74,7 @@ object ThemeUtils {
         "brown" -> R.style.Accent_Brown
         "slate" -> R.style.Accent_Slate
         "blue" -> R.style.Accent_Blue
+        "shomer" -> R.style.Accent_Shomer
         else -> R.style.Accent_Teal
     }
 
@@ -109,6 +110,7 @@ object ThemeUtils {
             "brown" -> R.color.accent_brown
             "slate" -> R.color.accent_slate
             "blue" -> R.color.accent_blue
+            "shomer" -> R.color.accent_shomer
             else -> R.color.accent_teal
         }
     )
@@ -316,6 +318,7 @@ object ThemeUtils {
     fun palette(context: Context): Palette? {
         fun c(h: String) = Color.parseColor(h)
         return when (Prefs.get(context).theme) {
+        "shomer" -> Palette(c("#0B0E13"), c("#161B22"), c("#F2F4F7"), c("#1E2A3C"), c("#24426E"))
         "graphite" -> Palette(c("#191F27"), c("#252D38"), c("#F0F3F7"), c("#303B48"), c("#3C4B5D"))
         "dusk" -> Palette(c("#24212C"), c("#302C3B"), c("#F4EFF7"), c("#3D354A"), c("#50445F"))
         "linen" -> Palette(c("#F6F2EA"), c("#FFFCF6"), c("#322F29"), c("#EAE3D7"), c("#DCD3C3"))
@@ -325,6 +328,7 @@ object ThemeUtils {
 
     /** ThemeFull_* overlay for the theme pref, 0 for Light/Dark/System. */
     fun fullThemeStyle(theme: String): Int = when (theme) {
+        "shomer" -> R.style.ThemeFull_Shomer
         "graphite" -> R.style.ThemeFull_Graphite
         "dusk" -> R.style.ThemeFull_Dusk
         "linen" -> R.style.ThemeFull_Linen

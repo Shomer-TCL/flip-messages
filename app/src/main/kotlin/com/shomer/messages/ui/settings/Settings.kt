@@ -655,6 +655,7 @@ class SettingsActivity : BaseActivity() {
             return listOf(
                 Triple("system", getString(R.string.accent_system),
                     com.shomer.messages.ui.ThemeUtils.accentColor(ctx)),
+                Triple("shomer", getString(R.string.accent_shomer_name), c(R.color.accent_shomer)),
                 Triple("blue", getString(R.string.accent_blue_name), c(R.color.accent_blue)),
                 Triple("teal", getString(R.string.accent_teal_name), c(R.color.accent_teal)),
                 Triple("green", getString(R.string.accent_green_name), c(R.color.accent_green)),
@@ -691,6 +692,7 @@ class SettingsActivity : BaseActivity() {
             // (fill, ring): page colour of the theme, ring = its surface/text
             "light" -> 0xFFF4F4F6.toInt() to 0xFF9E9E9E.toInt()
             "dark" -> 0xFF2A2A2E.toInt() to 0xFF9E9E9E.toInt()
+            "shomer" -> 0xFF0B0E13.toInt() to 0xFF3D8BFF.toInt()
             "graphite" -> 0xFF191F27.toInt() to 0xFFB6C3D3.toInt()
             "dusk" -> 0xFF24212C.toInt() to 0xFFC5B7CE.toInt()
             "linen" -> 0xFFF6F2EA.toInt() to 0xFF6C6357.toInt()

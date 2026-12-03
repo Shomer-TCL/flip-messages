@@ -58,7 +58,7 @@ class SettingsSearchActivity : BaseActivity() {
                 if (title.isBlank() || key.startsWith("open_") || key == "about_footer") continue
                 val stored = when (key) {
                     "theme" -> com.shomer.messages.util.Prefs.get(this).theme
-                    "accent_picker" -> sp.getString("accent", "system").orEmpty()
+                    "accent_picker" -> sp.getString("accent", "shomer").orEmpty()
                     else -> sp.all[key]?.toString() ?: text("defaultValue")
                 }
                 val labels = parser.getAttributeResourceValue(ns, "entries", 0)

@@ -8,6 +8,15 @@ class Prefs(context: Context) {
     private val appContext: Context = context.applicationContext
     val sp: SharedPreferences = PreferenceManager.getDefaultSharedPreferences(context)
 
+    init {
+        // Shomer modern look (modern-1): once, move every install to the
+        // Shomer theme and Shomer blue. The user can pick another after.
+        if (!sp.getBoolean("shomer_modern_applied", false)) {
+            sp.edit().putString("theme", "shomer").putString("accent", "shomer")
+                .putBoolean("shomer_modern_applied", true).apply()
+        }
+    }
+
     // ---- first run / import ----
     var importDone: Boolean
         get() = sp.getBoolean("import_done", false)
@@ -85,11 +94,11 @@ class Prefs(context: Context) {
     // system / light / dark
     // Canonical aliases also migrate old settings restored from a backup, without
     // losing the user's light/dark choice or changing their independent accent.
-    val theme: String get() = when (val saved = sp.getString("theme", "system")) {
+    val theme: String get() = when (val saved = sp.getString("theme", "shomer")) {
         "black", "midnight" -> "graphite"
         "forest" -> "dusk"
         "paper" -> "linen"
-        "system", "light", "dark", "graphite", "dusk", "linen" -> saved!!
+        "system", "light", "dark", "graphite", "dusk", "linen", "shomer" -> saved!!
         else -> "system"
     }
     // dark-theme chat background: "default" = plain dark, "same" = reuse the
@@ -100,7 +109,7 @@ class Prefs(context: Context) {
             sp.edit().putString("dark_chat_bg", v).apply()
             ThemeDebug.logWrite(appContext, "dark_chat_bg", v)
         }
-    val accent: String get() = sp.getString("accent", "teal") ?: "teal"
+    val accent: String get() = sp.getString("accent", "shomer") ?: "shomer"
     val msgTextSp: Float get() = (sp.getString("msg_text_size", "16") ?: "16").toFloatOrNull() ?: 16f
     // media thumbnail max edge (dp); smaller default than the old 220
     val thumbMaxDp: Int get() = (sp.getString("thumb_max", "160") ?: "160").toIntOrNull() ?: 160

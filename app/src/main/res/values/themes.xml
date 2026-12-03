@@ -115,6 +115,11 @@
         <item name="android:paddingRight">14dp</item>
     </style>
 
+    <style name="Accent_Shomer" parent="">
+        <item name="colorAccent">@color/accent_shomer</item>
+        <item name="colorPrimary">@color/accent_shomer</item>
+        <item name="colorControlActivated">@color/accent_shomer</item>
+    </style>
     <style name="Accent_Blue" parent="">
         <item name="colorAccent">@color/accent_blue</item>
         <item name="colorPrimary">@color/accent_blue</item>
@@ -227,6 +232,37 @@
     </style>
     <!-- full themes: applied on top of Theme.DSMS + accent;
          Midnight/Forest/Black run in dark mode, Paper in light mode -->
+    <!-- Shomer modern look (store-2 palette) -->
+    <style name="ThemeFull_Shomer" parent="">
+        <item name="android:windowBackground">#0B0E13</item>
+        <item name="android:colorBackground">#0B0E13</item>
+        <item name="colorSurface">#161B22</item>
+        <item name="colorSurfaceContainerLowest">#0B0E13</item>
+        <item name="colorSurfaceContainerLow">#161B22</item>
+        <item name="colorSurfaceContainer">#161B22</item>
+        <item name="colorSurfaceContainerHigh">#1E2A3C</item>
+        <item name="colorSurfaceContainerHighest">#1E2A3C</item>
+        <item name="colorSurfaceVariant">#2A313C</item>
+        <item name="colorOnSurface">#F2F4F7</item>
+        <item name="colorOnBackground">#F2F4F7</item>
+        <item name="colorOnSurfaceVariant">#9AA4B2</item>
+        <item name="colorOutline">#9AA4B2</item>
+        <item name="colorOutlineVariant">#339AA4B2</item>
+        <item name="android:textColorPrimary">#F2F4F7</item>
+        <item name="android:textColorSecondary">#9AA4B2</item>
+        <item name="android:textColorTertiary">#9AA4B2</item>
+        <item name="android:textColorHint">#9AA4B2</item>
+        <item name="android:statusBarColor">#0B0E13</item>
+        <item name="android:navigationBarColor">#0B0E13</item>
+        <item name="dsmsText">#F2F4F7</item>
+        <item name="dsmsSurface">#161B22</item>
+        <item name="dsmsDivider">#339AA4B2</item>
+        <item name="dsmsBubbleOther">#1E2A3C</item>
+        <item name="dsmsPill">#2A313C</item>
+        <item name="dsmsRim">#263D8BFF</item>
+        <item name="dsmsTextDisabled">#61F2F4F7</item>
+        <item name="dsmsFocusFill">#4D3D8BFF</item>
+    </style>
     <style name="ThemeFull_Graphite" parent="">
         <item name="android:windowBackground">#191F27</item>
         <item name="android:colorBackground">#191F27</item>

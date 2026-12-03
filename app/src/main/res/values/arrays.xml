@@ -36,16 +36,17 @@
     </string-array>
 
     <string-array name="theme_entries">
-        <item>Follow system</item><item>Light</item><item>Dark</item>
+        <item>Shomer</item><item>Follow system</item><item>Light</item><item>Dark</item>
         <item>Graphite</item><item>Dusk</item><item>Linen</item>
     </string-array>
     <string-array name="theme_values">
-        <item>system</item><item>light</item><item>dark</item>
+        <item>shomer</item><item>system</item><item>light</item><item>dark</item>
         <item>graphite</item><item>dusk</item><item>linen</item>
     </string-array>
 
     <string-array name="accent_entries">
         <item>System (Material You, Android 12+)</item>
+        <item>Shomer blue</item>
         <item>Blue</item>
         <item>Teal</item>
         <item>Green</item>
@@ -71,6 +72,7 @@
     </string-array>
     <string-array name="accent_values">
         <item>system</item>
+        <item>shomer</item>
         <item>blue</item>
         <item>teal</item>
         <item>green</item>

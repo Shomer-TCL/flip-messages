@@ -12,8 +12,8 @@ android {
         applicationId = "com.shomer.messages"
         minSdk = 23
         targetSdk = 34
-        versionCode = 129
-        versionName = "0.9.129"
+        versionCode = 130
+        versionName = "0.9.130"
         vectorDrawables.useSupportLibrary = true
     }
 

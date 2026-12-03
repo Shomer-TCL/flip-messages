@@ -336,6 +336,8 @@
     <string name="desc_focus_stroke">Thickness of the colored outline around the focused item</string>
     <string name="desc_compose_max_lines">How tall the typing box grows before it scrolls inside</string>
     <string name="accent_system">System (Material You, Android 12+)</string>
+    <string name="accent_shomer_name">Shomer blue</string>
+    <string name="theme_shomer_name">Shomer</string>
     <string name="accent_blue_name">Blue</string>
     <string name="accent_teal_name">Teal</string>
     <string name="accent_green_name">Green</string>
