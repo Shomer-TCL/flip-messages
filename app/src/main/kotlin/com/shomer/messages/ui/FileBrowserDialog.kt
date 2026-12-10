@@ -10,7 +10,7 @@ import java.io.File
 /**
  * A tiny D-pad file browser, used when the phone has no system file picker.
  * A plain list popup: "Up a folder", then folders, then matching files.
- * Starts in Download; can go up to the phone storage root but no higher.
+ * Starts in Download. Restore can confine browsing to a selected folder.
  * Picking a file calls [onPick] with a file:// Uri and the file name.
  */
 object FileBrowserDialog {
@@ -19,33 +19,42 @@ object FileBrowserDialog {
         activity: Activity,
         suffixes: List<String>,
         onPick: (Uri, String) -> Unit,
-        start: File? = null
+        start: File? = null,
+        boundary: File? = null
     ) {
         @Suppress("DEPRECATION")
-        val root = Environment.getExternalStorageDirectory()
+        val root = boundary ?: Environment.getExternalStorageDirectory()
         @Suppress("DEPRECATION")
         val dir = start ?: Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        open(activity, root, dir, suffixes, onPick)
+        open(activity, root, dir, suffixes, onPick, confined = boundary != null)
     }
 
     private fun open(
         activity: Activity, root: File, dir: File,
-        suffixes: List<String>, onPick: (Uri, String) -> Unit
+        suffixes: List<String>, onPick: (Uri, String) -> Unit,
+        confined: Boolean
     ) {
         if (activity.isFinishing) return
+        if (confined && !inside(root, dir)) return
         val listed = try { dir.listFiles() } catch (_: Exception) { null }
         val label = labelFor(activity, root, dir)
-        val canGoUp = dir.absolutePath != root.absolutePath && dir.parentFile != null
+        val parent = dir.parentFile
+        val canGoUp = if (confined) {
+            parent != null && inside(root, parent)
+        } else dir.absolutePath != root.absolutePath && parent != null
 
         val entries = ArrayList<Pair<String, () -> Unit>>()
         if (canGoUp) entries.add(activity.getString(R.string.browse_up) to {
-            open(activity, root, dir.parentFile!!, suffixes, onPick)
+            open(activity, root, parent!!, suffixes, onPick, confined)
         })
         if (listed != null) {
-            listed.filter { it.isDirectory && !it.name.startsWith(".") }
+            listed.filter { it.isDirectory && !it.name.startsWith(".") && (!confined || inside(root, it)) }
                 .sortedBy { it.name.lowercase() }
-                .forEach { d -> entries.add("${d.name}/" to { open(activity, root, d, suffixes, onPick) }) }
-            listed.filter { f -> f.isFile && suffixes.any { f.name.endsWith(it, ignoreCase = true) } }
+                .forEach { d -> entries.add("${d.name}/" to { open(activity, root, d, suffixes, onPick, confined) }) }
+            listed.filter { f ->
+                f.isFile && (!confined || inside(root, f)) &&
+                    suffixes.any { f.name.endsWith(it, ignoreCase = true) }
+            }
                 .sortedByDescending { it.name }
                 .forEach { f -> entries.add(f.name to { onPick(Uri.fromFile(f), f.name) }) }
         }
@@ -61,13 +70,21 @@ object FileBrowserDialog {
             if (canGoUp) {
                 b.setMessage(msg)
                 b.setPositiveButton(R.string.browse_up) { _, _ ->
-                    open(activity, root, dir.parentFile!!, suffixes, onPick)
+                    open(activity, root, parent!!, suffixes, onPick, confined)
                 }
             } else b.setMessage(msg)
         } else {
             b.setItems(entries.map { it.first }.toTypedArray()) { _, which -> entries[which].second() }
         }
         b.show()
+    }
+
+    private fun inside(root: File, entry: File): Boolean = try {
+        val r = root.canonicalPath
+        val path = entry.canonicalPath
+        path == r || path.startsWith(r.trimEnd(File.separatorChar) + File.separator)
+    } catch (_: Exception) {
+        false
     }
 
     private fun labelFor(activity: Activity, root: File, dir: File): String {

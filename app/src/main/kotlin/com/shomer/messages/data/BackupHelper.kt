@@ -18,8 +18,9 @@ import java.util.zip.ZipOutputStream
  * Full backup of the Nova database into a single zip:
  *   data.json      — conversations, messages, parts (metadata), elements, keywords
  *   parts/<file>   — every stored attachment file
- * Restore is replace-all: existing data is wiped, ids are remapped on insert,
- * and attachment files are copied back into app storage.
+ * Restore adds messages to Android's system store, then rebuilds the app
+ * database from the store and restores metadata. It does not delete existing
+ * system messages.
  */
 object BackupHelper {
 
@@ -59,13 +60,6 @@ object BackupHelper {
         BACKUP("nova-backup-", ".zip"), SETTINGS("nova-settings-", ".json")
     }
 
-    /** Result of a search: what was found, plus where we looked. */
-    data class Search(
-        val files: List<LocalBackup>,
-        val looked: List<String>,
-        val unreadable: List<String>
-    )
-
     private data class RestorePart(
         val oldMessageId: Long, val mime: String, val name: String,
         val storedName: String, val size: Long
@@ -77,7 +71,6 @@ object BackupHelper {
     }
 
     private const val PAGE = 500
-    const val FOLDER = "FlipMessages"
 
     // ---------------------------------------------------------------- errors
 
@@ -205,27 +198,23 @@ object BackupHelper {
 
     // ---------------------------------------------------------------- finding files
 
-    /** Backups (or settings files) reachable without a file picker:
-     *  - this app's own Download entries (MediaStore, Android 10+). After a
-     *    phone reset these are NOT visible any more (they belong to the old
-     *    install), so also:
-     *  - a direct listing of D-SMS/Backups (or Settings) at the top of
-     *    storage, the same under Download/D-SMS and on the SD card, the old
-     *    Download/D-SMS and Download, which works when the
-     *    app has all-files access (Android 11+) or on Android 9 and below. */
-    fun findLocal(context: Context, kind: FileKind): Search {
-        val out = ArrayList<LocalBackup>()
+    /** Only used when the ROM has no document picker. No recursive scan. */
+    fun legacyRestoreFolders(context: Context, kind: FileKind): List<Pair<File, String>> {
         @Suppress("DEPRECATION")
         val downloads = android.os.Environment
             .getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
-        val dirs = com.shomer.messages.ui.Saver.lookIn(context,
-            if (kind == FileKind.BACKUP) com.shomer.messages.ui.Saver.Kind.BACKUPS
-            else com.shomer.messages.ui.Saver.Kind.SETTINGS) + (downloads to "Download")
-        // say where we looked: the folders that exist, plus today's folder
-        val now = dirs.first().second
-        val looked = dirs.filter { it.first.isDirectory || it.second == "Download" || it.second == now }
-            .map { it.second }.distinct()
-        val unreadable = ArrayList<String>()
+        val saverKind = if (kind == FileKind.BACKUP) com.shomer.messages.ui.Saver.Kind.BACKUPS
+            else com.shomer.messages.ui.Saver.Kind.SETTINGS
+        return (com.shomer.messages.ui.Saver.lookIn(context, saverKind) +
+            listOf(File(downloads, "D-SMS/${saverKind.folder}") to "Download/D-SMS/${saverKind.folder}",
+                File(downloads, "D-SMS") to "Download/D-SMS", downloads to "Download"))
+            .distinctBy { it.first.absolutePath }
+    }
+
+    /** Same-install MediaStore entries and known legacy locations only. */
+    fun findLocal(context: Context, kind: FileKind): List<LocalBackup> {
+        val out = ArrayList<LocalBackup>()
+        val dirs = legacyRestoreFolders(context, kind)
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             try {
                 context.contentResolver.query(
@@ -254,112 +243,16 @@ object BackupHelper {
                     f.isFile && f.name.startsWith(kind.prefix) && f.name.endsWith(kind.ext, true)
                 }
             } catch (_: Exception) { null }
-            if (files == null) {
-                if (dir.exists() || label == "Download") unreadable.add(label)
-                continue
-            }
+            if (files == null) continue
             for (f in files) {
                 if (!f.canRead()) continue
                 out.add(LocalBackup(f.name, Uri.fromFile(f), label))
             }
         }
         // newest first: the names carry yyyyMMdd-HHmm
-        val list = out.distinctBy { it.displayName + "|" + it.where }
-            .distinctBy { it.displayName }
+        return out.distinctBy { it.displayName to it.where }
             .sortedByDescending { it.displayName }
-        return Search(list, looked, unreadable)
     }
-
-    /**
-     * Whole-phone search (restore step 2). Walks shared storage and any SD
-     * card folder by folder, looking for D-SMS backups (or settings files).
-     * A file counts when its NAME matches (nova-backup-*.zip /
-     * nova-settings-*.json) or, cheaply, its CONTENT does: a .zip whose
-     * central directory has manifest.json + data.json (backup) or
-     * settings.json (settings), or a small .json that starts with the
-     * settings format marker. Skips Android/data, Android/obb, hidden
-     * folders and anything it cannot read. Runs on the caller's (IO) thread;
-     * [cancelled] is checked between folders.
-     */
-    fun searchWholePhone(
-        context: Context, kind: FileKind,
-        cancelled: () -> Boolean,
-        progress: (dirs: Int, found: Int, current: String) -> Unit
-    ): List<LocalBackup> {
-        val roots = LinkedHashSet<File>()
-        @Suppress("DEPRECATION")
-        roots.add(android.os.Environment.getExternalStorageDirectory())
-        // SD cards: the app-specific dirs live under <volume>/Android/data/...
-        try {
-            context.getExternalFilesDirs(null).filterNotNull().forEach { d ->
-                val path = d.absolutePath
-                val cut = path.indexOf("/Android/data/")
-                if (cut > 0) roots.add(File(path.substring(0, cut)))
-            }
-        } catch (_: Exception) {}
-        val found = ArrayList<LocalBackup>()
-        val seen = HashSet<String>()
-        var dirs = 0
-        for (root in roots) {
-            val rootPath = root.absolutePath
-            val stack = ArrayDeque<Pair<File, Int>>()
-            stack.addLast(root to 0)
-            while (stack.isNotEmpty()) {
-                if (cancelled()) return found
-                val (dir, depth) = stack.removeLast()
-                val canon = try { dir.canonicalPath } catch (_: Exception) { dir.absolutePath }
-                if (!seen.add(canon)) continue        // symlink loops
-                dirs++
-                progress(dirs, found.size, dir.absolutePath.removePrefix(rootPath).ifEmpty { "/" })
-                val children = try { dir.listFiles() } catch (_: Exception) { null } ?: continue
-                for (f in children) {
-                    val name = f.name
-                    if (f.isDirectory) {
-                        if (name.startsWith(".")) continue
-                        if (depth == 0 && (name.equals("Android", true) || name == "LOST.DIR")) continue
-                        if (depth < 14) stack.addLast(f to depth + 1)
-                        continue
-                    }
-                    if (!f.isFile || !f.canRead()) continue
-                    if (matchesKind(f, kind)) {
-                        val where = (f.parentFile?.absolutePath ?: "").removePrefix(rootPath)
-                            .trim('/').ifEmpty { root.name }
-                        found.add(LocalBackup(name, Uri.fromFile(f), where))
-                    }
-                }
-            }
-        }
-        // newest first (names carry the date); same name in two places: keep both
-        return found.sortedByDescending { it.displayName }
-    }
-
-    private fun matchesKind(f: File, kind: FileKind): Boolean {
-        val n = f.name.lowercase()
-        if (n.startsWith(kind.prefix) && n.endsWith(kind.ext)) return true
-        if (n.endsWith(".zip")) {
-            if (f.length() < 64) return false
-            return try {
-                java.util.zip.ZipFile(f).use { z ->
-                    if (kind == FileKind.BACKUP)
-                        z.getEntry("manifest.json") != null && z.getEntry("data.json") != null
-                    else z.getEntry(com.shomer.messages.util.SettingsBackup.ZIP_ENTRY) != null
-                }
-            } catch (_: Exception) { false }
-        }
-        if (kind == FileKind.SETTINGS && n.endsWith(".json") && f.length() in 10..2_000_000) {
-            return try {
-                val head = f.inputStream().use { s ->
-                    val b = ByteArray(256); val r = s.read(b); if (r > 0) String(b, 0, r) else ""
-                }
-                head.contains(com.shomer.messages.util.SettingsBackup.FORMAT)
-            } catch (_: Exception) { false }
-        }
-        return false
-    }
-
-    /** Kept for older callers: message backups only. */
-    fun findLocalBackups(context: Context): List<LocalBackup> =
-        findLocal(context, FileKind.BACKUP).files
 
     // ---------------------------------------------------------------- writing the zip
 
@@ -589,19 +482,29 @@ object BackupHelper {
         zip.flush()
     }
 
+    fun canRestoreMessages(context: Context): Boolean =
+        Telephony.Sms.getDefaultSmsPackage(context) == context.packageName
+
+    private fun restoreRoleRequired(context: Context) =
+        Outcome(false, context.getString(com.shomer.messages.R.string.restore_requires_default_sms))
+
+    private class RestoreRoleLost : Exception()
+    private class RestoreStoreUnavailable : Exception()
+
     /** Restores a backup zip. Handles all three kinds (both / SMS only /
      *  MMS only): Phase 1 only ADDS to the system store, and Phase 2 rebuilds
      *  the app database from the whole system store, so the kind that is not
      *  in the file is kept as it is on the phone. If the zip carries a
      *  settings.json, those settings are put back too. */
     /** [cancelled] is checked between messages while writing (Phase 1).
-     *  On Cancel the writing stops, and the rest still runs (rebuild from
-     *  the system store), so what was written shows up and nothing is
-     *  half done; settings from the backup are then NOT applied. A re-run
-     *  skips what is already there (duplicate checks below). */
+     *  On Cancel the writing stops at a message boundary; completed provider
+     *  writes remain, but the app database is not wiped and imported settings
+     *  are not applied. An additive re-import may show messages already written.
+     *  A retry checks the provider again before inserting. */
     suspend fun restore(context: Context, uri: Uri, progress: Progress = Progress { _, _ -> },
                         cancelled: () -> Boolean = { false },
                         stopNotAllowed: () -> Unit = {}): Outcome {
+        if (!canRestoreMessages(context)) return restoreRoleRequired(context)
         val repo = Repo.get(context)
         var stoppedAt = -1
         var settings: com.shomer.messages.util.SettingsBackup.Parsed? = null
@@ -629,6 +532,7 @@ object BackupHelper {
                 ZipInputStream(raw.buffered()).use { zip ->
                     var entry: ZipEntry? = zip.nextEntry
                     while (entry != null) {
+                        if (cancelled()) throw Cancelled()
                         val name = entry.name
                         if (name == "data.json") {
                             sawData = true
@@ -685,6 +589,7 @@ object BackupHelper {
                                     "messages" -> {
                                         r.beginArray()
                                         while (r.hasNext()) {
+                                            if (cancelled()) throw Cancelled()
                                             var id = 0L; var convoId = 0L; var address = ""; var body = ""
                                             var date = 0L; var isMine = false; var status = 0; var read = true
                                             var locked = false; var deletedAt: Long? = null; var isMms = false
@@ -841,61 +746,58 @@ object BackupHelper {
             val placeholderBody = context.getString(
                 com.shomer.messages.R.string.mms_not_downloaded)
 
-            // preloaded duplicate indexes: one query each instead of one PER MESSAGE
-            val smsSeen = HashSet<Long>()
-            try {
-                resolver.query(Telephony.Sms.CONTENT_URI,
-                    arrayOf(Telephony.Sms.DATE, Telephony.Sms.BODY), null, null, null
-                )?.use { c ->
-                    while (c.moveToNext()) {
-                        smsSeen.add(c.getLong(0) * 31 + (c.getString(1) ?: "").hashCode())
-                    }
-                }
-            } catch (_: Exception) {}
-            // MMS duplicates. The system store only has second-precision dates
-            // for MMS, so (second, box) is NOT unique: two MMS sent in the same
-            // second used to collapse into one and the second was skipped.
-            // Now: count how many system rows exist per (second, box), and
-            // treat a backup MMS as "already there" only while that count is
-            // not used up. Inside the backup itself, exact repeats are caught
-            // with a stronger key (full date, box, body, part names).
-            val mmsSystemCount = HashMap<Long, Int>()
-            try {
-                resolver.query(Telephony.Mms.CONTENT_URI,
-                    arrayOf(Telephony.Mms.DATE, Telephony.Mms.MESSAGE_BOX), null, null, null
-                )?.use { c ->
-                    while (c.moveToNext()) {
-                        val k = c.getLong(0) * 10 + c.getInt(1)
-                        mmsSystemCount[k] = (mmsSystemCount[k] ?: 0) + 1
-                    }
-                }
-            } catch (_: Exception) {}
-            val mmsSystemUsed = HashMap<Long, Int>()
-            val mmsBackupSeen = HashSet<String>()
+            fun requireDefaultSmsRole() {
+                if (!canRestoreMessages(context)) throw RestoreRoleLost()
+            }
 
-            // remove zero-part content MMS rows already in the system store (a
-            // previous restore may have written them; strict stock apps crash on
-            // them). Notification-ind rows (130) legitimately have no parts — kept.
-            try {
+            fun readSmsKeys(from: Long? = null, to: Long? = null): HashSet<RestoreSmsKey> {
+                val ranged = from != null && to != null
+                val cursor = resolver.query(
+                    Telephony.Sms.CONTENT_URI,
+                    arrayOf(Telephony.Sms.DATE, Telephony.Sms.ADDRESS, Telephony.Sms.BODY,
+                        Telephony.Sms.TYPE),
+                    if (ranged) "${Telephony.Sms.DATE} >= ? AND ${Telephony.Sms.DATE} <= ?" else null,
+                    if (ranged) arrayOf(from.toString(), to.toString()) else null,
+                    null
+                ) ?: throw RestoreStoreUnavailable()
+                return cursor.use { c ->
+                    val keys = HashSet<RestoreSmsKey>()
+                    while (c.moveToNext()) {
+                        val type = c.getInt(3)
+                        if (type == Telephony.Sms.MESSAGE_TYPE_DRAFT) continue
+                        keys.add(RestoreSmsKey(c.getLong(0), c.getString(1).orEmpty().trim(),
+                            c.getString(2).orEmpty(), type != Telephony.Sms.MESSAGE_TYPE_INBOX))
+                    }
+                    keys
+                }
+            }
+
+            // If Android's provider cannot be read, do not guess it is empty.
+            requireDefaultSmsRole()
+            val smsSeen = if (messages.any { !it.entity.isMms }) readSmsKeys()
+                else HashSet<RestoreSmsKey>()
+            // MMS remains a count-based comparison because the provider only
+            // stores seconds. Count real messages with a part so an incomplete
+            // prior write does not hide the backup row; do not delete old rows.
+            val mmsSystemCount = HashMap<Long, Int>()
+            if (messages.any { it.entity.isMms }) {
                 val partMids = HashSet<Long>()
-                resolver.query(Uri.parse("content://mms/part"), arrayOf("mid"),
-                    null, null, null)?.use { c ->
+                (resolver.query(Uri.parse("content://mms/part"), arrayOf("mid"), null, null, null)
+                    ?: throw RestoreStoreUnavailable()).use { c ->
                     while (c.moveToNext()) partMids.add(c.getLong(0))
                 }
-                val empty = ArrayList<Long>()
-                resolver.query(Telephony.Mms.CONTENT_URI,
-                    arrayOf(Telephony.Mms._ID, Telephony.Mms.MESSAGE_TYPE), null, null, null
-                )?.use { c ->
+                (resolver.query(Telephony.Mms.CONTENT_URI,
+                    arrayOf(Telephony.Mms.DATE, Telephony.Mms.MESSAGE_BOX, Telephony.Mms._ID),
+                    null, null, null) ?: throw RestoreStoreUnavailable()).use { c ->
                     while (c.moveToNext()) {
-                        val id = c.getLong(0)
-                        val t = c.getInt(1)
-                        if ((t == 128 || t == 132) && id !in partMids) empty.add(id)
+                        if (c.getLong(2) !in partMids) continue
+                        val key = c.getLong(0) * 10 + c.getInt(1)
+                        mmsSystemCount[key] = (mmsSystemCount[key] ?: 0) + 1
                     }
                 }
-                for (id in empty) runCatching {
-                    resolver.delete(Uri.parse("content://mms/$id"), null, null)
-                }
-            } catch (_: Exception) {}
+            }
+            val mmsSystemUsed = HashMap<Long, Int>()
+            val mmsBackupSeen = HashSet<String>()
 
             val threadIdCache = HashMap<String, Long>()
             fun threadIdFor(addrs: Collection<String>): Long {
@@ -937,9 +839,8 @@ object BackupHelper {
                 val status: Int, val rStatuses: String, val dDebug: String
             )
             val flagged = ArrayList<RFlag>()
-            data class PendingFlag(val key: String, val flag: RFlag)
+            data class PendingFlag(val key: RestoreSmsKey, val flag: RFlag)
             val pendingFlags = ArrayList<PendingFlag>()
-            fun smsKey(date: Long, address: String, body: String) = "$date|$address|${body.hashCode()}"
             fun needsTracking(e: MessageEntity): Boolean =
                 e.locked || e.recipientStatuses.isNotBlank() || e.deliveryDebug.isNotBlank() ||
                     e.status == MsgStatus.DELIVERED || e.status == MsgStatus.READ_BY_RECIPIENT ||
@@ -947,14 +848,28 @@ object BackupHelper {
             val scheduledLater = ArrayList<RMsg>()
             val total = messages.size.coerceAtLeast(1)
             var done = 0
-            val smsBatch = ArrayList<android.content.ContentValues>(512)
+            data class PendingSms(val key: RestoreSmsKey, val values: android.content.ContentValues)
+            val smsBatch = ArrayList<PendingSms>(512)
             fun flushSmsBatch() {
                 if (smsBatch.isEmpty()) return
-                try {
-                    resolver.bulkInsert(Telephony.Sms.CONTENT_URI, smsBatch.toTypedArray())
+                requireDefaultSmsRole()
+                val inserted = try {
+                    resolver.bulkInsert(Telephony.Sms.CONTENT_URI,
+                        smsBatch.map { it.values }.toTypedArray())
                 } catch (_: Exception) {
-                    // fall back to singles if a provider dislikes bulk
-                    for (v in smsBatch) runCatching { resolver.insert(Telephony.Sms.CONTENT_URI, v) }
+                    -1
+                }
+                if (inserted != smsBatch.size) {
+                    requireDefaultSmsRole()
+                    // Some providers partially commit before reporting failure.
+                    // Re-read the affected date range before inserting any fallback.
+                    val present = readSmsKeys(smsBatch.minOf { it.key.date }, smsBatch.maxOf { it.key.date })
+                    for (pending in smsBatch) {
+                        requireDefaultSmsRole()
+                        if (present.add(pending.key) &&
+                            resolver.insert(Telephony.Sms.CONTENT_URI, pending.values) == null
+                        ) throw RestoreStoreUnavailable()
+                    }
                 }
                 smsBatch.clear()
             }
@@ -1006,9 +921,8 @@ object BackupHelper {
                         else listOf(e.address)
                         var firstRow = true
                         for (t in targets) {
-                            val dupKey = e.date * 31 + e.body.hashCode()
-                            if (dupKey in smsSeen) continue
-                            smsSeen.add(dupKey)
+                            val dupKey = RestoreSmsKey(e.date, t.trim(), e.body, e.isMine)
+                            if (!smsSeen.add(dupKey)) continue
                             // restore speed: rows with app-only state
                             // (locked, per-recipient statuses, delivery
                             // trail, Delivered/Read/Failed) used to be
@@ -1016,17 +930,16 @@ object BackupHelper {
                             // go in the batch too; their ids are looked up
                             // in one query after Phase 1 (date+address+body).
                             if (firstRow && needsTracking(e)) {
-                                pendingFlags.add(PendingFlag(smsKey(e.date, t, e.body), RFlag(
+                                pendingFlags.add(PendingFlag(dupKey, RFlag(
                                     0L, false, e.locked, e.status,
                                     e.recipientStatuses, e.deliveryDebug)))
                             } else if (e.locked) {
                                 // additional fan-out copies of a locked send:
                                 // each row's re-imported message keeps the lock
-                                pendingFlags.add(PendingFlag(smsKey(e.date, t, e.body),
+                                pendingFlags.add(PendingFlag(dupKey,
                                     RFlag(0L, false, true, 0, "", "")))
                             }
-                            smsBatch.add(smsValues(t, e))
-                            if (smsBatch.size >= 500) flushSmsBatch()
+                            smsBatch.add(PendingSms(dupKey, smsValues(t, e)))
                             firstRow = false
                         }
                     } else {
@@ -1042,6 +955,7 @@ object BackupHelper {
                             mmsSystemUsed[dupKey] = used + 1
                             continue
                         }
+                        requireDefaultSmsRole()
                         val sysId = insertSystemMms(context, e, convoAddrs, msgParts, tempDir, own,
                             ::threadIdFor) { fileName ->
                             currentFile = fileName
@@ -1053,30 +967,50 @@ object BackupHelper {
                             e.recipientStatuses, e.deliveryDebug
                         ))
                     }
+                } catch (e: RestoreRoleLost) {
+                    throw e
                 } catch (_: Exception) {
                     // one bad message must not sink the restore
                 } catch (_: OutOfMemoryError) {
                     // nor one huge attachment
                 }
+                if (smsBatch.size >= 500) flushSmsBatch()
             }
             flushSmsBatch()
-            // from here on the app database is rebuilt: no stopping halfway
+            requireDefaultSmsRole()
+            if (stoppedAt >= 0 || cancelled()) {
+                stopNotAllowed()
+                repo.syncSuspended = false
+                // Add new rows to the current app data; never wipe it on Cancel.
+                if (done > 0) repo.importFromTelephony(onProgress = { })
+                tempDir.deleteRecursively()
+                ChangeBus.ping()
+                progress.report(100, null)
+                return Outcome(true, context.getString(
+                    com.shomer.messages.R.string.restore_cancelled, done, messages.size),
+                    cancelled = true)
+            }
+            // The existing rebuild is not interruptible from the progress UI.
             stopNotAllowed()
-            if (stoppedAt < 0) reportWriting(total, total, force = true)
+            reportWriting(total, total, force = true)
             tPhase1 = System.currentTimeMillis()
             // the batched flagged SMS: find their system ids in ONE query
             if (pendingFlags.isNotEmpty()) {
-                val minDate = pendingFlags.minOf { it.key.substringBefore('|').toLong() }
-                val maxDate = pendingFlags.maxOf { it.key.substringBefore('|').toLong() }
-                val idsByKey = HashMap<String, ArrayDeque<Long>>()
+                val minDate = pendingFlags.minOf { it.key.date }
+                val maxDate = pendingFlags.maxOf { it.key.date }
+                val idsByKey = HashMap<RestoreSmsKey, ArrayDeque<Long>>()
                 try {
                     resolver.query(Telephony.Sms.CONTENT_URI,
-                        arrayOf(Telephony.Sms._ID, Telephony.Sms.DATE, Telephony.Sms.ADDRESS, Telephony.Sms.BODY),
+                        arrayOf(Telephony.Sms._ID, Telephony.Sms.DATE, Telephony.Sms.ADDRESS,
+                            Telephony.Sms.BODY, Telephony.Sms.TYPE),
                         "${Telephony.Sms.DATE} >= ? AND ${Telephony.Sms.DATE} <= ?",
                         arrayOf(minDate.toString(), maxDate.toString()),
                         "${Telephony.Sms._ID} ASC")?.use { c ->
                         while (c.moveToNext()) {
-                            val k = smsKey(c.getLong(1), c.getString(2) ?: "", c.getString(3) ?: "")
+                            val type = c.getInt(4)
+                            if (type == Telephony.Sms.MESSAGE_TYPE_DRAFT) continue
+                            val k = RestoreSmsKey(c.getLong(1), c.getString(2).orEmpty().trim(),
+                                c.getString(3).orEmpty(), type != Telephony.Sms.MESSAGE_TYPE_INBOX)
                             idsByKey.getOrPut(k) { ArrayDeque() }.addLast(c.getLong(0))
                         }
                     }
@@ -1095,6 +1029,7 @@ object BackupHelper {
             progress.report(50, context.getString(
                 com.shomer.messages.R.string.restore_finishing_prep))
             // notes already on this phone survive the wipe below
+            requireDefaultSmsRole()
             val phoneNotes = NotesChat.snapshot(repo.db)
             repo.db.elements().deleteAll()
             repo.db.parts().deleteAll()
@@ -1225,12 +1160,6 @@ object BackupHelper {
 
             // settings saved inside the backup (v3+)
             var applied = false
-            if (stoppedAt >= 0) {
-                progress.report(100, null)
-                return Outcome(true, context.getString(
-                    com.shomer.messages.R.string.restore_cancelled, stoppedAt, messages.size),
-                    cancelled = true)
-            }
             settings?.let {
                 applied = try {
                     com.shomer.messages.util.SettingsBackup.apply(context, it); true
@@ -1238,10 +1167,23 @@ object BackupHelper {
             }
             progress.report(100, null)
             Outcome(true, null, settingsApplied = applied)
-        } catch (e: Exception) {
-            Repo.get(context).syncSuspended = false
+        } catch (_: RestoreRoleLost) {
+            repo.syncSuspended = false
             runCatching { File(context.cacheDir, "restore_parts").deleteRecursively() }
-            Outcome(false, reasonFor(context, e, reading = true))
+            restoreRoleRequired(context)
+        } catch (_: RestoreStoreUnavailable) {
+            repo.syncSuspended = false
+            runCatching { File(context.cacheDir, "restore_parts").deleteRecursively() }
+            Outcome(false, context.getString(com.shomer.messages.R.string.restore_store_unavailable))
+        } catch (_: Cancelled) {
+            runCatching { File(context.cacheDir, "restore_parts").deleteRecursively() }
+            Outcome(true, context.getString(com.shomer.messages.R.string.restore_cancelled, 0, 0),
+                cancelled = true)
+        } catch (e: Exception) {
+            repo.syncSuspended = false
+            runCatching { File(context.cacheDir, "restore_parts").deleteRecursively() }
+            if (!canRestoreMessages(context)) restoreRoleRequired(context)
+            else Outcome(false, reasonFor(context, e, reading = true))
         } catch (e: OutOfMemoryError) {
             Repo.get(context).syncSuspended = false
             runCatching { File(context.cacheDir, "restore_parts").deleteRecursively() }

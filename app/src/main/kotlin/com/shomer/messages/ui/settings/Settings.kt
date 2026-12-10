@@ -279,8 +279,9 @@ class SettingsActivity : BaseActivity() {
                 if (com.shomer.messages.util.BackgroundTasks.running) {
                     attachTaskDialog(); return@find
                 }
-                // usual places -> whole phone -> "Could not find it" / Select manually
-                startRestoreSearch(com.shomer.messages.data.BackupHelper.FileKind.BACKUP)
+                if (BackupHelper.canRestoreMessages(requireContext())) {
+                    pickRestoreFile(BackupHelper.FileKind.BACKUP)
+                } else showRestoreRoleRequired()
             }
             find("save_settings") {
                 val ctx = requireContext().applicationContext
@@ -300,8 +301,7 @@ class SettingsActivity : BaseActivity() {
                 if (com.shomer.messages.util.BackgroundTasks.running) {
                     attachTaskDialog(); return@find
                 }
-                // usual places -> whole phone -> "Could not find it" / Select manually
-                startRestoreSearch(com.shomer.messages.data.BackupHelper.FileKind.SETTINGS)
+                pickRestoreFile(BackupHelper.FileKind.SETTINGS)
             }
             find("reimport") {
                 DsmsAlertBuilder(requireContext())
@@ -611,8 +611,6 @@ class SettingsActivity : BaseActivity() {
                 }
                 activity?.intent?.removeExtra("focus_preference")
             }
-            // back from the all-files access screen during a restore search
-            resumePendingWholeSearch()
             updateAccentSummary()
             updateThemeSummary()
             updateToneSummary()
@@ -1030,254 +1028,89 @@ class SettingsActivity : BaseActivity() {
             }
         }
 
-        /** Like openAllFilesAccess, but reports whether the screen opened. */
-        private fun openAllFilesAccessOk(): Boolean {
-            if (android.os.Build.VERSION.SDK_INT < 30) return false
-            val ctx = requireContext()
-            val app = Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                android.net.Uri.parse("package:" + ctx.packageName))
-            val all = Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-            for (i in listOf(app, all)) {
-                try { startActivity(i); return true } catch (_: Exception) {}
-            }
-            return false
-        }
+        // ---------------- restore: choose one file ----------------
 
-        private fun openAllFilesAccess() {
-            if (android.os.Build.VERSION.SDK_INT < 30) return
-            val ctx = requireContext()
-            val app = Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                android.net.Uri.parse("package:" + ctx.packageName))
-            val all = Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-            for (i in listOf(app, all)) {
-                try { startActivity(i); return } catch (_: Exception) {}
-            }
-            DsmsAlertBuilder(ctx)
-                .setMessage(R.string.no_access_screen)
+        private fun showRestoreRoleRequired() {
+            DsmsAlertBuilder(requireContext())
+                .setMessage(R.string.restore_requires_default_sms)
                 .setPositiveButton(android.R.string.ok, null)
                 .show()
         }
 
-        // ---------------- restore: find the file ----------------
-        // 1) usual places (D-SMS/Backups or Settings, old Download/D-SMS, Download) -> list + "Select manually"
-        // 2) none: whole-phone search (needs all-files access on Android 11+;
-        //    "Allow access" is offered first, refusing skips to 3)
-        // 3) still none: "Could not find it" -> Select manually / Cancel
-
-        /** Kind waiting for the user to come back from the all-files access screen. */
-        private var pendingWholeSearch: com.shomer.messages.data.BackupHelper.FileKind? = null
-
-        private fun startRestoreSearch(kind: com.shomer.messages.data.BackupHelper.FileKind) {
-            val ctx = requireContext().applicationContext
-            lifecycleScope.launch {
-                val found = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    try { BackupHelper.findLocal(ctx, kind) } catch (_: Exception) { null }
-                }
-                if (!isAdded) return@launch
-                if (found != null && found.files.isNotEmpty()) showFoundList(kind, found.files)
-                else askAccessThenSearchPhone(kind)
-            }
-        }
-
-        private fun showFoundList(
-            kind: com.shomer.messages.data.BackupHelper.FileKind,
-            files: List<BackupHelper.LocalBackup>
-        ) {
-            if (!isAdded) return
-            val title = if (kind == BackupHelper.FileKind.BACKUP) R.string.pick_backup else R.string.pick_settings_file
-            // name, with the folder underneath when it's not the usual one
-            val labels = files.map { f ->
-                if (f.where.isBlank() || f.where.startsWith("Download")) f.displayName
-                else f.displayName + "\n" + f.where
-            } + getString(R.string.select_manually)
-            DsmsAlertBuilder(requireContext())
-                .setTitle(title)
-                .setItems(labels.toTypedArray()) { _, which ->
-                    if (which < files.size) confirmRestore(kind, files[which].uri, files[which].displayName)
-                    else browseFor(kind)
-                }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
-        }
-
-        private fun askAccessThenSearchPhone(kind: com.shomer.messages.data.BackupHelper.FileKind) {
-            if (!isAdded) return
-            val needAccess = android.os.Build.VERSION.SDK_INT >= 30 &&
-                !android.os.Environment.isExternalStorageManager()
-            if (!needAccess) { searchWholePhone(kind); return }
-            DsmsAlertBuilder(requireContext())
-                .setTitle(R.string.search_phone_title)
-                .setMessage(R.string.search_phone_need_access)
-                .setPositiveButton(R.string.allow_access) { _, _ ->
-                    pendingWholeSearch = kind
-                    if (!openAllFilesAccessOk()) { pendingWholeSearch = null; showNotFound(kind) }
-                }
-                .setNegativeButton(R.string.skip) { _, _ -> showNotFound(kind) }
-                // BACK = refused too: still offer manual selection
-                .setOnCancelListener { showNotFound(kind) }
-                .show()
-        }
-
-        /** Called from onResume: back from the all-files access screen. */
-        private fun resumePendingWholeSearch() {
-            val kind = pendingWholeSearch ?: return
-            pendingWholeSearch = null
-            val granted = android.os.Build.VERSION.SDK_INT < 30 ||
-                android.os.Environment.isExternalStorageManager()
-            if (granted) searchWholePhone(kind) else showNotFound(kind)
-        }
-
-        private fun searchWholePhone(kind: com.shomer.messages.data.BackupHelper.FileKind) {
-            if (!isAdded) return
-            val act = requireActivity()
-            val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
-            // fixed height: the two count lines are reserved, and the
-            // current folder is ONE middle-cut line, so the pop-up never resizes
-            val status = android.widget.TextView(act).apply {
-                setPadding(dp(22), dp(4), dp(22), 0)
-                textSize = 14f
-                setLines(2)
-                text = getString(R.string.search_progress, 0, 0)
-            }
-            val curPath = android.widget.TextView(act).apply {
-                setPadding(dp(22), 0, dp(22), dp(8))
-                textSize = 12f
-                isSingleLine = true
-                setLines(1)
-                ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-                textDirection = android.view.View.TEXT_DIRECTION_LTR   // a path
-                text = " "
-            }
-            val bar = android.widget.ProgressBar(act, null, android.R.attr.progressBarStyleHorizontal).apply {
-                isIndeterminate = true
-                val tint = android.content.res.ColorStateList.valueOf(
-                    com.shomer.messages.ui.ThemeUtils.accentColor(act))
-                indeterminateTintList = tint
-                setPadding(dp(22), 0, dp(22), 0)
-            }
-            val box = android.widget.LinearLayout(act).apply {
-                orientation = android.widget.LinearLayout.VERTICAL
-                addView(bar)
-                addView(status)
-                addView(curPath)
-            }
-            val stop = java.util.concurrent.atomic.AtomicBoolean(false)
-            val dialog = DsmsAlertBuilder(act)
-                .setCustomTitle(com.shomer.messages.ui.Dialogs.title(
-                    act, getString(R.string.searching_whole_phone)))
-                .setView(box)
-                .setNegativeButton(android.R.string.cancel) { _, _ -> stop.set(true) }
-                .setOnCancelListener { stop.set(true) }   // BACK
-                .create()
-            dialog.setCanceledOnTouchOutside(false)
-            dialog.show()
-            val ctx = act.applicationContext
-            lifecycleScope.launch {
-                var lastUi = 0L
-                val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    try {
-                        BackupHelper.searchWholePhone(ctx, kind, { stop.get() }) { dirs, found, cur ->
-                            val now = android.os.SystemClock.uptimeMillis()
-                            if (now - lastUi > 250) {
-                                lastUi = now
-                                status.post {
-                                    if (isAdded) {
-                                        status.text = getString(R.string.search_progress, dirs, found)
-                                        curPath.text = cur.ifEmpty { " " }
-                                    }
-                                }
-                            }
-                        }
-                    } catch (_: Exception) { emptyList() }
-                }
-                if (!isAdded) return@launch
-                try { dialog.dismiss() } catch (_: Exception) {}
-                if (stop.get()) return@launch
-                if (result.isNotEmpty()) showFoundList(kind, result) else showNotFound(kind)
-            }
-        }
-
-        private fun showNotFound(kind: com.shomer.messages.data.BackupHelper.FileKind) {
-            if (!isAdded) return
-            val what = getString(if (kind == BackupHelper.FileKind.BACKUP) R.string.what_backups
-                else R.string.what_settings_files)
-            DsmsAlertBuilder(requireContext())
-                .setTitle(R.string.could_not_find_it)
-                .setMessage(getString(R.string.not_found_on_phone, what))
-                .setPositiveButton(R.string.select_manually) { _, _ -> browseFor(kind) }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
-        }
-
-        /** Restore entry point: the system file picker when the phone has
-         *  one (opening in the D-SMS backup folder where supported);
-         *  otherwise the app's own keypad file browser, starting there. */
-        private fun browseFor(kind: com.shomer.messages.data.BackupHelper.FileKind) {
-            @Suppress("DEPRECATION")
-            val downloads = android.os.Environment
-                .getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
-            // first existing folder of: D-SMS/<Backups|Settings> at the top,
-            // under Download, SD card, then the old Download/D-SMS
-            val sk = if (kind == BackupHelper.FileKind.BACKUP)
-                com.shomer.messages.ui.Saver.Kind.BACKUPS
-                else com.shomer.messages.ui.Saver.Kind.SETTINGS
-            val ourDir = com.shomer.messages.ui.Saver.lookIn(requireContext(), sk)
-                .map { it.first }.firstOrNull { it.isDirectory }
-                ?: java.io.File(downloads, BackupHelper.FOLDER)
-            val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "*/*"
-                // start in that folder (Android 8+; pickers that don't
-                // support it just open their usual place)
-                @Suppress("DEPRECATION")
-                val top = android.os.Environment.getExternalStorageDirectory().absolutePath
-                if (android.os.Build.VERSION.SDK_INT >= 26) {
-                    val docId = if (ourDir.isDirectory && ourDir.absolutePath.startsWith("$top/"))
-                        "primary:" + ourDir.absolutePath.removePrefix("$top/")
-                        else "primary:" + android.os.Environment.DIRECTORY_DOWNLOADS
-                    try {
-                        putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI,
-                            android.provider.DocumentsContract.buildDocumentUri(
-                                "com.android.externalstorage.documents", docId))
-                    } catch (_: Exception) {}
-                }
-            }
+        private fun pickRestoreFile(kind: BackupHelper.FileKind) {
             val req = if (kind == BackupHelper.FileKind.BACKUP) REQ_PICK_BACKUP else REQ_PICK_SETTINGS
-            val hasPicker = try {
-                i.resolveActivity(requireContext().packageManager) != null
-            } catch (_: Exception) { false }
-            if (hasPicker) {
+            // System providers grant access to the picked document only. Keep loose
+            // MIME filtering for older ZIP/JSON files a provider labels generically.
+            for (action in listOf(Intent.ACTION_OPEN_DOCUMENT, Intent.ACTION_GET_CONTENT)) {
+                val intent = Intent(action).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
                 try {
                     @Suppress("DEPRECATION")
-                    startActivityForResult(i, req)
+                    startActivityForResult(intent, req)
                     return
-                } catch (_: Exception) { /* fall through to our own browser */ }
+                } catch (_: android.content.ActivityNotFoundException) {
+                    // Some keypad ROMs ship without DocumentsUI.
+                } catch (_: SecurityException) {
+                    // A ROM may advertise an unavailable picker.
+                }
             }
-            // no system picker: our own browser. On Android 11+ it can only
-            // see files from an earlier install with all-files access, so
-            // offer that first when it is off.
-            val needAccess = android.os.Build.VERSION.SDK_INT >= 30 &&
-                !android.os.Environment.isExternalStorageManager()
-            if (needAccess) {
-                DsmsAlertBuilder(requireContext())
-                    .setMessage(R.string.all_files_access_off)
-                    .setPositiveButton(R.string.allow_access) { _, _ -> openAllFilesAccess() }
-                    .setNeutralButton(R.string.browse_anyway) { _, _ -> openOwnBrowser(kind, ourDir, downloads) }
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .show()
-            } else openOwnBrowser(kind, ourDir, downloads)
+            showLocalRestoreFallback(kind)
         }
 
-        private fun openOwnBrowser(
-            kind: com.shomer.messages.data.BackupHelper.FileKind,
-            ourDir: java.io.File, downloads: java.io.File
-        ) {
-            if (!isAdded) return
-            // settings can also be read from a backup zip
-            val suffixes = if (kind == BackupHelper.FileKind.BACKUP) listOf(".zip") else listOf(".json", ".zip")
-            com.shomer.messages.ui.FileBrowserDialog.show(requireActivity(), suffixes,
-                onPick = { uri, name -> if (isAdded) confirmRestore(kind, uri, name) },
-                start = if (ourDir.isDirectory) ourDir else downloads)
+        private fun showLocalRestoreFallback(kind: BackupHelper.FileKind) {
+            val ctx = requireContext().applicationContext
+            lifecycleScope.launch {
+                val files = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching { BackupHelper.findLocal(ctx, kind) }.getOrDefault(emptyList())
+                }
+                if (!isAdded) return@launch
+                if (files.isEmpty()) {
+                    chooseBackupFolder(kind)
+                    return@launch
+                }
+                val title = if (kind == BackupHelper.FileKind.BACKUP) R.string.pick_backup
+                    else R.string.pick_settings_file
+                val labels = files.map { f ->
+                    if (f.where.isBlank()) f.displayName else f.displayName + "\n" + f.where
+                } + getString(R.string.select_manually)
+                DsmsAlertBuilder(requireContext())
+                    .setTitle(title)
+                    .setItems(labels.toTypedArray()) { _, which ->
+                        files.getOrNull(which)?.let { confirmRestore(kind, it.uri, it.displayName) }
+                            ?: chooseBackupFolder(kind)
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            }
+        }
+
+        private fun chooseBackupFolder(kind: BackupHelper.FileKind) {
+            // Pickerless ROM fallback: select a known backup folder explicitly.
+            // Never walk the whole device or ask for all-files permission.
+            val ctx = requireContext()
+            val folders = BackupHelper.legacyRestoreFolders(ctx, kind)
+                .filter { (folder, _) -> folder.isDirectory && folder.canRead() }
+            if (folders.isEmpty()) {
+                DsmsAlertBuilder(ctx)
+                    .setMessage(R.string.restore_no_accessible_folder)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show()
+                return
+            }
+            DsmsAlertBuilder(ctx)
+                .setTitle(R.string.restore_choose_folder)
+                .setItems(folders.map { it.second }.toTypedArray()) { _, which ->
+                    val (folder, _) = folders[which]
+                    val suffixes = if (kind == BackupHelper.FileKind.BACKUP) listOf(".zip")
+                        else listOf(".json", ".zip")
+                    com.shomer.messages.ui.FileBrowserDialog.show(requireActivity(), suffixes,
+                        onPick = { uri, name -> if (isAdded) confirmRestore(kind, uri, name) },
+                        start = folder, boundary = folder)
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
         }
 
         private fun confirmRestore(
@@ -1286,6 +1119,10 @@ class SettingsActivity : BaseActivity() {
         ) {
             if (!isAdded) return
             if (kind == BackupHelper.FileKind.BACKUP) {
+                if (!BackupHelper.canRestoreMessages(requireContext())) {
+                    showRestoreRoleRequired()
+                    return
+                }
                 val text = getString(R.string.restore_confirm_file, name) + "\n\n" +
                     getString(R.string.restore_warning)
                 DsmsAlertBuilder(requireContext())

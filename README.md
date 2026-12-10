@@ -21,6 +21,23 @@ The device-management link of the build this came from (policy client, incoming 
 filters, outgoing per-recipient gates) was removed; the app behaves as if everything is
 allowed.
 
+## Backup and restore
+
+Use **Settings > Backup & restore** to pick a backup ZIP or a settings JSON
+(or a ZIP with settings) through the system file picker. Only the chosen file
+is opened. On keypad ROMs without a document picker, Flip Messages lists
+accessible backups and lets you browse a selected backup folder. It does not
+scan the phone or ask for all-files access to restore. Older backups that
+Android does not let the fallback open can be selected through a document
+picker that has access to the file.
+
+Message restore requires Flip Messages to be Android's default SMS app;
+settings-only restore does not. Backups save as before. If you cancel during
+message writing, messages already added to Android remain, but Flip Messages
+does not clear its database or apply settings from the backup. Keep a current
+backup before completing a restore: the existing rebuild can replace app-only
+state. See [backup format and limits](docs/BACKUP-FORMAT.md#restore-phases).
+
 ## Building
 
 Needs JDK 17 and the Android SDK.

@@ -17,10 +17,12 @@ data.json (JsonWriter, unknown names must be skipValue'd by readers):
 - `broadcastCopies`: the registry string
 
 ## Restore phases
-1. Write messages into the SYSTEM store (per-recipient SMS rows; MMS via
-   `insertSystemMms`). Rows carrying app-only state (locked, statuses,
-   delivery trail, richer-than-Sent status) are inserted singly so their ids
-   are captured.
+1. Require the Android default-SMS role and read the relevant message tables
+   before writing (per-recipient SMS rows; MMS via `insertSystemMms`). A
+   confirmed SMS match uses the full date, address, body and direction. If a
+   provider reports a partial batch write, re-read the affected rows before
+   attempting individual inserts. The restore does not delete existing
+   system messages. SMS metadata is reconciled to the provider row IDs.
 2. Merge `broadcastCopies` into the live registry (BEFORE re-import — on a
    same-phone restore the old fan-out rows survive and need their entries),
    wipe the app DB, `importFromTelephony` re-derives everything. Part
@@ -31,9 +33,25 @@ data.json (JsonWriter, unknown names must be skipValue'd by readers):
    conversation settings + customName, keywords, scheduled messages
    (+ `rescheduleAllAlarms`).
 
-Known wart: restored broadcast SMS re-import as per-member 1:1 messages (the
-registry can't reference app messages that don't exist mid-restore). Needs a
-two-pass link; tracked in ROADMAP-REFACTORS.md.
+The file picker grants access to one file. On ROMs without a picker, the
+fallback lists accessible known backup locations or opens one user-selected
+folder, not a recursive scan of the phone. An old backup that scoped storage
+hides from this fallback needs an Android document picker or a readable copy.
+Restore does not prompt for all-files access; the legacy permission remains
+available for existing ROM/direct-save use. Settings-only files never require
+the default-SMS role.
+
+Cancellation during the write phase keeps completed provider writes, uses an
+additive import rather than wiping the app database, and skips importing saved
+settings. It is not a rollback of provider writes and there is no guarantee of
+an atomic restore after process death or during the later rebuild. A retry
+checks which SMS rows already exist. A completed restore can replace app-only
+data not in the selected backup (drafts, scheduled messages, flags, and bin
+contents). Keep a backup of the current phone before restoring.
+
+Known limitation: restored broadcast SMS may re-import as per-member 1:1
+messages. The registry cannot reference app messages that do not exist
+mid-restore. A two-pass link is tracked in ROADMAP-REFACTORS.md.
 
 
 ## v3
@@ -64,11 +82,14 @@ the zip stays as it is on the phone. Caveat: app-only state of the other kind
 (locked flag, per-recipient status, bin, scheduled) is not in the zip and is
 lost by the Phase 2 wipe.
 
-MMS duplicate check (fixed): the system MMS date has 1-second precision, so
-`(dateSec, box)` is not unique. Restore now counts system rows per
-`(dateSec, box)` and skips a backup MMS only while that count lasts; repeats
-inside the backup itself are caught by `date|box|address|bodyHash|partNames`.
-Two MMS sent in the same second are both restored.
+MMS duplicate detection is approximate: the provider stores MMS dates at
+one-second precision. Restore counts existing MMS with parts per
+`(dateSec, box)` and skips a backup MMS only while that count lasts. A distinct
+message in the same second and box can still be mistaken for a match. Repeats
+inside the backup are checked separately. Zero-part rows already in the
+provider are not deleted or treated as completed restores. An interrupted MMS
+that already has at least one part may still be counted as complete.
+Carrier/stock-app compatibility still needs device verification.
 
 If `settings.json` is present it is applied after Phase 3.
 

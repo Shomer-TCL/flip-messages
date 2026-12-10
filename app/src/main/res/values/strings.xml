@@ -315,7 +315,11 @@
     <string name="pref_backup">Back up messages</string>
     <string name="pref_restore">Restore from backup</string>
     <string name="restore_title">Restore backup</string>
-    <string name="restore_warning">Restoring writes the backup\'s messages into this phone\'s message storage (so they\'re real messages, visible to re-import), then rebuilds the app from it. Anything currently in the app is replaced. Messages already on this phone are kept and not duplicated. Recycle-bin contents from the backup are not restored. Continue?</string>
+    <string name="restore_warning">Restoring adds messages to Android storage, then rebuilds the app from it. A completed restore can replace app-only data such as drafts and scheduled messages. Keep a backup of the current phone before continuing. Recycle-bin contents from the backup are not restored. Continue?</string>
+    <string name="restore_requires_default_sms">Set Flip Messages as the default SMS app before restoring messages. Settings-only restore does not need this.</string>
+    <string name="restore_store_unavailable">Could not read or write Android message storage. Restore stopped; messages already added were kept.</string>
+    <string name="restore_choose_folder">Browse a backup folder</string>
+    <string name="restore_no_accessible_folder">No document picker or readable backup folder is available. Use a file picker, or put the backup in a folder this app can already read.</string>
     <string name="backing_up">Backing up…</string>
     <string name="restoring">Restoring…</string>
     <string name="backup_done">Backup saved</string>
