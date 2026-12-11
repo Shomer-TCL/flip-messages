@@ -143,7 +143,9 @@ class ComposeActivity : BaseActivity() {
             savedInstanceState.getStringArrayList("recipients")?.let { recipients.addAll(it) }
             pendingAttachments.addAll(DraftPrompt.decode(savedInstanceState.getString("attachments").orEmpty()))
             groupMode = savedInstanceState.getInt("group_mode", groupMode)
-            if (externalEntry && isShareIntent() && !savedInstanceState.getBoolean("share_finished")) handleIncomingIntent()
+            externalShareFinished = savedInstanceState.getBoolean("share_finished")
+            savedInstanceState.getStringArrayList("handled_share_uris")?.let(handledShareUris::addAll)
+            if (externalEntry && isShareIntent() && !externalShareFinished) handleIncomingIntent(restoreShare = true)
         }
         if (pendingAttachments.isNotEmpty()) updateAttachChip()
         // a plain "New message" opens as ONE pick screen: the
@@ -172,6 +174,13 @@ class ComposeActivity : BaseActivity() {
     /** Copy job for shared media; a chosen chat waits for it to finish. */
     private var stagingJob: kotlinx.coroutines.Job? = null
     private var externalShareFinished = false
+    private var externalShareJob: kotlinx.coroutines.Job? = null
+    private val handledShareUris = linkedSetOf<String>()
+    private var resumeSharedStaging = false
+    private var suggestionGeneration = 0L
+    private var pendingSuggestion: Runnable? = null
+    private var pendingSuggestionPosition: Int? = null
+    private var pendingSuggestionOrigin: View? = null
 
     /** Share target: full-screen chat list, "New number…"
      *  first, Cancel on the RIGHT soft key. */
@@ -271,7 +280,7 @@ class ComposeActivity : BaseActivity() {
         return false
     }
 
-    private fun handleIncomingIntent() {
+    private fun handleIncomingIntent(restoreShare: Boolean = false) {
         try {
             val data: Uri? = intent.data
             if (data?.scheme?.lowercase() in setOf("sms", "smsto", "mms", "mmsto") &&
@@ -296,7 +305,7 @@ class ComposeActivity : BaseActivity() {
                     binding.bodyInput.setText(body)
                 }
             }
-            (intent.getStringExtra(Intent.EXTRA_TEXT)
+            if (!restoreShare) (intent.getStringExtra(Intent.EXTRA_TEXT)
                 ?: intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())?.let { binding.bodyInput.setText(it) }
             if (!externalEntry) intent.getStringExtra("prefill_body")?.let { binding.bodyInput.setText(it) }
             // forwarded from a thread (several messages): files already copied
@@ -373,13 +382,7 @@ class ComposeActivity : BaseActivity() {
         val first = suggestionAdapter.itemAt(0)
         if (first != null && suggestionAdapter.itemCount == 1) pick(first)
         else if (first != null) {
-            val query = binding.recipientInput.text?.toString().orEmpty()
-            binding.suggestionList.scrollToPosition(0)
-            binding.suggestionList.post {
-                if (binding.recipientInput.hasFocus() && hasWindowFocus() && query == binding.recipientInput.text?.toString()) {
-                    binding.suggestionList.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
-                }
-            }
+            moveSuggestionFocus(0, binding.recipientInput)
         } else {
             com.shomer.messages.ui.DsmsToast.makeText(
                 this, getString(R.string.invalid_recipient, typed),
@@ -408,6 +411,7 @@ class ComposeActivity : BaseActivity() {
     }
 
     private fun filterSuggestions(q: String) {
+        cancelSuggestionFocus()
         if (q.isBlank() && pickMode && contacts.isNotEmpty()) {
             suggestionAdapter.hlQuery = ""
             suggestionAdapter.hlDigits = ""
@@ -864,14 +868,57 @@ class ComposeActivity : BaseActivity() {
     /** The suggestion list takes the screen down to the BOTTOM edge: message
      *  box, action row, group-mode button, attachment chip, and softkey bar
      *  all step aside while it's up, and return to their prior state after. */
+    private fun cancelSuggestionFocus() {
+        suggestionGeneration++
+        val list = if (::binding.isInitialized) binding.suggestionList else null
+        pendingSuggestion?.let { list?.removeCallbacks(it) }
+        pendingSuggestion = null
+        pendingSuggestionPosition = null
+        pendingSuggestionOrigin = null
+    }
+
+    private fun moveSuggestionFocus(position: Int, origin: View) {
+        val selected = suggestionAdapter.itemAt(position) ?: return
+        cancelSuggestionFocus()
+        val generation = suggestionGeneration
+        val list = binding.suggestionList
+        val adapter = suggestionAdapter
+        pendingSuggestionPosition = position
+        pendingSuggestionOrigin = origin
+        var frames = 0
+        val request = object : Runnable {
+            override fun run() {
+                if (generation != suggestionGeneration) return
+                if (!hasWindowFocus() || currentFocus !== origin || !list.isShown ||
+                    isFinishing || list.adapter !== adapter || adapter.itemAt(position) != selected) {
+                    cancelSuggestionFocus()
+                    return
+                }
+                val holder = list.findViewHolderForAdapterPosition(position)
+                if (holder != null && holder.bindingAdapterPosition == position &&
+                    (holder.itemView.hasFocus() || holder.itemView.requestFocus())) {
+                    holder.itemView.let { it.requestRectangleOnScreen(
+                        android.graphics.Rect(0, 0, it.width, it.height), false) }
+                    cancelSuggestionFocus()
+                } else if (++frames < 5) list.postOnAnimation(this)
+                else cancelSuggestionFocus()
+            }
+        }
+        pendingSuggestion = request
+        val holder = list.findViewHolderForAdapterPosition(position)
+        if (holder == null) list.scrollToPosition(position)
+        request.run()
+    }
+
     private fun setSuggestionsShown(shown: Boolean) {
+        if (!shown) cancelSuggestionFocus()
         val wasShown = binding.suggestionList.visibility == View.VISIBLE
         binding.suggestionList.visibility = if (shown) View.VISIBLE else View.GONE
         if (shown && !wasShown) {
             savedGroupModeVis = binding.btnGroupMode.visibility
             savedAttachChipVis = binding.attachChip.visibility
             // a fresh entry starts from the TOP of the results
-            binding.suggestionList.post { binding.suggestionList.scrollToPosition(0) }
+            binding.suggestionList.scrollToPosition(0)
         }
         if (shown) {
             // the ScrollView carries layout_weight=1 — IT is what held half
@@ -914,11 +961,10 @@ class ComposeActivity : BaseActivity() {
                 suggestionAdapter.itemCount > 0
             ) {
                 if (event.action == KeyEvent.ACTION_DOWN) {
-                    binding.suggestionList.scrollToPosition(0)
-                    binding.suggestionList.post {
-                        binding.suggestionList.findViewHolderForAdapterPosition(0)
-                            ?.itemView?.requestFocus()
-                    }
+                    val pending = pendingSuggestionPosition
+                        ?.takeIf { pendingSuggestionOrigin === binding.recipientInput }
+                    val next = if (pending == null) 0 else (pending + 1).coerceAtMost(suggestionAdapter.itemCount - 1)
+                    if (next != pending) moveSuggestionFocus(next, binding.recipientInput)
                 }
                 return true
             }
@@ -944,20 +990,7 @@ class ComposeActivity : BaseActivity() {
         ) {
             val last = (binding.suggestionList.adapter?.itemCount ?: 0) - 1
             if (last >= 0) {
-                binding.suggestionList.scrollToPosition(last)
-                fun focusLast(attempt: Int) {
-                    val v = binding.suggestionList
-                        .findViewHolderForAdapterPosition(last)?.itemView
-                    if (v != null) {
-                        v.requestFocus()
-                        v.requestRectangleOnScreen(
-                            android.graphics.Rect(0, 0, v.width, v.height), false
-                        )
-                    } else if (attempt < 3) {
-                        binding.suggestionList.post { focusLast(attempt + 1) }
-                    }
-                }
-                binding.suggestionList.post { focusLast(0) }
+                moveSuggestionFocus(last, binding.btnGroupMode)
                 return true
             }
         }
@@ -973,33 +1006,17 @@ class ComposeActivity : BaseActivity() {
             val focused = currentFocus
             if (focused != null && isChildOf(focused, binding.suggestionList)) {
                 val holder = binding.suggestionList.findContainingViewHolder(focused)
-                val pos = holder?.bindingAdapterPosition ?: -1
+                val pos = pendingSuggestionPosition?.takeIf { pendingSuggestionOrigin === focused }
+                    ?: holder?.bindingAdapterPosition ?: -1
                 val last = (binding.suggestionList.adapter?.itemCount ?: 0) - 1
                 val next = if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) pos + 1 else pos - 1
                 if (pos == 0 && next < 0) {
+                    cancelSuggestionFocus()
                     binding.recipientInput.requestFocus()
                     return true
                 }
                 if (pos >= 0 && next in 0..last) {
-                    binding.suggestionList.scrollToPosition(next)
-                    // requestFocus races the layout pass after the scroll: if
-                    // the row isn't laid out yet the request silently no-ops
-                    // and the viewport never follows — retry a frame later,
-                    // and explicitly pull the row's rectangle on screen so any
-                    // ancestor scroll container moves too
-                    fun focusRow(attempt: Int) {
-                        val v = binding.suggestionList
-                            .findViewHolderForAdapterPosition(next)?.itemView
-                        if (v != null) {
-                            v.requestFocus()
-                            v.requestRectangleOnScreen(
-                                android.graphics.Rect(0, 0, v.width, v.height), false
-                            )
-                        } else if (attempt < 3) {
-                            binding.suggestionList.post { focusRow(attempt + 1) }
-                        }
-                    }
-                    binding.suggestionList.post { focusRow(0) }
+                    moveSuggestionFocus(next, focused)
                     return true
                 }
             }
@@ -1067,21 +1084,30 @@ class ComposeActivity : BaseActivity() {
      *  Used by the attach picker AND by media shared from other apps. */
     private fun stageIncomingUris(uris: List<Uri>, external: Boolean = false) {
         val previous = stagingJob
-        stagingJob = lifecycleScope.launch {
+        val job = lifecycleScope.launch {
             previous?.join()
             var skipped = (uris.size - 64).coerceAtLeast(0)
             for (uri in uris.take(64).distinct()) {
-                if (pendingAttachments.size >= com.shomer.messages.util.AttachLimits.MAX_ITEMS) { skipped++; continue }
-                val result = ComposeAttachments.stage(this@ComposeActivity, uri, pendingAttachments.toList(), external)
+                // Save a bounded hash, not raw external URI strings in the activity bundle.
+                val key = if (external) java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(uri.toString().toByteArray(Charsets.UTF_8))
+                    .joinToString("") { "%02x".format(it) } else null
+                if (key != null && key in handledShareUris) continue
+                val result = if (pendingAttachments.size < com.shomer.messages.util.AttachLimits.MAX_ITEMS)
+                    ComposeAttachments.stage(this@ComposeActivity, uri, pendingAttachments.toList(), external)
+                    else null
                 if (result == null) skipped++ else pendingAttachments.add(result)
+                if (key != null) handledShareUris.add(key)
             }
-            externalShareFinished = isShareIntent()
+            if (external) externalShareFinished = true
             updateAttachChip()
             if (skipped > 0) com.shomer.messages.ui.DsmsToast.makeText(
                 this@ComposeActivity, getString(R.string.attach_skipped, skipped),
                 android.widget.Toast.LENGTH_LONG
             ).show()
         }
+        stagingJob = job
+        if (external) externalShareJob = job
     }
 
     private fun updateAttachChip() {
@@ -1234,6 +1260,14 @@ class ComposeActivity : BaseActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        // The old instance must not publish another attachment after taking
+        // the snapshot. Cancellation removes the unfinished temporary copy.
+        if (externalEntry && isShareIntent() && externalShareJob?.isActive == true && !externalShareFinished) {
+            resumeSharedStaging = true
+            stagingJob?.cancel()
+            externalShareJob?.cancel()
+        }
+        outState.putStringArrayList("handled_share_uris", ArrayList(handledShareUris))
         outState.putStringArrayList("recipients", ArrayList(recipients))
         outState.putString("attachments", DraftPrompt.encode(pendingAttachments))
         outState.putInt("group_mode", groupMode)
@@ -1242,7 +1276,16 @@ class ComposeActivity : BaseActivity() {
         super.onSaveInstanceState(outState)
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (resumeSharedStaging && !externalShareFinished) {
+            resumeSharedStaging = false
+            handleIncomingIntent(restoreShare = true)
+        }
+    }
+
     override fun onPause() {
+        cancelSuggestionFocus()
         holdToRecord.cancel()
         if (!isChangingConfigurations) saveNewDraft()
         super.onPause()
@@ -1250,7 +1293,10 @@ class ComposeActivity : BaseActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) holdToRecord.cancel()
+        if (!hasFocus) {
+            cancelSuggestionFocus()
+            holdToRecord.cancel()
+        }
     }
 
     private fun toastShort(resId: Int) {

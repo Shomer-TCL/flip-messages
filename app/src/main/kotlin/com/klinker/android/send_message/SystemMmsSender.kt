@@ -58,7 +58,8 @@ object SystemMmsSender {
         attemptToken: String,
         target: String,
         subscription: Int,
-        onPrepared: suspend (Long?, String) -> Boolean
+        onPrepared: suspend (Long?, String) -> Boolean,
+        beforeHandoff: suspend () -> Boolean
     ): Long? {
         // ---- build the send request (address handling mirrors AOSP Bugle) ----
         val req = SendReq()
@@ -277,6 +278,7 @@ object SystemMmsSender {
 
         @Suppress("DEPRECATION")
         try {
+            if (!beforeHandoff()) throw IllegalStateException("MMS send no longer queued")
             com.shomer.messages.sms.Sender.managerForOutgoing(context, subscription)
                 .sendMultimediaMessage(context, contentUri, null, overrides, pi)
         } catch (e: Exception) {

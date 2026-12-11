@@ -56,9 +56,15 @@ object Sender {
             }
             repo.db.messages().setDispatchSubscription(messageId, token, subscription)
             for (target in targets) {
-                val ok = runCatching { sendSmsSingle(app, repo, messageId, token, text, target, subscription) }
-                    .getOrDefault(false)
-                if (!ok) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
+                try {
+                    if (!sendSmsSingle(app, repo, messageId, token, text, target, subscription)) {
+                        repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    repo.onDispatchResult(messageId, target, token, 0, false, submissionUnknown = true)
+                }
             }
         }
     }
@@ -105,6 +111,7 @@ object Sender {
             deliveredIntents += if (wantDelivery)
                 smsCallback(context, messageId, token, dest, i, delivered = true) else null
         }
+        if (!repo.markDispatchHandoff(messageId, dest, token)) return false
         smsManager.sendMultipartTextMessage(dest, null, parts, sentIntents, deliveredIntents)
         return true
     }
@@ -281,20 +288,23 @@ object Sender {
                         onPrepared = { id, file ->
                             if (id != null) com.shomer.messages.util.BroadcastCopies.record(context, id, messageId)
                             repo.registerDispatch(messageId, target, token, 1, id, stagedFile = file)
-                        }
+                        },
+                        beforeHandoff = { repo.markDispatchHandoff(messageId, target, token) }
                     )
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     // Do not fall back to another full send after a partial
                     // broadcast or when handoff to the first route is unclear.
                     com.shomer.messages.util.DiagLog.log(
                         context, "mms-send", "could not submit msg=$messageId: ${e.javaClass.simpleName}")
-                    repo.onDispatchResult(messageId, target, token, 0, false)
+                    repo.onDispatchResult(messageId, target, token, 0, false, submissionUnknown = true)
                 }
             }
         } catch (e: Exception) {
             com.shomer.messages.util.DiagLog.log(
                 context, "mms-send", "FAILED before handoff: msg=$messageId ${e.javaClass.simpleName}")
-            for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false)
+            for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false, submissionUnknown = true)
         }
     }
 
@@ -313,6 +323,8 @@ object Sender {
     fun statusLabel(context: Context, status: Int): String = when (status) {
         MsgStatus.RETRYING -> context.getString(R.string.status_retrying)
         MsgStatus.COMPRESSING -> context.getString(R.string.status_compressing)
+        MsgStatus.SEND_UNCONFIRMED -> context.getString(R.string.send_unconfirmed)
+        MsgStatus.SEND_INTERRUPTED -> context.getString(R.string.send_interrupted)
         MsgStatus.SENDING -> context.getString(com.shomer.messages.R.string.status_sending)
         MsgStatus.SENT -> context.getString(com.shomer.messages.R.string.status_sent)
         MsgStatus.DELIVERED -> context.getString(com.shomer.messages.R.string.status_delivered)

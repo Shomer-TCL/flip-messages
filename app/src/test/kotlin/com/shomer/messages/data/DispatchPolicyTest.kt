@@ -6,6 +6,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DispatchPolicyTest {
+    @Test fun processRestartFailsOnlyDefinitelyUnsubmittedAttempts() {
+        val (prepared, state) = DispatchPolicy.recoverPending("...", DispatchPolicy.PREPARED)
+        assertEquals("NNN", prepared)
+        assertEquals(MsgStatus.FAILED, DispatchPolicy.dispatchStatus(prepared, "...", state))
+        val (submitted, unknown) = DispatchPolicy.recoverPending(".Y", DispatchPolicy.HANDOFF_STARTED)
+        assertEquals(".Y", submitted)
+        assertEquals(DispatchPolicy.CONFIRMATION_UNKNOWN, unknown)
+        assertEquals(MsgStatus.SEND_UNCONFIRMED, DispatchPolicy.dispatchStatus(submitted, "..", unknown))
+        assertEquals(MsgStatus.SEND_UNCONFIRMED,
+            DispatchPolicy.aggregate(listOf(MsgStatus.SEND_UNCONFIRMED, MsgStatus.FAILED)))
+        assertEquals(MsgStatus.SENT, DispatchPolicy.dispatchStatus(
+            DispatchPolicy.part(submitted, 0, true), "..", unknown))
+        assertEquals("YY" to DispatchPolicy.HANDOFF_STARTED,
+            DispatchPolicy.recoverPending("YY", DispatchPolicy.HANDOFF_STARTED))
+    }
+
+
     @Test fun lastPartFirstCannotMarkMultipartSent() {
         val thirdOnly = DispatchPolicy.part(DispatchPolicy.pending(3), 2, true)
         assertEquals(MsgStatus.SENDING, DispatchPolicy.dispatchStatus(thirdOnly, "..."))

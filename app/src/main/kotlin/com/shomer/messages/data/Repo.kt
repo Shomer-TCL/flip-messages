@@ -21,6 +21,7 @@ import com.shomer.messages.util.AutoReply
 import com.shomer.messages.util.Prefs
 import com.shomer.messages.util.ReactionParser
 import com.shomer.messages.util.ReactionSettings
+import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -415,44 +416,33 @@ class Repo private constructor(private val context: Context) {
         }
     }
 
-    /** Ingest the newest MMS that the engine persisted into the telephony provider. */
-    @SuppressLint("Range")
-    suspend fun ingestLatestMmsFromTelephony(): Pair<MessageEntity, ConversationEntity>? = withContext(Dispatchers.IO) {
-        val resolver = context.contentResolver
-        var mmsId = -1L
-        var date = 0L
-        var msgBox = Telephony.Mms.MESSAGE_BOX_INBOX
-        resolver.query(
-            Telephony.Mms.CONTENT_URI,
-            arrayOf(Telephony.Mms._ID, Telephony.Mms.DATE, Telephony.Mms.MESSAGE_BOX),
-            null, null, "${Telephony.Mms.DATE} DESC LIMIT 1"
+    /** Follow the exact provider result. An observer may already have imported
+     * the row, but only one live callback can claim its notification. */
+    suspend fun notePersistedIncomingMms(messageUri: Uri) = withContext(Dispatchers.IO) {
+        if (messageUri.scheme != "content" || messageUri.authority != "mms") return@withContext
+        val mmsId = messageUri.lastPathSegment?.toLongOrNull()?.takeIf { it > 0 } ?: return@withContext
+        val exact = android.content.ContentUris.withAppendedId(Telephony.Mms.CONTENT_URI, mmsId)
+        val date = context.contentResolver.query(
+            exact, arrayOf(Telephony.Mms.DATE, Telephony.Mms.MESSAGE_BOX, Telephony.Mms.MESSAGE_TYPE),
+            null, null, null
         )?.use { c ->
-            if (c.moveToFirst()) {
-                mmsId = c.getLong(0)
-                date = c.getLong(1) * 1000L // MMS dates are in seconds
-                msgBox = c.getInt(2)
-            }
+            if (c.moveToFirst() && c.getInt(1) == Telephony.Mms.MESSAGE_BOX_INBOX &&
+                c.getInt(2) == com.google.android.mms.pdu_alt.PduHeaders.MESSAGE_TYPE_RETRIEVE_CONF
+            ) c.getLong(0) * 1000L else null
+        } ?: return@withContext
+        val result = mmsIngestMutex.withLock {
+            val inbox = Telephony.Mms.MESSAGE_BOX_INBOX
+            val ingested = ingestMmsLocked(mmsId, date, inbox, bulk = false)
+            val msg = (ingested?.first ?: db.messages().byTelephonyMms(mmsId))
+                ?.takeUnless { it.isMine || MmsStub.isStub(it.body) } ?: return@withLock null
+            val convo = ingested?.second ?: db.conversations().byId(msg.convoId) ?: return@withLock null
+            if (db.messages().claimIncomingNotice(msg.id) != 1) null else msg to convo
+        } ?: return@withContext
+        val (msg, convo) = result
+        if (!msg.blockedByKeyword && !com.shomer.messages.util.ManualDownloads.shouldSilence(convo.id)) {
+            com.shomer.messages.notify.NotificationHelper.notifyMessage(context, convo, msg)
         }
-        if (mmsId < 0) return@withContext null
-        // a row already linked to a real message is a duplicate — skip it.
-        // EXCEPTION: a download stub is linked to this same row (tap-to-download
-        // updates 130 -> 132 in place); it must pass so ingestMms can replace it.
-        val linked = db.messages().byTelephonyMms(mmsId)
-        if (linked != null && !MmsStub.isStub(linked.body)) {
-            // the newest-by-date row was already ours: the row this callback
-            // fired FOR must be older than it (sender clock skew / relay
-            // dating) and is now the sync loop's job. One line so field logs
-            // show when the picker loses this race.
-            if (ingestDropLogged.add("$mmsId:picker-linked")) {
-                com.shomer.messages.util.DiagLog.log(
-                    context, "mms-ingest",
-                    "latest-picker: newest row tid=$mmsId already linked — " +
-                        "the new arrival is older-dated; sync will ingest it"
-                )
-            }
-            return@withContext null
-        }
-        return@withContext ingestMms(mmsId, date, msgBox)
+        maybeAutoReply(convo, msg)
     }
 
     /** Record a number as belonging to THIS phone (learned from sent messages). */
@@ -1573,6 +1563,7 @@ class Repo private constructor(private val context: Context) {
 
     /** Send text to a conversation, honoring its group mode. Returns our message id. */
     suspend fun sendText(convoId: Long, text: String): Long? {
+        outgoingRecovery.await()
         val convo = db.conversations().byId(convoId) ?: return null
         // the notes chat never sends — Send just saves the note
         if (NotesChat.isNotes(convo)) return saveNote(convoId, text)
@@ -1610,6 +1601,7 @@ class Repo private constructor(private val context: Context) {
     suspend fun sendAttachment(
         convoId: Long, text: String, attachments: List<Triple<String, String, String>>
     ): Long? {
+        outgoingRecovery.await()
         val convo = db.conversations().byId(convoId) ?: return null
         // notes chat: attachments are kept on the phone with the note —
         // never sent, never shrunk, no MMS size limit
@@ -1746,11 +1738,94 @@ class Repo private constructor(private val context: Context) {
         return id
     }
 
+    // Do not resubmit anything across process death. Android may already own
+    // a carrier send, even if no callback reached us before the restart.
+    private val outgoingRecovery by lazy {
+        scope.async {
+            var after = 0L
+            while (true) {
+                val batch = db.messages().recoveringOutgoing(after)
+                if (batch.isEmpty()) break
+                for (m in batch) {
+                    recoverOutgoingMessage(m.id)
+                    after = m.id
+                }
+            }
+        }
+    }
+
+    fun recoverInterruptedSends() {
+        scope.launch { outgoingRecovery.await() }
+    }
+
+    private suspend fun recoverOutgoingMessage(id: Long) {
+        val recovered = db.withTransaction {
+            val m = db.messages().byId(id) ?: return@withTransaction null
+            if (m.status !in listOf(MsgStatus.SENDING, MsgStatus.COMPRESSING) || m.deletedAt != null) {
+                return@withTransaction null
+            }
+            val dao = db.dispatches()
+            val rows = dao.forMessage(id)
+            val active = rows.filter { it.token == m.dispatchToken }
+            for (row in active) {
+                val (sent, state) = DispatchPolicy.recoverPending(row.sent, row.handoffState)
+                if (sent != row.sent || state != row.handoffState) dao.put(row.copy(sent = sent, handoffState = state))
+            }
+            val states = dao.forMessage(id).associate { it.target to dispatchStatus(it) }
+            val status = when {
+                m.dispatchToken == "legacy" || (active.isEmpty() && m.dispatchToken.isNotEmpty()) ->
+                    MsgStatus.SEND_UNCONFIRMED
+                rows.isEmpty() -> MsgStatus.SEND_INTERRUPTED
+                else -> DispatchPolicy.aggregate(states.values)
+            }
+            if (db.messages().finishOutgoingRecovery(id, m.dispatchToken, status,
+                    withDispatchStatuses(m, states, missingStatus = status)) == 0) null else m.convoId
+        } ?: return
+        refreshAndPing(recovered)
+    }
+
+    internal suspend fun markDispatchHandoff(messageId: Long, target: String, token: String): Boolean =
+        db.withTransaction {
+            val m = db.messages().byId(messageId) ?: return@withTransaction false
+            if (m.deletedAt != null || m.status != MsgStatus.SENDING || m.dispatchToken != token) {
+                return@withTransaction false
+            }
+            db.dispatches().startHandoff(messageId, target, token) == 1
+        }
+
+    private fun dispatchStatus(row: OutgoingDispatch): Int =
+        DispatchPolicy.dispatchStatus(row.sent, row.delivered, row.handoffState)
+
+    private fun withDispatchStatuses(m: MessageEntity, states: Map<String, Int>, missingStatus: Int? = null): String {
+        if (m.recipientStatuses.isBlank()) return ""
+        val map = parseStatuses(m.recipientStatuses).toMutableMap()
+        val verified = setOf(MsgStatus.DELIVERED, MsgStatus.READ_BY_RECIPIENT)
+        for (line in m.recipientStatuses.split(',')) {
+            when (line.substringAfterLast('=')) {
+                "R" -> map[line.substringBeforeLast('=')] = MsgStatus.READ_BY_RECIPIENT
+                "D" -> map[line.substringBeforeLast('=')] = MsgStatus.DELIVERED
+            }
+        }
+        for ((recipient, status) in states) {
+            if (recipient.isEmpty()) {
+                for ((key, old) in map.toMap()) if (old !in verified) map[key] = status
+            } else {
+                val key = PhoneUtils.normalize(recipient)
+                if (map[key] !in verified) map[key] = status
+            }
+        }
+        if (missingStatus != null) {
+            for ((key, old) in map.toMap()) if (old == MsgStatus.SENDING) map[key] = missingStatus
+        }
+        return map.entries.joinToString(",") { "${it.key}=${it.value}" }
+    }
+
     // ---- status updates from receivers ----
 
     /** Claim once before creating any provider rows or handing the send to Android. */
-    internal suspend fun beginDispatch(messageId: Long, targets: List<String>, mms: Boolean): String? =
-        db.withTransaction {
+    internal suspend fun beginDispatch(messageId: Long, targets: List<String>, mms: Boolean): String? {
+        outgoingRecovery.await()
+        return db.withTransaction {
             val token = java.util.UUID.randomUUID().toString()
             if (targets.isEmpty() || db.messages().claimDispatch(messageId, token) == 0) {
                 return@withTransaction null
@@ -1761,18 +1836,21 @@ class Repo private constructor(private val context: Context) {
             }
             token
         }
+    }
 
     internal suspend fun registerDispatch(
         messageId: Long, target: String, token: String, partCount: Int,
         providerId: Long?, providerDate: Long? = null, stagedFile: String? = null
     ): Boolean = db.withTransaction {
         val row = db.dispatches().find(messageId, target, token) ?: return@withTransaction false
+        val m = db.messages().byId(messageId) ?: return@withTransaction false
+        if (m.deletedAt != null || m.dispatchToken != token || m.status != MsgStatus.SENDING ||
+            row.handoffState != DispatchPolicy.PREPARED
+        ) return@withTransaction false
         db.dispatches().put(row.copy(
             sent = DispatchPolicy.pending(partCount), delivered = DispatchPolicy.pending(partCount),
             providerId = providerId, providerDate = providerDate, stagedFile = stagedFile
         ))
-        val m = db.messages().byId(messageId) ?: return@withTransaction false
-        if (m.deletedAt != null || m.dispatchToken != token) return@withTransaction false
         if (providerId != null && m.telephonyId == null) {
             db.messages().setTelephonyId(messageId, providerId, row.isMms)
         }
@@ -1786,14 +1864,16 @@ class Repo private constructor(private val context: Context) {
      * cannot be confused with another send, and fan-out results cannot overwrite each other. */
     internal suspend fun onDispatchResult(
         messageId: Long, target: String, token: String, part: Int, ok: Boolean,
-        delivery: Boolean = false, dispatchFailed: Boolean = false
+        delivery: Boolean = false, dispatchFailed: Boolean = false, submissionUnknown: Boolean = false
     ) {
         val result = db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction null
             if (m.deletedAt != null || m.status == MsgStatus.CANCELED) return@withTransaction null
             val row = db.dispatches().find(messageId, target, token) ?: return@withTransaction null
             val updated = when {
-                dispatchFailed -> row.copy(sent = row.sent.map { ch ->
+                submissionUnknown && row.handoffState != DispatchPolicy.PREPARED ->
+                    row.copy(handoffState = DispatchPolicy.CONFIRMATION_UNKNOWN)
+                submissionUnknown || dispatchFailed -> row.copy(sent = row.sent.map { ch ->
                     DispatchPolicy.part(ch.toString(), 0, false).first()
                 }.joinToString(""))
                 delivery -> row.copy(delivered = DispatchPolicy.deliveryPart(row.delivered, part, ok))
@@ -1802,25 +1882,9 @@ class Repo private constructor(private val context: Context) {
             if (updated == row) return@withTransaction null
             db.dispatches().put(updated)
             val rows = db.dispatches().forMessage(messageId)
-            val states = rows.associate { it.target to DispatchPolicy.dispatchStatus(it.sent, it.delivered) }
+            val states = rows.associate { it.target to dispatchStatus(it) }
             if (m.recipientStatuses.isNotBlank()) {
-                val map = m.recipientStatuses.split(",").mapNotNull { line ->
-                    val sep = line.lastIndexOf('=')
-                    if (sep <= 0) null else line.substring(0, sep) to line.substring(sep + 1)
-                }.toMap().toMutableMap()
-                for ((recipient, status) in states) {
-                    if (recipient.isEmpty()) {
-                        for ((key, value) in map.toMap()) {
-                            if (value == MsgStatus.SENDING.toString()) map[key] = status.toString()
-                        }
-                    } else {
-                        val key = PhoneUtils.normalize(recipient)
-                        if (map[key] !in listOf("R", "D", MsgStatus.DELIVERED.toString(), MsgStatus.READ_BY_RECIPIENT.toString())) {
-                            map[key] = status.toString()
-                        }
-                    }
-                }
-                db.messages().setRecipientStatuses(messageId, map.entries.joinToString(",") { "${it.key}=${it.value}" })
+                db.messages().setRecipientStatuses(messageId, withDispatchStatuses(m, states))
             }
             val status = DispatchPolicy.aggregate(states.values)
             if (m.status != MsgStatus.READ_BY_RECIPIENT &&
@@ -1832,8 +1896,8 @@ class Repo private constructor(private val context: Context) {
 
         val row = result.second
         if (!row.isMms && row.providerId != null && row.providerDate != null) {
-            val next = DispatchPolicy.dispatchStatus(row.sent, row.delivered)
-            if (next != MsgStatus.SENDING) {
+            val next = dispatchStatus(row)
+            if (next != MsgStatus.SENDING && next != MsgStatus.SEND_UNCONFIRMED) {
                 val box = if (next == MsgStatus.FAILED) Telephony.Sms.MESSAGE_TYPE_FAILED
                     else Telephony.Sms.MESSAGE_TYPE_SENT
                 runCatching {
@@ -2322,9 +2386,10 @@ class Repo private constructor(private val context: Context) {
     }
 
     suspend fun retry(messageId: Long) = withContext(Dispatchers.IO) {
+        outgoingRecovery.await()
         val queued = db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction null
-            if (m.status !in listOf(MsgStatus.FAILED, MsgStatus.CANCELED, MsgStatus.RETRYING)) {
+            if (m.status !in listOf(MsgStatus.FAILED, MsgStatus.CANCELED, MsgStatus.RETRYING, MsgStatus.SEND_INTERRUPTED)) {
                 return@withTransaction null
             }
             val convo = db.conversations().byId(m.convoId) ?: return@withTransaction null
@@ -2342,7 +2407,7 @@ class Repo private constructor(private val context: Context) {
                     DispatchPolicy.dispatchStatus(it.sent, it.delivered) == MsgStatus.FAILED
                 }.map { PhoneUtils.normalize(it.target) }.toSet()
                 original.filter { itNormalized -> PhoneUtils.normalize(itNormalized) in failed }
-            } else if (broadcast && m.status != MsgStatus.CANCELED) {
+            } else if (broadcast && m.status !in listOf(MsgStatus.CANCELED, MsgStatus.SEND_INTERRUPTED)) {
                 // Legacy fan-out can contain a truncated key. Accept it only
                 // when it singles out one of the original exact addresses.
                 val legacyKeys = original.groupBy(DispatchPolicy::legacyPhoneKey)
@@ -2413,11 +2478,20 @@ class Repo private constructor(private val context: Context) {
         refreshAndPing(m.convoId)
     }
 
-    suspend fun fireScheduled(messageId: Long) {
+    suspend fun fireScheduled(messageId: Long) = claimScheduledSend(messageId, sendNow = false)
+
+    suspend fun sendScheduledNow(messageId: Long) {
+        // Once chosen, closing the thread must not cancel between the durable
+        // claim and dispatch. The real alarm and the UI still compete in SQL.
+        scope.async { claimScheduledSend(messageId, sendNow = true) }.await()
+    }
+
+    private suspend fun claimScheduledSend(messageId: Long, sendNow: Boolean) {
+        outgoingRecovery.await()
         val now = System.currentTimeMillis()
         val scheduled = db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction null
-            if (m.status != MsgStatus.SCHEDULED || m.scheduledAt?.let { it > now } != false) {
+            if (m.status != MsgStatus.SCHEDULED || m.scheduledAt == null || (!sendNow && m.scheduledAt > now)) {
                 return@withTransaction null
             }
             val convo = db.conversations().byId(m.convoId) ?: return@withTransaction null
@@ -2426,7 +2500,7 @@ class Repo private constructor(private val context: Context) {
             if (addresses.isEmpty()) return@withTransaction null
             val mode = m.dispatchMode.takeIf { it >= 0 } ?: convo.groupMode
             val asMms = m.isMms || textUsesMms(m.body, addresses, convo.copy(groupMode = mode))
-            if (db.messages().claimScheduled(messageId, now, addresses.joinToString("|"), asMms) == 0) {
+            if (db.messages().claimScheduled(messageId, now, addresses.joinToString("|"), asMms, sendNow) == 0) {
                 return@withTransaction null
             }
             if (convo.isGroup) {
@@ -2436,10 +2510,11 @@ class Repo private constructor(private val context: Context) {
             Triple(m, addresses, asMms)
         } ?: return
         val (m, addresses, asMms) = scheduled
-        extractElements(messageId, m.body)
-        refreshAndPing(m.convoId)
+        cancelAlarm(messageId)
         if (asMms) Sender.sendMms(context, messageId, m.body, addresses, emptyList())
         else Sender.sendSmsToAll(context, messageId, m.body, addresses)
+        extractElements(messageId, m.body)
+        refreshAndPing(m.convoId)
     }
 
     fun rescheduleAllAlarms() {

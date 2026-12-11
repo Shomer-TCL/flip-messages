@@ -14,6 +14,13 @@ package com.shomer.messages.util
 object ReadMarking {
     enum class Mode { NONE, UP_TO, ALL }
 
+    fun hiddenIdsForAnchor(
+        hiddenTargets: Map<Long, Long>, dates: Map<Long, Long>, date: Long, id: Long
+    ): List<Long> = hiddenTargets.mapNotNull { (reaction, target) ->
+        val targetDate = dates[target] ?: return@mapNotNull null
+        if (targetDate < date || (targetDate == date && target <= id)) reaction else null
+    }
+
     fun decide(
         lastVisible: Int,
         rowCount: Int,

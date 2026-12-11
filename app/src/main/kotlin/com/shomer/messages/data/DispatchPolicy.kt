@@ -19,7 +19,18 @@ internal object DispatchPolicy {
         return if (ok) part(previous, index, true) else previous
     }
 
-    fun dispatchStatus(sent: String, delivered: String): Int = when {
+    const val PREPARED = 0
+    const val HANDOFF_STARTED = 1
+    const val CONFIRMATION_UNKNOWN = 2
+
+    fun recoverPending(sent: String, handoffState: Int): Pair<String, Int> = when {
+        PENDING !in sent -> sent to handoffState
+        handoffState == PREPARED -> sent.replace(PENDING, FAILED) to PREPARED
+        else -> sent to CONFIRMATION_UNKNOWN
+    }
+
+    fun dispatchStatus(sent: String, delivered: String, handoffState: Int = PREPARED): Int = when {
+        PENDING in sent && handoffState == CONFIRMATION_UNKNOWN -> MsgStatus.SEND_UNCONFIRMED
         PENDING in sent -> MsgStatus.SENDING
         FAILED in sent -> MsgStatus.FAILED
         delivered.isNotEmpty() && delivered.all { it == OK } -> MsgStatus.DELIVERED
@@ -28,6 +39,7 @@ internal object DispatchPolicy {
 
     fun aggregate(statuses: Collection<Int>): Int = when {
         statuses.isEmpty() || statuses.any { it == MsgStatus.SENDING } -> MsgStatus.SENDING
+        statuses.any { it == MsgStatus.SEND_UNCONFIRMED } -> MsgStatus.SEND_UNCONFIRMED
         statuses.any { it == MsgStatus.FAILED } -> MsgStatus.FAILED
         statuses.all { it == MsgStatus.READ_BY_RECIPIENT } -> MsgStatus.READ_BY_RECIPIENT
         statuses.all { it == MsgStatus.READ_BY_RECIPIENT || it == MsgStatus.DELIVERED } -> MsgStatus.DELIVERED

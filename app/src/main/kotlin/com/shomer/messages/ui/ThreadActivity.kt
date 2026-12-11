@@ -673,23 +673,12 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                         msgs.markThreadReadCount(cid)
                     com.shomer.messages.util.ReadMarking.Mode.UP_TO ->
                         if (anchor != null) {
-                            // Hidden reaction texts sit after their target; if
-                            // that target is already on screen, mark them read too.
-                            var date = anchor.date
-                            var id = anchor.id
-                            for (row in loadedSnapshot) {
-                                val targetId = hiddenSnap[row.msg.id] ?: continue
-                                val target = loadedSnapshot.find { it.msg.id == targetId }?.msg
-                                    ?: continue
-                                val targetAtOrBefore = target.date < anchor.date ||
-                                    (target.date == anchor.date && target.id <= anchor.id)
-                                if (targetAtOrBefore && (row.msg.date > date ||
-                                        (row.msg.date == date && row.msg.id > id))) {
-                                    date = row.msg.date
-                                    id = row.msg.id
-                                }
-                            }
-                            msgs.markReadUpTo(cid, date, id)
+                            val dates = loadedSnapshot.associate { it.msg.id to it.msg.date }
+                            val reactions = com.shomer.messages.util.ReadMarking.hiddenIdsForAnchor(
+                                hiddenSnap, dates, anchor.date, anchor.id
+                            )
+                            msgs.markReadUpTo(cid, anchor.date, anchor.id) +
+                                reactions.chunked(500).sumOf { msgs.markExactRead(cid, it) }
                         } else 0
                     else -> 0
                 }
@@ -2061,8 +2050,15 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     .show()
                 return
             }
-            MsgStatus.CANCELED -> {
+            MsgStatus.CANCELED, MsgStatus.SEND_INTERRUPTED -> {
                 stateDialog(row, R.string.resend) { lifecycleScope.launch { repo.retry(m.id) } }
+                return
+            }
+            MsgStatus.SEND_UNCONFIRMED -> {
+                DsmsAlertBuilder(this)
+                    .setMessage(R.string.send_unconfirmed_explanation)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show()
                 return
             }
             MsgStatus.SCHEDULED -> {
@@ -2071,7 +2067,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 DsmsAlertBuilder(this)
                     .setItems(items) { _, which ->
                         when (which) {
-                            0 -> lifecycleScope.launch { repo.fireScheduled(m.id) }
+                            0 -> lifecycleScope.launch { repo.sendScheduledNow(m.id) }
                             1 -> lifecycleScope.launch { repo.cancelScheduled(m.id) }
                             2 -> holdMessage(row)
                         }
@@ -2375,9 +2371,9 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     }
                 }
             }
-            MsgStatus.CANCELED -> items += getString(R.string.resend) to { lifecycleScope.launch { repo.retry(m.id) } }
+            MsgStatus.CANCELED, MsgStatus.SEND_INTERRUPTED -> items += getString(R.string.resend) to { lifecycleScope.launch { repo.retry(m.id) } }
             MsgStatus.SCHEDULED -> {
-                items += getString(R.string.send_now) to { lifecycleScope.launch { repo.fireScheduled(m.id) } }
+                items += getString(R.string.send_now) to { lifecycleScope.launch { repo.sendScheduledNow(m.id) } }
                 items += getString(R.string.cancel_schedule) to { lifecycleScope.launch { repo.cancelScheduled(m.id) } }
             }
         }
@@ -2453,13 +2449,15 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     private fun details(row: MessageRow) {
         val m = row.msg
-        val c = convo
         val sb = StringBuilder()
-        sb.append(getString(R.string.detail_type)).append(": ")
-            .append(if (m.isMms) "MMS" else "SMS").append('\n')
+        val recipients = m.address.split('|').filter { it.isNotBlank() }.distinct()
         if (m.isMine) {
             sb.append(getString(R.string.detail_to)).append(": ")
-                .append(c?.displayTitle() ?: m.address).append('\n')
+                .append(recipients.joinToString(", ")).append('\n')
+            if (recipients.size > 1 && m.dispatchMode >= 0) {
+                sb.append(getString(if (m.dispatchMode == GroupMode.BROADCAST)
+                    R.string.details_send_separately else R.string.details_group_conversation)).append('\n')
+            }
         } else {
             sb.append(getString(R.string.detail_from)).append(": ").append(row.senderName).append('\n')
         }
@@ -2510,41 +2508,6 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             }
         }
         if (m.locked) sb.append(getString(R.string.detail_locked)).append('\n')
-        // simplified delivery report: the plain facts, distilled from the
-        // stored trail — no more raw debug dump in the user-facing dialog
-        if (m.isMine) {
-            sb.append('\n').append(getString(R.string.detail_delivery_header)).append('\n')
-            val trail = m.deliveryDebug
-            // when did a "delivered" line last land? (its [MM-dd HH:mm:ss] stamp)
-            val deliveredLine = trail.lines().lastOrNull {
-                it.contains("delivered", ignoreCase = true) &&
-                    !it.contains("not delivered", ignoreCase = true)
-            }
-            val deliveredStamp = deliveredLine
-                ?.substringAfter('[', "")?.substringBefore(']', "")
-                ?.takeIf { it.isNotBlank() }
-            val rejection = trail.lines().lastOrNull { it.contains("carrier rejected", ignoreCase = true) }
-                ?.substringAfter("carrier rejected:", "")?.trim()?.takeIf { it.isNotBlank() }
-            val readLine = trail.lines().lastOrNull { it.contains("READ report") }
-            val readStamp = readLine?.substringAfter('[', "")?.substringBefore(']', "")
-                ?.takeIf { it.isNotBlank() }
-            when {
-                m.status == MsgStatus.READ_BY_RECIPIENT ->
-                    sb.append(getString(R.string.delivery_read_at,
-                        readStamp ?: getString(R.string.delivery_yes))).append('\n')
-                m.status == MsgStatus.DELIVERED ->
-                    sb.append(getString(R.string.delivery_delivered_at,
-                        deliveredStamp ?: getString(R.string.delivery_yes))).append('\n')
-                m.status == MsgStatus.FAILED && rejection != null ->
-                    sb.append(getString(R.string.delivery_rejected, rejection)).append('\n')
-                m.status == MsgStatus.FAILED ->
-                    sb.append(getString(R.string.delivery_failed_plain)).append('\n')
-                m.status == MsgStatus.SENT ->
-                    sb.append(getString(R.string.delivery_sent_no_report)).append('\n')
-                else ->
-                    sb.append(Sender.statusLabel(this, m.status)).append('\n')
-            }
-        }
         if (row.reactions.isNotEmpty()) {
             sb.append('\n').append(getString(R.string.view_reactions)).append('\n')
             val you = getString(R.string.reaction_you)

@@ -119,6 +119,7 @@ class App : Application(), ImageLoaderFactory {
 
         val repo = Repo.get(this)
         repo.cleanRecycleBin()
+        repo.recoverInterruptedSends()
         repo.rescheduleAllAlarms()
         com.shomer.messages.util.Reminders.rescheduleAll(this)
         repo.runElementBacklog()

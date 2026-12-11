@@ -10,7 +10,6 @@ import android.database.DatabaseUtils
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.PowerManager
 import android.provider.Telephony
 import android.telephony.SmsManager
 import com.google.android.mms.pdu_alt.DeliveryInd
@@ -22,6 +21,11 @@ import com.google.android.mms.pdu_alt.ReadOrigInd
 import com.klinker.android.send_message.MmsReceivedReceiver
 import com.shomer.messages.util.DiagLog
 import com.shomer.messages.util.MmsUserAgent
+import com.android.mms.service_alt.DownloadRequest
+import com.android.mms.service_alt.MmsConfig
+import com.google.android.mms.pdu_alt.RetrieveConf
+import com.shomer.messages.data.Repo
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Collections
 import java.util.UUID
@@ -46,9 +50,8 @@ import java.util.UUID
  * thread matching, its transaction-ID duplicate check, and its wakelock on the
  * completion leg.
  *
- * Everything after the download is unchanged: the result is re-broadcast to
- * the engine's MmsReceivedReceiver flow (our .sms.MmsReceiver), which parses
- * and persists exactly as before.
+ * Downloads are persisted by the engine's persister on the original SIM.
+ * A retrieval acknowledgment is issued only for a successful persisted result.
  */
 class MmsPushReceiver : BroadcastReceiver() {
 
@@ -351,29 +354,49 @@ class MmsPushReceiver : BroadcastReceiver() {
             val file = runCatching { File(path).canonicalFile }.getOrNull() ?: return
             if (!file.name.matches(Regex("download\\.[0-9a-f-]{36}\\.dat")) ||
                 file.parentFile != context.cacheDir.canonicalFile) return
-            if (resultCode != android.app.Activity.RESULT_OK || !file.isFile || file.length() == 0L) {
+            val location = intent.getStringExtra(MmsReceivedReceiver.EXTRA_LOCATION_URL) ?: return
+            val subId = intent.getIntExtra(MmsReceivedReceiver.SUBSCRIPTION_ID, -1)
+            val size = file.length()
+            if (resultCode != android.app.Activity.RESULT_OK || !file.isFile ||
+                size !in 1L..(16L * 1024 * 1024)
+            ) {
                 inFlight.remove(transaction)
                 file.delete()
                 return
             }
-            // ENGINE PARITY: the parse-and-persist that follows runs after this
-            // receiver returns; hold the CPU so it cannot stall half-done
-            try {
-                val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "nova:mms-download")
-                    .acquire(60_000L)
-            } catch (_: Exception) {}
-            DiagLog.log(context, "mms-push", "download completed")
-            val forwarded = Intent(intent).apply {
-                action = MmsReceivedReceiver.MMS_RECEIVED
-                setClass(context, MmsReceiver::class.java)
+
+            val pending = goAsync()
+            val app = context.applicationContext
+            val repo = Repo.get(app)
+            repo.scope.launch {
+                try {
+                    val config = MmsConfig.Overridden(MmsConfig(app, subId), null)
+                    val bytes = ByteArray(size.toInt())
+                    java.io.DataInputStream(file.inputStream()).use { it.readFully(bytes) }
+                    val pdu = PduParser(bytes, config.supportMmsContentDisposition).parse() as? RetrieveConf
+                    val from = pdu?.from?.string
+                    if (from != null && repo.isNumberBlocked(from)) {
+                        app.contentResolver.delete(Telephony.Mms.CONTENT_URI,
+                            "m_type = ? AND ct_l = ?", arrayOf("130", location))
+                        return@launch
+                    }
+                    val persisted = DownloadRequest.persist(app, bytes, config, location, transaction, subId, null)
+                        ?: return@launch
+                    if (pdu != null && (pdu.retrieveStatus == 0 || pdu.retrieveStatus == PduHeaders.RETRIEVE_STATUS_OK) &&
+                        transaction.isNotBlank() && (subId >= 0 || Build.VERSION.SDK_INT < 24)
+                    ) {
+                        sendRetrievedNotifyResp(app, transaction, subId)
+                    }
+                    repo.notePersistedIncomingMms(persisted)
+                } catch (e: Exception) {
+                    DiagLog.log(app, "mms-push", "download persistence failed: ${e.javaClass.simpleName}")
+                } finally {
+                    inFlight.remove(transaction)
+                    file.delete()
+                    com.android.mms.transaction.DownloadManager.finishDownload(location)
+                    pending.finish()
+                }
             }
-            context.sendBroadcast(forwarded)
-            // confirm retrieval to the MMSC (M-NotifyResp.ind, STATUS_RETRIEVED).
-            // Without this the sender's carrier may never generate their
-            // delivery report — "your app doesn't answer delivery requests"
-            sendRetrievedNotifyResp(context, transaction,
-                intent.getIntExtra(MmsReceivedReceiver.SUBSCRIPTION_ID, -1))
         }
 
         private fun sendRetrievedNotifyResp(context: Context, trId: String, subId: Int) {
@@ -385,26 +408,26 @@ class MmsPushReceiver : BroadcastReceiver() {
                 )
                 val bytes = com.google.android.mms.pdu_alt.PduComposer(context, ind).make()
                 if (bytes == null) {
-                    DiagLog.log(context, "mms-delivery", "notify-resp compose failed tr_id=$trId")
+                    DiagLog.log(context, "mms-delivery", "notify-resp compose failed")
                     return
                 }
-                val f = java.io.File(context.cacheDir, "notify_resp_${System.currentTimeMillis()}")
+                val f = File.createTempFile("notify_resp_", ".dat", context.cacheDir)
                 f.writeBytes(bytes)
                 val uri = android.net.Uri.Builder()
                     .authority(context.packageName + ".MmsFileProvider")
                     .path(f.name)
                     .scheme(android.content.ContentResolver.SCHEME_CONTENT)
                     .build()
-                com.shomer.messages.data.Repo.smsManagerFor(context, subId)
+                Sender.managerForOutgoing(context, subId)
                     .sendMultimediaMessage(context, uri, null, null, null)
                 DiagLog.log(
                     context, "mms-delivery",
-                    "notify-resp (retrieved) sent tr_id=$trId"
+                    "notify-resp (retrieved) submitted"
                 )
             } catch (e: Exception) {
                 DiagLog.log(
                     context, "mms-delivery",
-                    "notify-resp failed tr_id=$trId: ${e.message}"
+                    "notify-resp could not submit: ${e.javaClass.simpleName}"
                 )
             }
         }

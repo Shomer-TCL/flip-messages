@@ -40,3 +40,25 @@ of an address book. This checklist is not evidence that device checks ran.
 
 Report the matching APK version, device firmware, carriers, and which rows
 were verified. Keep logs redacted; screenshots should use synthetic data.
+
+### Interrupted sends, incoming MMS, and recreation
+
+- On a spare phone, interrupt an outgoing send before radio handoff and again after
+  the radio accepts a submission but before the app sees a callback. Reopen. Only
+  the first case may offer a normal resend; the uncertain one must never retry
+  automatically. If a real callback arrives later, the displayed status should
+  update without creating a second message.
+- Schedule a message for later. Press Send now from the bubble and from Message
+  options in separate runs. It must send once immediately; the old alarm must not
+  resend it. Race Send now with the due alarm on a spare device.
+- Receive two test MMS in close succession, including one with an older PDU date.
+  Each conversation should get the right attachment and only its own notification.
+  Include a manual download and a failed/malformed download; failure must not send
+  a retrieval acknowledgment. Verify with the same SIM that received the push.
+- Scroll to an earlier message which has a later reaction, with an unread text
+  between the two. Only the viewed message and the eligible reaction should be
+  marked read.
+- Share two attachments from a test provider, slow the second, and recreate
+  Compose with the first staged. Verify one copy of each and that edited text is
+  preserved. During a long contact list jump, change the query, press Back, or
+  leave the window; no delayed focus jump should pull focus away.

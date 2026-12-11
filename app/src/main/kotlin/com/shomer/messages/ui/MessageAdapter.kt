@@ -109,7 +109,7 @@ class MessageAdapter(
             holder.b.metaLine.text = if (status.isNotBlank()) "$time \u00B7 $status" else time
             holder.b.metaLine.setTextColor(
                 when (m.status) {
-                    MsgStatus.FAILED, MsgStatus.CANCELED -> Color.RED
+                    MsgStatus.FAILED, MsgStatus.CANCELED, MsgStatus.SEND_INTERRUPTED -> Color.RED
                     else -> Color.GRAY
                 }
             )
@@ -562,7 +562,7 @@ class MessageAdapter(
         holder.b.metaLine.text = if (status.isNotBlank()) "$time \u00B7 $status" else time
         holder.b.metaLine.setTextColor(
             when (m.status) {
-                MsgStatus.FAILED, MsgStatus.CANCELED -> Color.RED
+                MsgStatus.FAILED, MsgStatus.CANCELED, MsgStatus.SEND_INTERRUPTED -> Color.RED
                 else -> Color.GRAY
             }
         )
@@ -791,7 +791,8 @@ private fun groupAwareStatus(
     m: com.shomer.messages.data.MessageEntity
 ): String {
     val rs = m.recipientStatuses
-    if (rs.isBlank()) return Sender.statusLabel(ctx, m.status)
+    if (rs.isBlank() || m.status == MsgStatus.SEND_UNCONFIRMED || m.status == MsgStatus.SEND_INTERRUPTED)
+        return Sender.statusLabel(ctx, m.status)
     // two formats share this field: D/R letters (MMS reports) and numeric
     // per-recipient statuses (SMS broadcast) — count both. Own-number entries
     // (legacy sends put the sender into the map) don't count as recipients.

@@ -57,13 +57,8 @@ class SmsDeliverReceiver : BroadcastReceiver() {
 
 // ============================== Incoming MMS ==============================
 
-/** The engine's PushReceiver downloads the MMS, persists it into the telephony
- *  provider and then hands off here (located via the MMS_RECEIVED taskAffinity). */
-// Whether we send a delivery confirmation back when an incoming message
-// requests one is governed by Prefs.respondToDeliveryRequests. The library's
-// received-receiver performs the mandatory DOWNLOAD acknowledgment (needed to
-// complete reception) unconditionally; that is separate from a delivery report
-// to the sender. We honor the user's choice for the latter.
+/** Callback for downloads initiated by the legacy engine path. The app-owned
+ * PushReceiver passes its exact persisted URI through the same import method. */
 class MmsReceiver : MmsReceivedReceiver() {
 
     override fun isAddressBlocked(context: Context, address: String): Boolean {
@@ -80,17 +75,7 @@ class MmsReceiver : MmsReceivedReceiver() {
 
     override fun onMessageReceived(context: Context, messageUri: Uri) {
         val repo = Repo.get(context)
-        repo.scope.launch {
-            val result = repo.ingestLatestMmsFromTelephony() ?: return@launch
-            val (msg, convo) = result
-            if (!msg.isMine && !msg.blockedByKeyword &&
-                !com.shomer.messages.util.ManualDownloads
-                    .shouldSilence(convo.id)
-            ) {
-                NotificationHelper.notifyMessage(context, convo, msg)
-            }
-            repo.maybeAutoReply(convo, msg)
-        }
+        repo.scope.launch { repo.notePersistedIncomingMms(messageUri) }
     }
 
     override fun onError(context: Context, error: String) {

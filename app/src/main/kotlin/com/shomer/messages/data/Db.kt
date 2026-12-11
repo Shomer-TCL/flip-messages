@@ -33,6 +33,8 @@ object MsgStatus {
     const val COMPRESSING = 9
     /** a "Note to self" — stored only, never sent, no status label */
     const val NOTE = 10
+    const val SEND_UNCONFIRMED = 11
+    const val SEND_INTERRUPTED = 12
 }
 
 object GroupMode {
@@ -125,7 +127,8 @@ data class MessageEntity(
     // An empty token means a queued outgoing row has not been handed to a transport.
     @ColumnInfo(defaultValue = "''") val dispatchToken: String = "",
     // Snapshot the selected broadcast/group semantics at enqueue, not at retry.
-    @ColumnInfo(defaultValue = "-1") val dispatchMode: Int = -1
+    @ColumnInfo(defaultValue = "-1") val dispatchMode: Int = -1,
+    @ColumnInfo(defaultValue = "0") val incomingNoticeClaimed: Boolean = false
 )
 
 @Entity(
@@ -143,7 +146,8 @@ data class OutgoingDispatch(
     val delivered: String,
     val providerId: Long? = null,
     val providerDate: Long? = null,
-    val stagedFile: String? = null
+    val stagedFile: String? = null,
+    @ColumnInfo(defaultValue = "0") val handoffState: Int = 0
 )
 
 @Dao
@@ -153,6 +157,10 @@ interface OutgoingDispatchDao {
 
     @Query("SELECT * FROM outgoing_dispatch WHERE messageId = :id AND target = :target AND token = :token")
     suspend fun find(id: Long, target: String, token: String): OutgoingDispatch?
+
+    @Query("""UPDATE outgoing_dispatch SET handoffState = 1 WHERE messageId = :id
+        AND target = :target AND token = :token AND handoffState = 0""")
+    suspend fun startHandoff(id: Long, target: String, token: String): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun put(row: OutgoingDispatch)
@@ -405,6 +413,9 @@ interface MessageDao {
     )
     suspend fun markReadUpTo(convoId: Long, date: Long, id: Long): Int
 
+    @Query("UPDATE messages SET read = 1 WHERE convoId = :convoId AND read = 0 AND deletedAt IS NULL AND id IN (:ids)")
+    suspend fun markExactRead(convoId: Long, ids: List<Long>): Int
+
     @Query(
         """SELECT id FROM messages WHERE convoId = :convoId AND read = 0
            AND deletedAt IS NULL AND blockedByKeyword = 0 ORDER BY date, id LIMIT 1"""
@@ -558,6 +569,10 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE telephonyId = :tId AND telephonyIsMms = 1 LIMIT 1")
     suspend fun byTelephonyMms(tId: Long): MessageEntity?
 
+    @Query("""UPDATE messages SET incomingNoticeClaimed = 1 WHERE id = :id AND isMine = 0
+        AND deletedAt IS NULL AND read = 0 AND incomingNoticeClaimed = 0""")
+    suspend fun claimIncomingNotice(id: Long): Int
+
     @Query("SELECT * FROM messages WHERE telephonyId = :tId AND telephonyIsMms = :isMms LIMIT 1")
     suspend fun byTelephonyId(tId: Long, isMms: Boolean): MessageEntity?
 
@@ -586,6 +601,13 @@ interface MessageDao {
         AND deletedAt IS NULL AND status = 1 AND dispatchToken = ''""")
     suspend fun claimDispatch(id: Long, token: String): Int
 
+    @Query("SELECT * FROM messages WHERE deletedAt IS NULL AND isMine = 1 AND status IN (1, 9) AND id > :after ORDER BY id LIMIT 100")
+    suspend fun recoveringOutgoing(after: Long): List<MessageEntity>
+
+    @Query("""UPDATE messages SET status = :next, recipientStatuses = :statuses WHERE id = :id
+        AND status IN (1, 9) AND dispatchToken = :token""")
+    suspend fun finishOutgoingRecovery(id: Long, token: String, next: Int, statuses: String): Int
+
     @Query("UPDATE messages SET subId = :subId WHERE id = :id AND dispatchToken = :token")
     suspend fun setDispatchSubscription(id: Long, token: String, subId: Int): Int
 
@@ -595,8 +617,9 @@ interface MessageDao {
 
     @Query("""UPDATE messages SET status = 1, scheduledAt = NULL, date = :date,
         address = :recipients, isMms = :mms WHERE id = :id AND status = 6
-        AND isMine = 1 AND deletedAt IS NULL AND scheduledAt <= :date""")
-    suspend fun claimScheduled(id: Long, date: Long, recipients: String, mms: Boolean): Int
+        AND isMine = 1 AND deletedAt IS NULL AND scheduledAt IS NOT NULL
+        AND (:sendNow OR scheduledAt <= :date)""")
+    suspend fun claimScheduled(id: Long, date: Long, recipients: String, mms: Boolean, sendNow: Boolean): Int
 
     @Query("DELETE FROM messages WHERE id = :id AND status = 6 AND isMine = 1")
     suspend fun deleteScheduled(id: Long): Int
@@ -764,6 +787,18 @@ interface ContactNameDao {
 
 // ============================== Database ==============================
 
+val MIGRATION_9_10 = object : androidx.room.migration.Migration(9, 10) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE outgoing_dispatch ADD COLUMN handoffState INTEGER NOT NULL DEFAULT 0")
+        // A v9 record cannot prove Android had not received a pending attempt.
+        db.execSQL("UPDATE outgoing_dispatch SET handoffState = 1")
+        db.execSQL("ALTER TABLE messages ADD COLUMN incomingNoticeClaimed INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("""UPDATE messages SET incomingNoticeClaimed = 1
+            WHERE isMine = 0 AND telephonyIsMms = 1
+            AND instr(body, char(1) || 'nova-mms-stub' || char(1)) != 1""")
+    }
+}
+
 val MIGRATION_8_9 = object : androidx.room.migration.Migration(8, 9) {
     override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
         val fields = db.query("PRAGMA table_info(messages)").use { c ->
@@ -856,7 +891,7 @@ val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
         ConversationEntity::class, MessageEntity::class, PartEntity::class,
         ElementEntity::class, KeywordEntity::class, ContactNameEntity::class, MessageFts::class, OutgoingDispatch::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 abstract class AppDb : RoomDatabase() {
@@ -872,7 +907,7 @@ abstract class AppDb : RoomDatabase() {
         @Volatile private var instance: AppDb? = null
         fun get(context: Context): AppDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, AppDb::class.java, "dsms.db")
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
                 .fallbackToDestructiveMigration()
                 .addCallback(object : RoomDatabase.Callback() {
                     // the schema had no migration path and Room wiped the tables:
