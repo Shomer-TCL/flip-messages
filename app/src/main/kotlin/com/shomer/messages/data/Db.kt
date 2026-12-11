@@ -237,6 +237,8 @@ data class RowStamp(
     val bodyBytes: Long, val sched: Long, val partCount: Int
 )
 
+data class NotificationUnread(val conversations: Int, val total: Int)
+
 data class SearchRow(
     val id: Long, val convoId: Long, val body: String, val date: Long, val isMine: Boolean
 )
@@ -403,6 +405,21 @@ interface MessageDao {
 
     @Query("SELECT COUNT(DISTINCT convoId) FROM messages WHERE deletedAt IS NULL AND blockedByKeyword = 0 AND read = 0")
     suspend fun unreadConvoCount(): Int
+
+    @Query("""
+        SELECT COUNT(DISTINCT m.convoId) AS conversations, COUNT(*) AS total
+        FROM messages m JOIN conversations c ON c.id = m.convoId
+        WHERE m.read = 0 AND m.deletedAt IS NULL AND m.blockedByKeyword = 0
+        AND c.hidden = 0 AND c.notifBlocked = 0
+    """)
+    suspend fun notificationUnread(): NotificationUnread
+
+    @Query("""
+        UPDATE messages SET read = 1
+        WHERE read = 0 AND deletedAt IS NULL AND blockedByKeyword = 0
+        AND convoId IN (SELECT id FROM conversations WHERE hidden = 0 AND notifBlocked = 0)
+    """)
+    suspend fun markNotificationUnreadRead()
 
     @Query("UPDATE messages SET read = 1 WHERE read = 0")
     suspend fun markAllRead()
@@ -648,6 +665,11 @@ interface MessageDao {
            AND body = :body AND date BETWEEN :from AND :to)"""
     )
     suspend fun existsSimilar(convoId: Long, mine: Boolean, body: String, from: Long, to: Long): Boolean
+
+    @Query("""SELECT EXISTS(SELECT 1 FROM messages WHERE convoId = :convoId AND isMine = :mine
+        AND isMms = :mms AND body = :body AND date BETWEEN :from AND :to
+        AND (telephonyId IS NULL OR deletedAt IS NOT NULL))""")
+    suspend fun unlinkedOrDeletedNear(convoId: Long, mine: Boolean, mms: Boolean, body: String, from: Long, to: Long): Boolean
 
     /** incoming copy from the same sender with the same text in a time window */
     @Query(

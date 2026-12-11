@@ -93,6 +93,7 @@ object BackupHelper {
         }
         val msg = (t.message ?: "") + " " + (t.cause?.message ?: "")
         val res = when {
+            t is MissingMessageAttachment -> com.shomer.messages.R.string.backup_missing_attachment
             t is RestoreTooLarge -> com.shomer.messages.R.string.restore_archive_too_large
             t is OutOfMemoryError -> com.shomer.messages.R.string.err_out_of_memory
             msg.contains("ENOSPC") || msg.contains("No space", true) ->
@@ -159,20 +160,27 @@ object BackupHelper {
         context: Context, uri: Uri, content: Content = Content.ALL,
         progress: Progress = Progress { _, _ -> }
     ): Outcome {
+        var staged: File? = null
         return try {
-            val out = context.contentResolver.openOutputStream(uri)
-                ?: return Outcome(false, context.getString(
-                    com.shomer.messages.R.string.err_cant_write))
-            out.use { exportToStream(context, it, content, progress) }
+            // Validate every attachment before touching the selected
+            // destination. The picker may have selected an existing backup.
+            val complete = File.createTempFile("message_backup_", ".pending", context.cacheDir)
+            staged = complete
+            complete.outputStream().use { exportToStream(context, it, content, progress) }
+            val out = context.contentResolver.openOutputStream(uri, "wt")
+                ?: return Outcome(false, context.getString(com.shomer.messages.R.string.err_cant_write))
+            out.use { target -> complete.inputStream().use { it.copyTo(target) } }
             Outcome(true)
         } catch (e: Cancelled) {
-            // Cancel: remove the half-written file the user picked
-            runCatching { android.provider.DocumentsContract.deleteDocument(context.contentResolver, uri) }
+            throw e
+        } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
             Outcome(false, reasonFor(context, e, reading = false))
         } catch (e: OutOfMemoryError) {
             Outcome(false, reasonFor(context, e, reading = false))
+        } finally {
+            staged?.delete()
         }
     }
 
@@ -388,6 +396,13 @@ object BackupHelper {
         }
         w.endArray()
 
+        val declaredParts = java.security.MessageDigest.getInstance("SHA-256")
+        val writtenParts = java.security.MessageDigest.getInstance("SHA-256")
+        fun recordPart(index: java.security.MessageDigest, part: PartEntity, name: String) {
+            val row = "${part.id}:${part.messageId}:${part.size}:$name"
+            index.update(row.toByteArray(Charsets.UTF_8))
+            index.update(0.toByte())
+        }
         w.name("parts").beginArray()
         if (content != Content.SMS) {
             lastId = 0L
@@ -395,11 +410,14 @@ object BackupHelper {
                 val page = repo.db.parts().pageAfter(lastId, PAGE)
                 if (page.isEmpty()) break
                 for (p in page) {
+                    if (!includeBackupPart(repo, p, content)) continue
                     w.beginObject()
                     w.name("messageId").value(p.messageId)
                     w.name("mimeType").value(p.mimeType)
                     w.name("fileName").value(p.fileName)
-                    w.name("storedName").value(File(p.filePath).name)
+                    val name = AttachmentCompleteness.archiveEntry(p.id, File(p.filePath).name)
+                    recordPart(declaredParts, p, name)
+                    w.name("storedName").value(name)
                     w.name("size").value(p.size)
                     w.endObject()
                     tick()
@@ -466,33 +484,33 @@ object BackupHelper {
 
         // ---- attachment files (second paged pass over parts) ----
         if (content != Content.SMS) {
-            val seen = HashSet<String>()
-            val buf = ByteArray(32 * 1024)
             lastId = 0L
             while (true) {
                 val page = repo.db.parts().pageAfter(lastId, PAGE)
                 if (page.isEmpty()) break
                 for (p in page) {
                     tick()
-                    val f = File(p.filePath)
-                    if (!f.exists() || !seen.add(f.name)) continue
-                    progress.report((done * 100L / total).toInt().coerceAtMost(100), f.name)
-                    zip.putNextEntry(ZipEntry("parts/${f.name}"))
-                    f.inputStream().use { input ->
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            zip.write(buf, 0, n)
-                        }
-                    }
+                    if (!includeBackupPart(repo, p, content)) continue
+                    val name = AttachmentCompleteness.archiveEntry(p.id, File(p.filePath).name)
+                    progress.report((done * 100L / total).toInt().coerceAtMost(100), p.fileName)
+                    zip.putNextEntry(ZipEntry("parts/$name"))
+                    val actual = repo.writeCompleteAttachment(p, zip)
+                    if (p.size > 0 && p.size != actual) throw MissingMessageAttachment()
+                    recordPart(writtenParts, p, name)
                     zip.closeEntry()
                 }
                 lastId = page.last().id
                 if (page.size < PAGE) break
             }
         }
+        if (!declaredParts.digest().contentEquals(writtenParts.digest())) throw MissingMessageAttachment()
         zip.finish()
         zip.flush()
+    }
+
+    private suspend fun includeBackupPart(repo: Repo, part: PartEntity, content: Content): Boolean {
+        val parent = repo.db.messages().byId(part.messageId) ?: return false
+        return content == Content.ALL || (content == Content.MMS && parent.isMms)
     }
 
     fun canRestoreMessages(context: Context): Boolean =
@@ -1158,6 +1176,7 @@ object BackupHelper {
             var fDone = 0
             // every write below used to be its own database
             // transaction (one disk sync each); now they share ONE
+            val privacyChanged = linkedSetOf<Long>()
             repo.db.withTransaction {
             for (f in flagged) {
                 fDone++
@@ -1224,6 +1243,7 @@ object BackupHelper {
                         target.id, e.pinned, e.archived, e.muted, e.notifBlocked,
                         e.hidden, draft, e.customTone, e.vibrateMode, e.groupMode
                     )
+                    if (e.hidden || e.notifBlocked) privacyChanged.add(target.id)
                 }
             }
             if (keywords2.isNotEmpty()) {
@@ -1235,6 +1255,10 @@ object BackupHelper {
                 for (k in keywords) repo.db.keywords().insert(KeywordEntity(keyword = k))
             }
             }   // withTransaction
+            for (id in privacyChanged) {
+                com.shomer.messages.notify.NotificationHelper.changeVisibility(context, id) {}
+            }
+
 
             progress.report(98, finishing)
             runCatching {

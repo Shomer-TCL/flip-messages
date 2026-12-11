@@ -74,3 +74,25 @@ were verified. Keep logs redacted; screenshots should use synthetic data.
   arrival of new messages. Locked and unresolved sends must remain available,
   including scheduled, failed, canceled, and unconfirmed rows. The history
   limit only counts received and successfully sent messages.
+
+### Final release checks
+
+- With a received MMS whose local copy has been cleared, export a backup and
+  restore it on a spare. Then clear the cache again, delete that MMS and undo
+  the deletion; the original attachment should remain usable. Try forwarding
+  a message with an unavailable attachment; no accidental text-only copy
+  should be sent.
+- Start Repair chats with a draft and its attachment, a hidden conversation,
+  a locked message and a pending send. The repair should only recover missing
+  phone-store history. Interrupt the repair and rerun it; existing messages,
+  settings, draft files, and pending sends should not be wiped or duplicated.
+- Leave a public preview in the notification shade. Hide the chat or block
+  its notifications without reading the message. Check per-chat and combined
+  notification modes, including an incoming message racing the setting change;
+  the old action and text should no longer be reachable from the shade.
+- Receive an MMS while data is unavailable. Restore data; the app should
+  either recover automatically or leave a visible retry. If the handset has
+  two SIMs, confirm retrieval and the delivery acknowledgment stay on the SIM
+  that received the push.
+- Hold Up to fetch older rows, then immediately move into Reply while an MMS
+  arrives. The reply field and caret must stay put unless you move them.

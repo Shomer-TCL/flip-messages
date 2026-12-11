@@ -312,23 +312,32 @@ class ComposeActivity : BaseActivity() {
             if (!externalEntry) intent.getStringArrayListExtra(ThreadActivity.EXTRA_SHARED_PATHS)?.let { paths ->
                 val mimes = intent.getStringArrayListExtra(ThreadActivity.EXTRA_SHARED_MIMES)
                 val names = intent.getStringArrayListExtra(ThreadActivity.EXTRA_SHARED_NAMES)
-                var skipped = 0
-                paths.forEachIndexed { i, path ->
-                    val f = ComposeAttachments.ownedPart(this, path) ?: run { skipped++; return@forEachIndexed }
+                val complete = ArrayList<Triple<String, String, String>>()
+                val allPresent = paths.mapIndexed { i, path ->
+                    val f = ComposeAttachments.ownedPart(this, path)
                     val mime = mimes?.getOrNull(i) ?: "application/octet-stream"
-                    if (f.exists() && com.shomer.messages.util.AttachLimits
-                            .fits(this, pendingAttachments, mime, f.length())) {
-                        pendingAttachments.add(Triple(path, mime, names?.getOrNull(i) ?: f.name))
-                    } else { runCatching { f.delete() }; skipped++ }
-                }
-                // consume once, so a recreate does not add them twice
+                    if (f == null || f.length() <= 0L ||
+                        !com.shomer.messages.util.AttachLimits.fits(this, pendingAttachments + complete, mime, f.length())
+                    ) false else {
+                        complete.add(Triple(f.absolutePath, mime, names?.getOrNull(i) ?: f.name))
+                        true
+                    }
+                }.all { it }
+                // Consume internal handoff once; never change external share behavior.
                 intent.removeExtra(ThreadActivity.EXTRA_SHARED_PATHS)
                 intent.removeExtra(ThreadActivity.EXTRA_SHARED_MIMES)
                 intent.removeExtra(ThreadActivity.EXTRA_SHARED_NAMES)
                 intent.removeExtra("prefill_body")
+                if (!allPresent) {
+                    for (path in paths) ComposeAttachments.ownedPart(this, path)
+                        ?.takeIf { it.name.startsWith("fwd_") }?.delete()
+                    binding.bodyInput.setText("")
+                    DsmsToast.makeText(this, R.string.forward_missing_attachment, android.widget.Toast.LENGTH_LONG).show()
+                    finish()
+                    return
+                }
+                pendingAttachments.addAll(complete)
                 updateAttachChip()
-                if (skipped > 0) com.shomer.messages.ui.DsmsToast.makeText(this,
-                    getString(R.string.attach_skipped, skipped), android.widget.Toast.LENGTH_LONG).show()
             }
 
             // shared FROM other apps (gallery etc.): stage the media as attachments

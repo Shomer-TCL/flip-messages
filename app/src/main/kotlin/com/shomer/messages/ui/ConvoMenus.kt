@@ -5,7 +5,6 @@ import androidx.lifecycle.lifecycleScope
 import com.shomer.messages.R
 import com.shomer.messages.data.ConversationEntity
 import com.shomer.messages.data.Repo
-import com.shomer.messages.data.ChangeBus
 import kotlinx.coroutines.launch
 
 /**
@@ -50,8 +49,7 @@ object ConvoMenus {
                 .setMessage(R.string.hide_confirm)
                 .setPositiveButton(R.string.hide) { _, _ ->
                     activity.lifecycleScope.launch {
-                        repo.db.conversations().setHidden(c.id, true)
-                        ChangeBus.ping()
+                        repo.setConvoHidden(c.id, true)
                         onHidden()
                     }
                 }

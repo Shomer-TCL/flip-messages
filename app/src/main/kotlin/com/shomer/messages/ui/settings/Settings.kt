@@ -313,12 +313,12 @@ class SettingsActivity : BaseActivity() {
                         val bt = com.shomer.messages.util.BackgroundTasks
                         if (bt.running) { attachTaskDialog(); return@setPositiveButton }
                         if (!bt.start(ctx, R.string.reimporting,
-                                R.string.reimport_done, R.string.reimport_done)) return@setPositiveButton
+                                R.string.reimport_done, R.string.reimport_failed)) return@setPositiveButton
                         attachTaskDialog()
                         bt.scope.launch {
                             try {
                                 com.shomer.messages.data.Repo.get(ctx.applicationContext)
-                                    .reimportAll { pct -> bt.report(pct, null) }
+                                    .repairChats { pct -> bt.report(pct.coerceIn(0, 100), null) }
                                 bt.finish(true)
                             } catch (_: Exception) {
                                 bt.finish(false)
@@ -1474,8 +1474,7 @@ class HiddenConversationsActivity : SimpleListActivity() {
                     0 -> startActivity(Intent(this, ThreadActivity::class.java)
                         .putExtra(ThreadActivity.EXTRA_CONVO_ID, c.id))
                     1 -> lifecycleScope.launch {
-                        repo.db.conversations().setHidden(c.id, false)
-                        ChangeBus.ping()
+                        repo.setConvoHidden(c.id, false)
                         load()
                     }
                 }

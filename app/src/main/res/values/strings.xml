@@ -453,9 +453,10 @@
     <string name="pref_auto_mms_summary">Download picture/video messages as they arrive. Turn off to save data.</string>
     <string name="pref_reimport">Re-import all messages</string>
     <string name="pref_reimport_summary">Rebuild conversations from the phone\'s message store (fixes mixed-up group messages)</string>
-    <string name="reimport_warning">This clears the app\'s copy of your messages and re-imports everything from the phone\'s message store. Message locks and scheduled sends are lost; keywords and settings are kept. Continue?</string>
-    <string name="reimporting">Rebuilding chats…</string>
-    <string name="reimport_done">Chats rebuilt</string>
+    <string name="reimport_warning">Recover missing messages from the phone without clearing your chats. Drafts, locked messages, hidden chats and scheduled sends will stay as they are. Continue?</string>
+    <string name="reimporting">Repairing chats…</string>
+    <string name="reimport_done">Chat repair complete</string>
+    <string name="reimport_failed">Could not finish repairing chats. Existing chats were not cleared.</string>
     <string name="open_with_system">Open with system player</string>
 
     <!-- v0.9.1 additions -->

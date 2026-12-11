@@ -12,6 +12,7 @@ import android.provider.Telephony
 import androidx.room.withTransaction
 import android.telephony.SmsManager
 import com.shomer.messages.sms.ScheduledSendReceiver
+import com.shomer.messages.sms.MmsPushReceiver
 import com.shomer.messages.sms.Sender
 import com.shomer.messages.util.ContactsHelper
 import com.shomer.messages.util.ElementExtractor
@@ -22,6 +23,7 @@ import com.shomer.messages.util.Prefs
 import com.shomer.messages.util.ReactionParser
 import com.shomer.messages.util.ReactionSettings
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -63,8 +65,6 @@ class Repo private constructor(private val context: Context) {
     private val unmatchedIndicationLogged =
         java.util.Collections.synchronizedSet(HashSet<String>())
 
-    private val downloadFallbackAttempts =
-        java.util.Collections.synchronizedSet(HashSet<String>())
 
     // telephony rows whose email-address diagnostic already printed this run —
     // the per-sync repetition of that line flooded the DiagLog ring buffer and
@@ -577,10 +577,15 @@ class Repo private constructor(private val context: Context) {
     }
 
     @SuppressLint("Range")
-    suspend fun ingestMms(mmsId: Long, dateMs: Long, msgBox: Int, bulk: Boolean = false): Pair<MessageEntity, ConversationEntity>? =
-        withContext(Dispatchers.IO) { mmsIngestMutex.withLock { ingestMmsLocked(mmsId, dateMs, msgBox, bulk) } }
+    suspend fun ingestMms(
+        mmsId: Long, dateMs: Long, msgBox: Int, bulk: Boolean = false, repairOnly: Boolean = false
+    ): Pair<MessageEntity, ConversationEntity>? = withContext(Dispatchers.IO) {
+        mmsIngestMutex.withLock { ingestMmsLocked(mmsId, dateMs, msgBox, bulk, repairOnly) }
+    }
 
-    private suspend fun ingestMmsLocked(mmsId: Long, dateMs: Long, msgBox: Int, bulk: Boolean): Pair<MessageEntity, ConversationEntity>? = withContext(Dispatchers.IO) {
+    private suspend fun ingestMmsLocked(
+        mmsId: Long, dateMs: Long, msgBox: Int, bulk: Boolean, repairOnly: Boolean = false
+    ): Pair<MessageEntity, ConversationEntity>? = withContext(Dispatchers.IO) {
         // broadcast copies are machinery of the broadcast illusion — the one
         // real message already lives in the broadcast conversation. EVERY
         // ingest route (sync loops, sent-confirmation, push) funnels through
@@ -592,6 +597,18 @@ class Repo private constructor(private val context: Context) {
         }
         val resolver = context.contentResolver
         val isMine = msgBox != Telephony.Mms.MESSAGE_BOX_INBOX
+
+        val repairRead = if (repairOnly) {
+            if (db.messages().byTelephonyMms(mmsId) != null) return@withContext null
+            val box = resolver.query(
+                android.content.ContentUris.withAppendedId(Telephony.Mms.CONTENT_URI, mmsId),
+                arrayOf("m_type", "msg_box", "read"), null, null, null
+            )?.use { c ->
+                if (!c.moveToFirst()) null else Triple(c.getInt(0), c.getInt(1), c.getInt(2) != 0)
+            } ?: return@withContext null
+            if (msgBox != box.second || !RepairImportPolicy.isCompletedMms(box.first, box.second)) return@withContext null
+            box.third
+        } else false
 
         // phantom-MMS-via-email diagnostics: every ingest of a row involving
         // an email address gets a line, so a ghost message can be traced to
@@ -621,7 +638,7 @@ class Repo private constructor(private val context: Context) {
                         // already-processed bounce row fell through to normal
                         // ingest and appeared as a blank MAILER-DAEMON message
                         // (08-09 21:51 log, msg=1065). Side effects run once.
-                        if (bounceProcessed.add(mmsId) && !bounceRowDone(mmsId)) {
+                        if (!repairOnly && bounceProcessed.add(mmsId) && !bounceRowDone(mmsId)) {
                         markBounceRowDone(mmsId)
                         // the carrier bounced an email-MMS (spam rejection).
                         // The bounce PDU has no displayable text — ingesting it
@@ -708,63 +725,28 @@ class Repo private constructor(private val context: Context) {
                 if (c.moveToFirst()) { mType = c.getInt(0); trId = c.getString(1) }
             }
         } catch (_: Exception) {}
-        // when auto-download is ON, the notification-ind is transient bookkeeping —
-        // the downloaded copy (132) arrives moments later. Ingesting it created a
-        // phantom "not downloaded" message next to every MMS.
-        if (mType == 130) {
-            val auto = Prefs.get(context).autoDownloadMms
-            com.shomer.messages.util.DiagLog.log(
-                context, "mms-ingest",
-                "notification-ind (m_type=130) mmsId=$mmsId tr_id=$trId autoDownload=$auto"
-            )
-            if (auto) {
-                // Auto-download on: normally MmsPushReceiver downloads this and
-                // we never see the bare 130 here. But on some carriers/ROMs
-                // (Visible and other Verizon MVNOs seen in the field) our WAP
-                // push receiver doesn't win the broadcast, so the only thing
-                // that noticed this message is the content-observer sync — and
-                // if we just drop it, the MMS is lost forever. Safety net:
-                // kick off the download ourselves for any 130 that has a
-                // content location and no downloaded (132) twin yet.
-                var already132 = false
-                var ctLoc: String? = null
-                var subId130 = -1
-                try {
-                    if (!trId.isNullOrBlank()) {
-                        resolver.query(Uri.parse("content://mms"), arrayOf("_id"),
-                            "m_type = 132 AND tr_id = ?", arrayOf(trId), null)
-                            ?.use { c -> already132 = c.count > 0 }
-                    }
-                    resolver.query(Uri.parse("content://mms"),
-                        arrayOf("ct_l", "sub_id"), "_id = ?",
-                        arrayOf(mmsId.toString()), null)?.use { c ->
-                        if (c.moveToFirst()) {
-                            ctLoc = c.getString(0)
-                            subId130 = try { c.getInt(1) } catch (_: Exception) { -1 }
-                        }
-                    }
-                } catch (_: Exception) {}
-                if (!already132 && !ctLoc.isNullOrBlank() &&
-                    !com.shomer.messages.sms.MmsPushReceiver
-                        .isDownloadInFlight(trId) &&
-                    downloadFallbackAttempts.add(trId ?: mmsId.toString())
-                ) {
-                    com.shomer.messages.util.DiagLog.log(
-                        context, "mms-ingest",
-                        "push receiver missed it — downloading from sync (mmsId=$mmsId)"
-                    )
-                    try {
-                        com.shomer.messages.sms.MmsPushReceiver.fetch(
-                            context, ctLoc!!, trId ?: "", null, subId130
-                        )
-                    } catch (e: Exception) {
-                        com.shomer.messages.util.DiagLog.log(
-                            context, "mms-ingest", "sync download kickoff failed: $e"
-                        )
+        var location: String? = null
+        var receivingSim = -1
+        if (mType == 130 || mType == 132) {
+            runCatching {
+                resolver.query(Uri.parse("content://mms/$mmsId"), arrayOf("ct_l", "sub_id"),
+                    null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        location = c.getString(0)
+                        if (!c.isNull(1)) receivingSim = c.getInt(1)
                     }
                 }
+            }
+        }
+        val carrierCopies = MmsPushReceiver.copies(context, receivingSim, location, trId)
+        if (repairOnly && !RepairImportPolicy.isCompletedMms(mType, msgBox)) return@withContext null
+        if (mType == 130) {
+            if (carrierCopies.any { it.type == 132 }) return@withContext null
+            if (Prefs.get(context).autoDownloadMms && MmsPushReceiver.startAutomatic(context, mmsId)) {
                 return@withContext null
             }
+            // No active download: show the same tappable row as manual mode,
+            // including automatic failures, exhausted retry budget and unknown SIM.
         }
         val notDownloaded = mType == 130
         // the mms table also holds protocol rows with no content — delivery reports,
@@ -784,92 +766,34 @@ class Repo private constructor(private val context: Context) {
             return@withContext null
         }
 
-        // a downloaded copy replaces its own notification placeholder (matched by
-        // transaction id) — covers users who toggled auto-download mid-stream
-        if (mType == 132 && !trId.isNullOrBlank()) {
-            try {
-                var alreadyHave = false
-                var existingMsgId = 0L
-                resolver.query(Uri.parse("content://mms"), arrayOf("_id"),
-                    "m_type = 132 AND tr_id = ? AND _id != ?",
-                    arrayOf(trId, mmsId.toString()), null)?.use { c ->
-                    while (c.moveToNext()) {
-                        db.messages().byTelephonyMms(c.getLong(0))?.let { existing ->
-                            alreadyHave = true
-                            existingMsgId = existing.id
-                        }
+        // A carrier transaction ID is not globally unique. Match a downloaded
+        // copy or pending notification only on the same SIM and exact location.
+        if (repairOnly && mType == 132 && carrierCopies.any {
+                it.id != mmsId && it.type == 132 && db.messages().byTelephonyMms(it.id) != null
+            }
+        ) return@withContext null
+        if (!repairOnly && mType == 132 && carrierCopies.isNotEmpty()) {
+            for (copy in carrierCopies) {
+                if (copy.id == mmsId) continue
+                if (copy.type == 130) {
+                    val stub = db.messages().byTelephonyMms(copy.id)
+                    if (stub != null && MmsStub.isStub(stub.body)) {
+                        db.messages().hardDelete(stub.id)
+                        refreshConversation(stub.convoId)
                     }
-                }
-                if (alreadyHave) {
-                    // The carrier's push retry can deliver the SAME message a
-                    // second time TRANSCODED DIFFERENTLY — field logs showed one
-                    // copy as audio/vnd.qcelp (undecodable on most phones) and
-                    // the retry as audio/amr seconds later. Blindly keeping the
-                    // first copy threw the playable one away. Keep whichever
-                    // copy has usable audio.
-                    val newIsBetter = copyHasPlayableAudio(mmsId) &&
-                        !messageHasPlayableAudio(existingMsgId)
-                    if (newIsBetter) {
-                        com.shomer.messages.util.DiagLog.log(
-                            context, "mms-ingest",
-                            "duplicate tr_id=$trId tid=$mmsId has PLAYABLE audio while the " +
-                                "stored copy is undecodable — replacing the stored copy"
-                        )
-                        try { deleteMessage(existingMsgId) } catch (_: Exception) {}
-                        // fall through and ingest this better copy
+                } else if (copy.type == 132) {
+                    val existing = db.messages().byTelephonyMms(copy.id) ?: continue
+                    if (MmsStub.isStub(existing.body)) continue
+                    val betterAudio = copyHasPlayableAudio(mmsId) && !messageHasPlayableAudio(existing.id)
+                    if (betterAudio) {
+                        // Preserve the existing playable-audio repair, but
+                        // only after exact same-SIM and location matching.
+                        deleteMessage(existing.id)
                     } else {
-                        com.shomer.messages.util.DiagLog.log(
-                            context, "mms-ingest",
-                            "duplicate incoming copy tr_id=$trId tid=$mmsId — deleted (carrier push retry)"
-                        )
-                        try { resolver.delete(Uri.parse("content://mms/$mmsId"), null, null) } catch (_: Exception) {}
                         return@withContext null
                     }
                 }
-            } catch (_: Exception) {}
-            try {
-                resolver.query(Uri.parse("content://mms"), arrayOf("_id"),
-                    "m_type = 130 AND tr_id = ?", arrayOf(trId), null)?.use { c ->
-                    while (c.moveToNext()) {
-                        val nid = c.getLong(0)
-                        db.messages().byTelephonyMms(nid)?.let { ph ->
-                            db.messages().hardDelete(ph.id)
-                            refreshConversation(ph.convoId)
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-            // tap-to-download replaces the row IN PLACE (130 -> 132, same _id),
-            // so the query above finds no leftover 130 row and the stub
-            // survived. Match the stub by the transaction id encoded in its
-            // body and delete it directly.
-            try {
-                val pat = "%" + trId + "%"
-                for (cand in db.messages().messagesWithBodyLike(pat)) {
-                    val info = MmsStub.decode(cand.body) ?: continue
-                    if (info.transactionId == trId) {
-                        db.messages().hardDelete(cand.id)
-                        refreshConversation(cand.convoId)
-                    }
-                }
-            } catch (_: Exception) {}
-            // AND purge any leftover m_type=130 notification row for this
-            // transaction from the telephony provider itself. If the platform
-            // left it behind (download landed in a NEW 132 row rather than
-            // updating 130 in place), the content observer's syncRecentFrom
-            // Telephony re-ingested that orphan 130 row 2.5s later and the
-            // "Tap to download" stub reappeared. Remove it at the source.
-            try {
-                resolver.query(Uri.parse("content://mms"), arrayOf("_id"),
-                    "m_type = 130 AND tr_id = ?", arrayOf(trId), null)?.use { c ->
-                    while (c.moveToNext()) {
-                        val nid = c.getLong(0)
-                        if (nid != mmsId) {
-                            resolver.delete(Uri.parse("content://mms/$nid"), null, null)
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
+            }
         }
 
         // addresses
@@ -943,7 +867,7 @@ class Repo private constructor(private val context: Context) {
                     "self-echo (m_id match) skipped tid=$mmsId — relay copy " +
                         "of our own send; provider row kept, rr neutralized"
                 )
-                try {
+                if (!repairOnly) try {
                     val cv = android.content.ContentValues(2).apply {
                         put("rr", 0); put("read", 1)
                     }
@@ -1037,37 +961,7 @@ class Repo private constructor(private val context: Context) {
             bodyText = if (bodyText.isBlank()) subject else subject + "\n" + bodyText
         }
         if (notDownloaded && bodyText.isBlank()) {
-            // second line of defence: the notification-ind skip above should
-            // already have returned, so reaching here with auto-download ON
-            // means another path ingested the stub. Log it and refuse to
-            // create the phantom message.
-            if (Prefs.get(context).autoDownloadMms) {
-                com.shomer.messages.util.DiagLog.log(
-                    context, "mms-ingest",
-                    "STUB SUPPRESSED: m_type=130 reached ingest with auto-download ON " +
-                        "(mmsId=$mmsId tr_id=$trId) — not creating placeholder"
-                )
-                return@withContext null
-            }
-            // Build a tappable download stub. The location + tr_id + subId are
-            // stashed in the body behind a marker the adapter recognizes and
-            // renders as a "Download" button; on tap we fetch, and the arriving
-            // m_type=132 copy replaces this row (matched by tr_id, above).
-            var loc: String? = null
-            try {
-                context.contentResolver.query(
-                    Uri.parse("content://mms"), arrayOf("ct_l"),
-                    "_id = ?", arrayOf(mmsId.toString()), null
-                )?.use { c -> if (c.moveToFirst()) loc = c.getString(0) }
-            } catch (_: Exception) {}
-            var stubSub = -1
-            try {
-                context.contentResolver.query(
-                    Uri.parse("content://mms"), arrayOf("sub_id"),
-                    "_id = ?", arrayOf(mmsId.toString()), null
-                )?.use { c -> if (c.moveToFirst()) stubSub = c.getInt(0) }
-            } catch (_: Exception) {}
-            bodyText = MmsStub.encode(loc ?: "", trId ?: "", stubSub)
+            bodyText = MmsStub.encode(location.orEmpty(), trId.orEmpty(), receivingSim)
         }
 
         val convo = if (participants == listOf("Unknown")) unresolvedMmsConversation(mmsId)
@@ -1087,13 +981,17 @@ class Repo private constructor(private val context: Context) {
             else -> MsgStatus.SENT
         }
 
+        if (repairOnly && db.messages().unlinkedOrDeletedNear(
+                convo.id, isMine, true, bodyText, dateMs - 5_000, dateMs + 5_000
+            )) return@withContext null
+
         // RECONCILIATION — the root of the outgoing-MMS duplicates: our app row is
         // created at send time with no telephony id, and the engine persists the
         // telephony row moments later. The content observer then saw a telephony
         // row it "didn't know" and ingested a second copy. If an unlinked outgoing
         // app row matches this telephony row (same conversation, close in time,
         // same text), LINK them instead of inserting a doppelgänger.
-        if (isMine) {
+        if (isMine && !repairOnly) {
             com.shomer.messages.util.DiagLog.log(
                 context, "mms-ingest", "outgoing store row tid=$mmsId box=$msgBox reached ingest"
             )
@@ -1145,7 +1043,7 @@ class Repo private constructor(private val context: Context) {
                     }
                 } catch (_: Exception) {}
             }
-            if (dupOf == 0L && bodyText.isNotBlank() &&
+            if (!repairOnly && dupOf == 0L && bodyText.isNotBlank() &&
                 db.messages().existsSimilarFrom(convo.id, senderAddress, bodyText, dateMs - 10_000, dateMs + 10_000)) {
                 dupOf = -1L
             }
@@ -1159,7 +1057,7 @@ class Repo private constructor(private val context: Context) {
         // received MMS start unread; our own sent MMS are read
         val fixed = MessageEntity(
             convoId = convo.id, address = senderAddress, body = bodyText, date = dateMs,
-            isMine = isMine, status = status, read = isMine,
+            isMine = isMine, status = status, read = isMine || repairRead,
             isMms = true, blockedByKeyword = blocked,
             telephonyId = mmsId, telephonyIsMms = true
         )
@@ -2062,10 +1960,10 @@ class Repo private constructor(private val context: Context) {
         } catch (_: Exception) {}
     }
 
-    private suspend fun redeemableMmsPart(part: PartEntity): Pair<File, Uri>? {
+    private suspend fun redeemableMmsPart(part: PartEntity, allowInBin: Boolean = false): Pair<File, Uri>? {
         val parent = db.messages().byId(part.messageId) ?: return null
         val mms = parent.telephonyId?.takeIf { it > 0 } ?: return null
-        if (parent.isMine || !parent.isMms || !parent.telephonyIsMms || parent.deletedAt != null) return null
+        if (parent.isMine || !parent.isMms || !parent.telephonyIsMms || (!allowInBin && parent.deletedAt != null)) return null
         val file = File(part.filePath)
         val partId = IncomingMmsCache.providerPartId(file.name, parent.id) ?: return null
         val root = File(context.filesDir, "parts").canonicalFile
@@ -2086,8 +1984,11 @@ class Repo private constructor(private val context: Context) {
         return if (belongs) file to source else null
     }
 
-    /** Only evict exact copies which can be rebuilt from the device's MMS store.
-     * Leave composition, outgoing, saved, imported and working files alone. */
+    // Serializes clearing a cache copy, using it, and removing its provider backup.
+    // Separate from the ingress mutex: ingestion itself can soft-delete a duplicate.
+    private val attachmentStorageMutex = Mutex()
+
+    /** Only evict exact copies which can be rebuilt from the device's MMS store. */
     suspend fun clearMmsCache() = withContext(Dispatchers.IO) {
         var after = 0L
         while (true) {
@@ -2095,7 +1996,7 @@ class Repo private constructor(private val context: Context) {
             if (batch.isEmpty()) break
             for (part in batch) {
                 after = part.id
-                mmsIngestMutex.withLock {
+                attachmentStorageMutex.withLock {
                     try {
                         val (file, source) = redeemableMmsPart(part) ?: return@withLock
                         if (!file.isFile || file.length() != part.size ||
@@ -2119,38 +2020,71 @@ class Repo private constructor(private val context: Context) {
         ChangeBus.ping()
     }
 
-    /** Recreate a missing cache file on demand, from the same local provider
-     * row and part, without placing a network request or changing its DB key. */
-    suspend fun restoreIncomingMmsCopies(parts: List<PartEntity>): Boolean = withContext(Dispatchers.IO) {
-        var restored = false
-        for (part in parts) {
-            if (part.size !in 1..IncomingMmsCache.MAX_BYTES ||
-                IncomingMmsCache.providerPartId(File(part.filePath).name, part.messageId) == null ||
-                File(part.filePath).exists()
-            ) continue
-            mmsIngestMutex.withLock {
-                var pending: File? = null
-                try {
-                    val (file, source) = redeemableMmsPart(part) ?: return@withLock
-                    if (file.exists() || db.parts().countByPath(part.filePath) != 1) return@withLock
-                    val temp = File.createTempFile(".mms-copy-", ".pending", file.parentFile)
-                    pending = temp
-                    val copied = context.contentResolver.openInputStream(source)?.use { input ->
-                        temp.outputStream().use { output ->
-                            IncomingMmsCache.copyExact(input, output, part.size)
-                        }
-                    } == true
-                    if (copied && !file.exists() && temp.renameTo(file)) restored = true
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    // The provider no longer has a complete copy.
-                } finally {
-                    pending?.delete()
+    /** Only app-owned files with their complete, expected content may be used. */
+    private fun localAttachment(part: PartEntity): File? {
+        val root = File(context.filesDir, "parts").canonicalFile
+        val file = File(part.filePath).canonicalFile
+        return file.takeIf {
+            it.path.startsWith(root.path + File.separator) && it.isFile &&
+                it.length() > 0 && (part.size <= 0L || it.length() == part.size)
+        }
+    }
+
+    /** Caller owns attachmentStorageMutex. Replace a missing or truncated
+     * cache file only after a complete verified provider copy was staged. */
+    private suspend fun restoreAttachmentLocked(part: PartEntity): File? {
+        localAttachment(part)?.let { return it }
+        if (part.size !in 1..IncomingMmsCache.MAX_BYTES) return null
+        var pending: File? = null
+        try {
+            val (file, source) = redeemableMmsPart(part, allowInBin = true) ?: return null
+            if (db.parts().countByPath(part.filePath) != 1) return null
+            file.parentFile?.mkdirs()
+            val temp = File.createTempFile(".mms-copy-", ".pending", file.parentFile)
+            pending = temp
+            val copied = context.contentResolver.openInputStream(source)?.use { input ->
+                temp.outputStream().use { output ->
+                    IncomingMmsCache.copyExact(input, output, part.size)
                 }
+            } == true
+            if (copied && temp.renameTo(file)) return localAttachment(part)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // A provider part that cannot be read is not a successful recovery.
+        } finally {
+            pending?.delete()
+        }
+        return null
+    }
+
+    /** Recreate missing copies on demand without a carrier/network request. */
+    suspend fun restoreIncomingMmsCopies(parts: List<PartEntity>): Boolean = withContext(Dispatchers.IO) {
+        attachmentStorageMutex.withLock {
+            var restored = false
+            for (part in parts) {
+                if (localAttachment(part) == null && restoreAttachmentLocked(part) != null) restored = true
+            }
+            restored
+        }
+    }
+
+    /** Stream original bytes or fail. Clearing cache cannot remove the file
+     * between recovery and use. Never substitutes a thumbnail or empty body. */
+    internal suspend fun writeCompleteAttachment(part: PartEntity, output: java.io.OutputStream): Long =
+        withContext(Dispatchers.IO) {
+            attachmentStorageMutex.withLock {
+                val file = restoreAttachmentLocked(part) ?: throw MissingMessageAttachment()
+                val size = file.length()
+                file.inputStream().use { input ->
+                    if (!AttachmentCompleteness.copyExact(input, output, size)) throw MissingMessageAttachment()
+                }
+                size
             }
         }
-        restored
+
+    internal suspend fun haveCompleteAttachments(parts: List<PartEntity>): Boolean = withContext(Dispatchers.IO) {
+        attachmentStorageMutex.withLock { parts.all { restoreAttachmentLocked(it) != null } }
     }
 
     suspend fun enforceAutoDelete(keep: Int) = withContext(Dispatchers.IO) {
@@ -2162,8 +2096,17 @@ class Repo private constructor(private val context: Context) {
         ChangeBus.ping()
     }
 
-    /** Auto-download off: ingest a freshly persisted notification-ind as the
-     *  tappable download stub, and notify like any incoming message. */
+    /** Called only after the exact provider notification is removed. */
+    internal suspend fun removeDownloadedMmsStub(mmsId: Long) = mmsIngestMutex.withLock {
+        val stub = db.messages().byTelephonyMms(mmsId) ?: return@withLock
+        if (MmsStub.isStub(stub.body)) {
+            db.messages().hardDelete(stub.id)
+            refreshAndPing(stub.convoId)
+        }
+    }
+
+    /** Ingest a notification-ind as a tappable download stub when there is
+     *  no active automatic download, and notify like any incoming message. */
     suspend fun ingestNotificationStub(mmsId: Long) = withContext(Dispatchers.IO) {
         var dateMs = System.currentTimeMillis()
         try {
@@ -2643,51 +2586,70 @@ class Repo private constructor(private val context: Context) {
         } catch (_: Exception) {}
     }
 
-    suspend fun deleteMessage(messageId: Long) {
-        val m = db.messages().byId(messageId) ?: return
-        db.messages().softDelete(messageId, System.currentTimeMillis())
-        if (!m.locked) deleteFromTelephony(m)
-        refreshAndPing(m.convoId)
+    private suspend fun softDeleteWithAttachments(message: MessageEntity, now: Long, removeProvider: Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            attachmentStorageMutex.withLock {
+                val m = db.messages().byId(message.id) ?: return@withLock true
+                if (m.deletedAt != null) return@withLock true
+                if (!db.parts().byMessage(m.id).all { restoreAttachmentLocked(it) != null }) {
+                    return@withLock false
+                }
+                db.messages().softDelete(m.id, now)
+                if (removeProvider) deleteFromTelephony(m)
+                true
+            }
+        }
+
+    private fun reportAttachmentOperationFailed(stringId: Int) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            com.shomer.messages.ui.DsmsToast.makeText(context, stringId, android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 
-    /** Wipe messages/conversations and re-import from the phone's message store.
-     *  Fixes conversations that were mis-grouped by the old import. Keeps keywords
-     *  and settings; app-only flags on messages (locks, schedules) are lost. */
-    suspend fun reimportAll(onProgress: (Int) -> Unit) {
-        // notes live only in the app: carry them across the wipe
-        val notes = NotesChat.snapshot(db)
-        db.elements().deleteAll()
-        db.parts().deleteAll()
-        db.messages().deleteAll()
-        db.conversations().deleteAll()
-        try {
-            // files only: notes' attachments live in parts/notes/ and stay
-            File(context.filesDir, "parts").listFiles()?.forEach { if (it.isFile) runCatching { it.delete() } }
-        } catch (_: Exception) {}
-        importFromTelephony(onProgress)
-        if (notes != null) {
-            NotesChat.putBack(context, db, notes.first, notes.second)
-            db.conversations().byKey(NotesChat.KEY)?.let { refreshConversation(it.id) }
+    suspend fun deleteMessage(messageId: Long): Boolean {
+        val m = db.messages().byId(messageId) ?: return true
+        if (!softDeleteWithAttachments(m, System.currentTimeMillis(), removeProvider = !m.locked)) {
+            reportAttachmentOperationFailed(com.shomer.messages.R.string.delete_missing_attachment)
+            return false
         }
-        ChangeBus.ping()
+        refreshAndPing(m.convoId)
+        return true
+    }
+
+    /** Recover missing phone-store messages without replacing app-owned history.
+     * An interrupted repair can leave additional rows, never an empty inbox. */
+    suspend fun repairChats(onProgress: (Int) -> Unit) = syncMutex.withLock {
+        // No outer Room transaction here: incoming processing can hold the
+        // per-format mutexes while awaiting a DB write. Repair adds one row at
+        // a time under the same mutexes, then refreshes summaries without trim.
+        importFromTelephonyInner(onProgress, onSteps = null, repairOnly = true)
     }
 
     /** Mute a conversation. Muting and blocking are mutually exclusive — set
      *  one and the other clears, so the menu never shows a stale "unmute" next
      *  to an active block. */
     suspend fun setMuted(convoId: Long, muted: Boolean) {
-        db.conversations().setMuted(convoId, muted)
-        if (muted) db.conversations().setNotifBlocked(convoId, false)
-        com.shomer.messages.notify.NotificationHelper
-            .refreshConvoChannels(context, convoId)
+        com.shomer.messages.notify.NotificationHelper.changeVisibility(context, convoId) {
+            db.conversations().setMuted(convoId, muted)
+            if (muted) db.conversations().setNotifBlocked(convoId, false)
+        }
+        com.shomer.messages.notify.NotificationHelper.refreshConvoChannels(context, convoId)
         ChangeBus.ping()
     }
 
     suspend fun setNotifBlocked(convoId: Long, blocked: Boolean) {
-        db.conversations().setNotifBlocked(convoId, blocked)
-        if (blocked) db.conversations().setMuted(convoId, false)
-        com.shomer.messages.notify.NotificationHelper
-            .refreshConvoChannels(context, convoId)
+        com.shomer.messages.notify.NotificationHelper.changeVisibility(context, convoId) {
+            db.conversations().setNotifBlocked(convoId, blocked)
+            if (blocked) db.conversations().setMuted(convoId, false)
+        }
+        com.shomer.messages.notify.NotificationHelper.refreshConvoChannels(context, convoId)
+        ChangeBus.ping()
+    }
+
+    suspend fun setConvoHidden(convoId: Long, hidden: Boolean) {
+        com.shomer.messages.notify.NotificationHelper.changeVisibility(context, convoId) {
+            db.conversations().setHidden(convoId, hidden)
+        }
         ChangeBus.ping()
     }
 
@@ -2705,41 +2667,56 @@ class Repo private constructor(private val context: Context) {
         ChangeBus.ping()
     }
 
-    suspend fun deleteMessages(ids: Collection<Long>, includeLocked: Boolean) {
-        var convoId = -1L
+    suspend fun deleteMessages(ids: Collection<Long>, includeLocked: Boolean): Boolean {
+        val changed = LinkedHashSet<Long>()
+        var complete = true
         val now = System.currentTimeMillis()
         for (id in ids) {
             val m = db.messages().byId(id) ?: continue
             if (m.locked && !includeLocked) continue
-            db.messages().softDelete(id, now)
-            deleteFromTelephony(m)
-            convoId = m.convoId
+            if (softDeleteWithAttachments(m, now, removeProvider = true)) changed.add(m.convoId)
+            else complete = false
         }
-        if (convoId > 0) refreshAndPing(convoId)
+        for (id in changed) refreshAndPing(id)
+        if (!complete) reportAttachmentOperationFailed(com.shomer.messages.R.string.delete_missing_attachment)
+        return complete
     }
 
-    suspend fun deleteThread(convoId: Long, includeLocked: Boolean) {
-        // capture backing rows BEFORE the soft delete so we can purge telephony
+    suspend fun deleteThread(convoId: Long, includeLocked: Boolean): Boolean {
         val victims = db.messages().threadMessagesForDelete(convoId, if (includeLocked) 1 else 0)
-        db.messages().softDeleteThread(convoId, System.currentTimeMillis(), if (includeLocked) 1 else 0)
-        for (m in victims) deleteFromTelephony(m)
-        db.conversations().setDraft(convoId, "")
+        val complete = deleteMessages(victims.map { it.id }, includeLocked)
+        if (complete) db.conversations().setDraft(convoId, "")
         refreshAndPing(convoId)
+        return complete
     }
 
-    suspend fun restoreMessage(messageId: Long) {
-        val m = db.messages().byId(messageId) ?: return
-        db.messages().restore(messageId)
-        refreshAndPing(m.convoId)
+    suspend fun restoreMessage(messageId: Long): Boolean = withContext(Dispatchers.IO) {
+        val changedConvo = attachmentStorageMutex.withLock {
+            val m = db.messages().byId(messageId) ?: return@withLock null
+            if (!db.parts().byMessage(messageId).all { restoreAttachmentLocked(it) != null }) {
+                reportAttachmentOperationFailed(com.shomer.messages.R.string.restore_missing_attachment)
+                return@withLock null
+            }
+            db.messages().restore(messageId)
+            m.convoId
+        } ?: return@withContext false
+        refreshAndPing(changedConvo)
+        true
     }
 
-    suspend fun hardDeleteMessage(messageId: Long) {
-        val m = db.messages().byId(messageId)
-        db.parts().byMessage(messageId).forEach { runCatching { File(it.filePath).delete() } }
-        db.parts().deleteByMessage(messageId)
-        db.elements().deleteByMessage(messageId)
-        db.messages().hardDelete(messageId)
+    suspend fun hardDeleteMessage(messageId: Long) = withContext(Dispatchers.IO) {
+        val m = attachmentStorageMutex.withLock {
+            val row = db.messages().byId(messageId) ?: return@withLock null
+            db.parts().byMessage(messageId).forEach {
+                if (db.parts().countByPath(it.filePath) == 1) runCatching { localAttachment(it)?.delete() }
+            }
+            db.parts().deleteByMessage(messageId)
+            db.elements().deleteByMessage(messageId)
+            db.messages().hardDelete(messageId)
+            row
+        }
         m?.let { refreshAndPing(it.convoId) }
+        Unit
     }
 
     /** Auto-empty: does NOT respect locks (lock is already cleared when a message enters the bin). */
@@ -2817,7 +2794,8 @@ class Repo private constructor(private val context: Context) {
 
     private suspend fun importFromTelephonyInner(
         onProgress: (Int) -> Unit,
-        onSteps: ((phase: Int, done: Int, total: Int) -> Unit)?
+        onSteps: ((phase: Int, done: Int, total: Int) -> Unit)?,
+        repairOnly: Boolean = false
     ) = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         // Import can run again any time (Settings > Import from phone). With
@@ -2829,7 +2807,7 @@ class Repo private constructor(private val context: Context) {
         // learn this phone's own number(s) from sent MMS senders FIRST — without
         // this, sent and received group messages computed different conversation
         // keys and sent messages landed in a parallel copy of the group
-        try {
+        if (!repairOnly) try {
             val sentIds = ArrayList<Long>()
             // restore speed: a vote over the newest 200 sent MMS is as good
             // as over all of them (one provider query each was the cost)
@@ -2872,91 +2850,105 @@ class Repo private constructor(private val context: Context) {
             }
         } catch (_: Exception) {}
 
-        var smsTotal = 0
-        resolver.query(Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID), null, null, null)
-            ?.use { smsTotal = it.count }
-        var mmsTotal = 0
-        resolver.query(Telephony.Mms.CONTENT_URI, arrayOf(Telephony.Mms._ID), null, null, null)
-            ?.use { mmsTotal = it.count }
+        fun countRows(uri: Uri, idColumn: String): Int {
+            val count = resolver.query(uri, arrayOf(idColumn), null, null, null)?.use { it.count }
+            if (repairOnly && count == null) error("Phone message store is unavailable")
+            return count ?: 0
+        }
+        val smsTotal = countRows(Telephony.Sms.CONTENT_URI, Telephony.Sms._ID)
+        val mmsTotal = countRows(Telephony.Mms.CONTENT_URI, Telephony.Mms._ID)
         val total = (smsTotal + mmsTotal).coerceAtLeast(1)
         var done = 0
         val convoCache = HashMap<String, ConversationEntity>()
 
         // SMS
         try {
-            resolver.query(
+            val cursor = resolver.query(
                 Telephony.Sms.CONTENT_URI,
                 arrayOf(
                     Telephony.Sms._ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY,
                     Telephony.Sms.DATE, Telephony.Sms.TYPE, Telephony.Sms.READ
                 ),
                 null, null, "${Telephony.Sms.DATE} ASC"
-            )?.use { c ->
+            )
+            if (repairOnly && cursor == null) error("Phone SMS store is unavailable")
+            cursor?.use { c ->
                 while (c.moveToNext()) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     done++
                     if (done % 50 == 0) { onProgress(done * 100 / total); onSteps?.invoke(1, done, total) }
                     val tId = c.getLong(0)
-                    if (db.messages().existsByTelephonyId(tId, false)) continue
                     val address = c.getString(1) ?: continue
                     val body = c.getString(2) ?: ""
                     val date = c.getLong(3)
-                    if (com.shomer.messages.util.BroadcastCopies
-                            .isSmsCopy(context, tId, date)) continue
                     val type = c.getInt(4)
                     val read = c.getInt(5) == 1
                     val isMine = type != Telephony.Sms.MESSAGE_TYPE_INBOX
-                    if (type == Telephony.Sms.MESSAGE_TYPE_DRAFT) continue
+                    if (type == Telephony.Sms.MESSAGE_TYPE_DRAFT ||
+                        (repairOnly && !RepairImportPolicy.isCompletedSms(type))) continue
                     val status = when (type) {
                         Telephony.Sms.MESSAGE_TYPE_INBOX -> MsgStatus.RECEIVED
                         Telephony.Sms.MESSAGE_TYPE_FAILED -> MsgStatus.FAILED
                         Telephony.Sms.MESSAGE_TYPE_OUTBOX, Telephony.Sms.MESSAGE_TYPE_QUEUED -> MsgStatus.FAILED
                         else -> MsgStatus.SENT
                     }
-                    // broadcast dummy rows in some apps use "|" joined addresses
-                    val addresses = address.split("|").filter { it.isNotBlank() }.ifEmpty { listOf(address) }
-                    // one lookup per address set, not one per message
-                    val convo = convoCache.getOrPut(address) { getOrCreateConversation(addresses) }
-                    if (!dbWasEmpty &&
-                        db.messages().existsSimilar(convo.id, isMine, body, date - 5000, date + 5000)) continue
-                    db.messages().insert(
-                        MessageEntity(
-                            convoId = convo.id, address = address, body = body, date = date,
-                            isMine = isMine, status = status, read = read || isMine,
-                            telephonyId = tId, telephonyIsMms = false
+                    val addIfMissing: suspend () -> Unit = add@{
+                        if (db.messages().existsByTelephonyId(tId, false) ||
+                            com.shomer.messages.util.BroadcastCopies.isSmsCopy(context, tId, date)
+                        ) return@add
+                        val addresses = address.split("|").filter { it.isNotBlank() }.ifEmpty { listOf(address) }
+                        val convo = convoCache.getOrPut(address) { getOrCreateConversation(addresses) }
+                        val mayAlreadyExist = if (repairOnly) {
+                            db.messages().unlinkedOrDeletedNear(convo.id, isMine, false, body, date - 5_000, date + 5_000)
+                        } else !dbWasEmpty &&
+                            db.messages().existsSimilar(convo.id, isMine, body, date - 5_000, date + 5_000)
+                        if (mayAlreadyExist) return@add
+                        db.messages().insert(
+                            MessageEntity(
+                                convoId = convo.id, address = address, body = body, date = date,
+                                isMine = isMine, status = status, read = read || isMine,
+                                telephonyId = tId, telephonyIsMms = false
+                            )
                         )
-                    )
+                    }
+                    if (repairOnly) smsInsertMutex.withLock { addIfMissing() } else addIfMissing()
                 }
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            if (repairOnly || e is kotlinx.coroutines.CancellationException) throw e
+        }
 
         // MMS
         try {
-            resolver.query(
+            val cursor = resolver.query(
                 Telephony.Mms.CONTENT_URI,
                 arrayOf(Telephony.Mms._ID, Telephony.Mms.DATE, Telephony.Mms.MESSAGE_BOX),
                 null, null, "${Telephony.Mms.DATE} ASC"
-            )?.use { c ->
+            )
+            if (repairOnly && cursor == null) error("Phone MMS store is unavailable")
+            cursor?.use { c ->
                 while (c.moveToNext()) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     done++
                     if (done % 20 == 0) { onProgress(done * 100 / total); onSteps?.invoke(1, done, total) }
                     val id = c.getLong(0)
                     if (db.messages().existsByTelephonyId(id, true)) continue
-                    ingestMms(id, c.getLong(1) * 1000L, c.getInt(2), bulk = true)
+                    ingestMms(id, c.getLong(1) * 1000L, c.getInt(2), bulk = true, repairOnly = repairOnly)
                 }
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            if (repairOnly || e is kotlinx.coroutines.CancellationException) throw e
+        }
 
-        // sent MMS ingested above default to unread=false handled in ingestMms; mark imported received as read
-        onProgress(100)
         onSteps?.invoke(1, total, total)
         val all = db.conversations().all()
-        // one recount per chat, once (counts, snippet, date)
         all.forEachIndexed { i, convo ->
-            // imported history starts read; on a re-run, keep what is unread unread
-            if (dbWasEmpty) db.messages().markThreadRead(convo.id)
-            refreshConversation(convo.id)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (dbWasEmpty && !repairOnly) db.messages().markThreadRead(convo.id)
+            refreshConversation(convo.id, allowTrim = !repairOnly)
             if (i % 5 == 0 || i == all.size - 1) onSteps?.invoke(2, i + 1, all.size)
         }
+        onProgress(100)
         refreshContactNames(force = true)
         ChangeBus.ping()
     }
@@ -3062,33 +3054,6 @@ class Repo private constructor(private val context: Context) {
                         if (boxNow != Telephony.Mms.MESSAGE_BOX_INBOX &&
                             System.currentTimeMillis() - c.getLong(1) * 1000 < 15_000L
                         ) continue
-                        // a bare notification row (130) whose real message has
-                        // already been downloaded and ingested under a different
-                        // _id: skip it, or the "Tap to download" stub reappears
-                        var trId130: String? = null
-                        var mType130 = 0
-                        try {
-                            resolver.query(Uri.parse("content://mms"),
-                                arrayOf("tr_id", "m_type"), "_id = ?",
-                                arrayOf(id.toString()), null)?.use { mc ->
-                                if (mc.moveToFirst()) {
-                                    trId130 = mc.getString(0); mType130 = mc.getInt(1)
-                                }
-                            }
-                        } catch (_: Exception) {}
-                        if (mType130 == 130 && !trId130.isNullOrBlank()) {
-                            var already = false
-                            try {
-                                resolver.query(Uri.parse("content://mms"), arrayOf("_id"),
-                                    "m_type = 132 AND tr_id = ?", arrayOf(trId130), null)
-                                    ?.use { dc -> already = dc.count > 0 }
-                            } catch (_: Exception) {}
-                            if (already) {
-                                try { resolver.delete(Uri.parse("content://mms/$id"), null, null) }
-                                catch (_: Exception) {}
-                                continue
-                            }
-                        }
                         ingestMms(id, c.getLong(1) * 1000L, c.getInt(2))
                     }
                 }

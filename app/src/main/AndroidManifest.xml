@@ -145,6 +145,11 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
+        <activity
+            android:name=".notify.NotificationOpenActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- Public share and SMS role entry. The forwarding composer stays private. -->
         <activity
             android:name=".ui.ExternalComposeActivity"

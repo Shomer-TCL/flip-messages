@@ -1,0 +1,8 @@
+<resources>
+    <string name="backup_missing_attachment">Backup could not be saved because a message attachment is missing.</string>
+    <string name="delete_missing_attachment">Messages with missing attachments were not moved to the Recycle Bin.</string>
+    <string name="restore_missing_attachment">This message could not be restored because an attachment is missing.</string>
+    <string name="forward_missing_attachment">Could not forward. One or more attachments are missing.</string>
+    <string name="forward_attachments_too_large">These attachments will not fit in one message. Try forwarding fewer messages.</string>
+    <string name="forward_not_queued">Could not forward all selected messages.</string>
+</resources>
