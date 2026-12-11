@@ -4,12 +4,11 @@ import android.app.PendingIntent
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.provider.Telephony
 import android.telephony.PhoneNumberUtils
-import com.klinker.android.send_message.Message
-import com.klinker.android.send_message.Settings
-import com.klinker.android.send_message.Transaction
+import android.telephony.SubscriptionManager
 import com.shomer.messages.data.MsgStatus
 import com.shomer.messages.R
 import com.shomer.messages.data.Repo
@@ -21,151 +20,143 @@ object Sender {
 
     const val EXTRA_MESSAGE_ID = "dsms_message_id"
     const val EXTRA_RECIPIENT = "dsms_recipient"
-    const val EXTRA_IS_LAST_PART = "dsms_is_last_part"
+    const val EXTRA_ATTEMPT = "dsms_attempt"
+    const val EXTRA_PART = "dsms_part"
 
-    private fun piFlags(): Int {
-        var flags = PendingIntent.FLAG_UPDATE_CURRENT
-        if (Build.VERSION.SDK_INT >= 31) flags = flags or PendingIntent.FLAG_MUTABLE
-        return flags
+    private fun piFlags(mutable: Boolean): Int = (if (mutable) 0 else PendingIntent.FLAG_ONE_SHOT) or
+        (if (mutable && Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE
+        else if (!mutable) PendingIntent.FLAG_IMMUTABLE else 0)
+
+    /** Do not fall back to a random SIM when Android has no texting default. */
+    @Suppress("MissingPermission")
+    private fun resolveSubscription(context: Context): Int? {
+        if (Build.VERSION.SDK_INT < 24) return -1 // Legacy platform SMS manager.
+        val configured = SubscriptionManager.getDefaultSmsSubscriptionId()
+        if (configured >= 0 && configured != Int.MAX_VALUE) return configured
+        return runCatching {
+            val subscriptions = context.getSystemService(SubscriptionManager::class.java)
+                ?.activeSubscriptionInfoList.orEmpty()
+            subscriptions.singleOrNull()?.subscriptionId
+                ?.takeIf { it >= 0 && it != Int.MAX_VALUE }
+        }.getOrNull()
     }
 
-    /** Broadcast/single SMS: one system-provider row + one system send per recipient. */
+    /** Broadcast/single SMS: one provider outbox row + one system send per recipient. */
     fun sendSmsToAll(context: Context, messageId: Long, text: String, addresses: List<String>) {
-        val repo = Repo.get(context)
-        com.shomer.messages.util.DiagLog.log(
-            context, "sms-send",
-            "fan-out msg=$messageId recipients=${addresses.size}: ${addresses.joinToString()}"
-        )
+        val app = context.applicationContext
+        val repo = Repo.get(app)
         repo.scope.launch {
-            var anyStarted = false
-            for (address in addresses) {
-                val ok = sendSmsSingle(context, messageId, text, address)
-                anyStarted = anyStarted || ok
-                if (!ok) repo.onSmsPartSent(messageId, address, isLastPart = true, ok = false)
+            val targets = addresses.map { PhoneNumberUtils.stripSeparators(it).orEmpty() }
+                .distinct()
+            val token = repo.beginDispatch(messageId, targets, mms = false) ?: return@launch
+            val subscription = resolveSubscription(app)
+            if (subscription == null) {
+                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false)
+                return@launch
             }
-            if (!anyStarted) repo.onSmsPartSent(messageId, addresses.firstOrNull() ?: "", true, false)
+            repo.db.messages().setDispatchSubscription(messageId, token, subscription)
+            for (target in targets) {
+                val ok = runCatching { sendSmsSingle(app, repo, messageId, token, text, target, subscription) }
+                    .getOrDefault(false)
+                if (!ok) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
+            }
         }
     }
 
-    private fun sendSmsSingle(context: Context, messageId: Long, text: String, address: String): Boolean {
-        val dest = PhoneNumberUtils.stripSeparators(address)
-        if (dest.isNullOrBlank() || text.isBlank()) return false
-        return try {
-            // system provider row (OS compatibility). Capture its id and LINK it
-            // to our app message right away — otherwise the content observer sees
-            // an unowned outgoing SMS and ingests a duplicate (this is the SMS
-            // retry-duplicate: the MMS path links, the SMS path never did).
-            try {
-                // the registry stores this date next to the row id — a match
-                // later requires BOTH, so a recycled row id can't be mistaken
-                // for this copy (see BroadcastCopies)
-                val rowDate = System.currentTimeMillis()
-                val values = ContentValues().apply {
-                    put(Telephony.Sms.ADDRESS, dest)
-                    put(Telephony.Sms.BODY, text)
-                    put(Telephony.Sms.DATE, rowDate)
-                    put(Telephony.Sms.READ, 1)
-                    put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_SENT)
-                }
-                val uri = context.contentResolver.insert(Telephony.Sms.CONTENT_URI, values)
-                val tid = uri?.lastPathSegment?.toLongOrNull()
-                if (tid != null) {
-                    val repo0 = Repo.get(context)
-                    // only link the FIRST recipient's row to this message (group
-                    // sends fan out; the message represents the thread's send)
-                    kotlinx.coroutines.runBlocking {
-                        val existing = repo0.db.messages().byId(messageId)
-                        if (existing != null && existing.telephonyId == null) {
-                            repo0.db.messages().setTelephonyId(messageId, tid, false)
-                            com.shomer.messages.util.DiagLog.log(
-                                context, "sms-send",
-                                "row -> $dest tid=$tid LINKED to msg=$messageId"
-                            )
-                        } else if (existing != null) {
-                            // a fan-out copy (broadcast / group SMS): register it
-                            // so no ingest route duplicates it into a 1:1 thread
-                            com.shomer.messages.util.BroadcastCopies
-                                .recordSms(context, tid, messageId, rowDate)
-                            com.shomer.messages.util.DiagLog.log(
-                                context, "sms-send",
-                                "row -> $dest tid=$tid registered as fan-out copy of msg=$messageId"
-                            )
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-
-            val smsManager = Repo.smsManagerFor(context, -1)
-            val parts = smsManager.divideMessage(text) ?: return false
-            val count = parts.size
-            val sentIntents = ArrayList<PendingIntent>(count)
-            val deliveredIntents = ArrayList<PendingIntent?>(count)
-            val wantDelivery = Prefs.get(context).deliveryReports
-            for (i in 0 until count) {
-                val isLast = i == count - 1
-                val sent = Intent(context, SmsSentStatusReceiver::class.java).apply {
-                    putExtra(EXTRA_MESSAGE_ID, messageId)
-                    putExtra(EXTRA_RECIPIENT, dest)
-                    putExtra(EXTRA_IS_LAST_PART, isLast)
-                }
-                sentIntents.add(
-                    PendingIntent.getBroadcast(
-                        context, requestCode(messageId, dest, i, false), sent, piFlags()
-                    )
+    private suspend fun sendSmsSingle(
+        context: Context, repo: Repo, messageId: Long, token: String, text: String, dest: String,
+        subscription: Int
+    ): Boolean {
+        if (dest.isBlank() || text.isBlank()) return false
+        val smsManager = managerForOutgoing(context, subscription)
+        val parts = smsManager.divideMessage(text)?.takeIf { it.isNotEmpty() } ?: return false
+        val rowDate = System.currentTimeMillis()
+        val providerId = runCatching {
+            val values = ContentValues().apply {
+                put(Telephony.Sms.ADDRESS, dest)
+                put(Telephony.Sms.BODY, text)
+                put(Telephony.Sms.DATE, rowDate)
+                put(Telephony.Sms.READ, 1)
+                put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_OUTBOX)
+                if (subscription >= 0) put("sub_id", subscription)
+            }
+            context.contentResolver.insert(Telephony.Sms.CONTENT_URI, values)
+                ?.lastPathSegment?.toLongOrNull()
+        }.getOrNull()
+        if (providerId != null) {
+            // Track every copy, including the primary row of an earlier attempt.
+            com.shomer.messages.util.BroadcastCopies.recordSms(context, providerId, messageId, rowDate)
+        }
+        if (!repo.registerDispatch(messageId, dest, token, parts.size, providerId, rowDate)) {
+            if (providerId != null) runCatching {
+                context.contentResolver.delete(
+                    android.content.ContentUris.withAppendedId(Telephony.Sms.CONTENT_URI, providerId),
+                    "${Telephony.Sms.DATE} = ?", arrayOf(rowDate.toString())
                 )
-                if (wantDelivery) {
-                    // attach to EVERY part: some radio stacks only honor the
-                    // status-report request per-part, and report per-part too
-                    val del = Intent(context, SmsDeliveredStatusReceiver::class.java).apply {
-                        putExtra(EXTRA_MESSAGE_ID, messageId)
-                        putExtra(EXTRA_RECIPIENT, dest)
-                    }
-                    deliveredIntents.add(
-                        PendingIntent.getBroadcast(
-                            context, requestCode(messageId, dest, i, true), del, piFlags()
-                        )
-                    )
-                } else deliveredIntents.add(null)
             }
-            smsManager.sendMultipartTextMessage(dest, null, parts, sentIntents, deliveredIntents)
-            if (wantDelivery) {
-                val repo = Repo.get(context)
-                val stamp = android.text.format.DateFormat.format(
-                    "MM-dd HH:mm", System.currentTimeMillis())
-                repo.scope.launch {
-                    repo.db.messages().appendDeliveryDebug(
-                        messageId, "[$stamp] report requested ($count part${if (count == 1) "" else "s"})\n"
-                    )
-                }
-            }
-            true
-        } catch (_: Exception) {
-            false
+            return false
         }
+
+        val wantDelivery = Prefs.get(context).deliveryReports
+        val sentIntents = ArrayList<PendingIntent>(parts.size)
+        val deliveredIntents = ArrayList<PendingIntent?>(parts.size)
+        for (i in parts.indices) {
+            sentIntents += smsCallback(context, messageId, token, dest, i, delivered = false)
+            deliveredIntents += if (wantDelivery)
+                smsCallback(context, messageId, token, dest, i, delivered = true) else null
+        }
+        smsManager.sendMultipartTextMessage(dest, null, parts, sentIntents, deliveredIntents)
+        return true
     }
 
-    private fun requestCode(messageId: Long, dest: String, part: Int, delivered: Boolean): Int {
-        var h = messageId.hashCode()
-        h = h * 31 + dest.hashCode()
-        h = h * 31 + part
-        h = h * 31 + if (delivered) 1 else 0
-        return h and 0x7FFFFFFF
+    private fun smsCallback(
+        context: Context, messageId: Long, token: String, dest: String, part: Int, delivered: Boolean
+    ): PendingIntent {
+        val receiver = if (delivered) SmsDeliveredStatusReceiver::class.java else SmsSentStatusReceiver::class.java
+        val intent = Intent(context, receiver).apply {
+            // PendingIntent extras are not identity. Differentiating by URI
+            // avoids hash collisions and stale callbacks being rebound to a retry.
+            data = Uri.Builder().scheme("dsms-callback").authority("sms").appendPath(token)
+                .appendPath(dest).appendPath(part.toString()).build()
+            putExtra(EXTRA_MESSAGE_ID, messageId)
+            putExtra(EXTRA_RECIPIENT, dest)
+            putExtra(EXTRA_ATTEMPT, token)
+            putExtra(EXTRA_PART, part)
+        }
+        return PendingIntent.getBroadcast(context, 0, intent, piFlags(delivered))
     }
 
-    /** MMS (attachments or group-MMS text) via the smsmms engine, system sending path. */
     fun sendMms(
         context: Context, messageId: Long, text: String,
         addresses: List<String>, attachments: List<Triple<String, String, String>>
     ) {
-        try {
-            val settings = Settings().apply {
-                useSystemSending = true
-                deliveryReports = Prefs.get(context).deliveryReports
-                group = true
+        val app = context.applicationContext
+        val repo = Repo.get(app)
+        repo.scope.launch {
+            val m = repo.db.messages().byId(messageId) ?: return@launch
+            val convo = repo.db.conversations().byId(m.convoId) ?: return@launch
+            val previous = repo.db.dispatches().forMessage(messageId)
+            val broadcast = m.address.contains('|') && if (previous.isEmpty())
+                (m.dispatchMode.takeIf { it >= 0 } ?: convo.groupMode) == com.shomer.messages.data.GroupMode.BROADCAST
+                else previous.all { it.target.isNotEmpty() }
+            val targets = if (broadcast) addresses.distinct() else listOf("")
+            val token = repo.beginDispatch(messageId, targets, mms = true) ?: return@launch
+            val subscription = resolveSubscription(app)
+            if (subscription == null) {
+                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false)
+                return@launch
             }
-            val transaction = Transaction(context, settings)
-            val message = Message(text, addresses.toTypedArray())
+            repo.db.messages().setDispatchSubscription(messageId, token, subscription)
+            prepareMms(app, repo, messageId, token, text, addresses, targets, broadcast, attachments, subscription)
+        }
+    }
 
+    private suspend fun prepareMms(
+        context: Context, repo: Repo, messageId: Long, token: String, text: String,
+        addresses: List<String>, targets: List<String>, broadcast: Boolean,
+        attachments: List<Triple<String, String, String>>, subscription: Int
+    ) {
+        try {
             // ---- fit the carrier's size budget (engine enforces 800 KB) ----
             // Raw camera photos are megabytes; oversize PDUs fail with the
             // system's IO error (rc=5). Shrink images; refuse what can't shrink.
@@ -196,8 +187,9 @@ object Sender {
                         android.widget.Toast.LENGTH_LONG
                     ).show()
                 }
-                val repoF = Repo.get(context)
-                repoF.scope.launch { repoF.onMmsSent(messageId, ok = false) }
+                repo.scope.launch {
+                    for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false)
+                }
             }
             val loaded = ArrayList<Att>()
             for ((path, mime, name) in attachments) {
@@ -226,8 +218,7 @@ object Sender {
                         context, R.string.attachment_too_large, android.widget.Toast.LENGTH_LONG
                     ).show()
                 }
-                val repo = Repo.get(context)
-                repo.scope.launch { repo.onMmsSent(messageId, ok = false) }
+                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false)
                 return
             }
             val fixedBytes = fixedBytesL.toInt()
@@ -253,7 +244,8 @@ object Sender {
                         continue
                     }
                 }
-                // read once, only now (same bytes the old code sent)
+                // A failed shrink is not permission to load a huge original.
+                if (a.size > cap) { failUnreadable(a.name, "over carrier limit"); return }
                 try {
                     finalAtts.add(Triple(a.file.readBytes(), a.mime, a.name))
                 } catch (e: Exception) {
@@ -263,102 +255,58 @@ object Sender {
                 }
             }
 
-            // ---- preferred path: our own builder (honest delivery-report flag,
-            //      immediate store-row link). Engine path below as fallback. ----
-            try {
-                val wantReport = Prefs.get(context).deliveryReports
-                val repo0 = Repo.get(context)
-                // a BROADCAST group must not become one group MMS — each
-                // recipient gets their own individual copy, exactly like
-                // broadcast SMS. Only GROUP_MMS mode sends the single shared
-                // message with everyone in To.
-                val broadcast = addresses.size > 1 && kotlinx.coroutines.runBlocking {
-                    val convo = repo0.db.messages().byId(messageId)
-                        ?.let { repo0.db.conversations().byId(it.convoId) }
-                    convo?.groupMode == com.shomer.messages.data.GroupMode.BROADCAST
+            val payloadSize = finalAtts.sumOf { it.first.size.toLong() } + text.toByteArray().size
+            if (payloadSize > cap) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    com.shomer.messages.ui.DsmsToast.makeText(
+                        context, R.string.attachment_too_large, android.widget.Toast.LENGTH_LONG
+                    ).show()
                 }
-                if (broadcast) {
-                    var firstTid = -1L
-                    for (addr in addresses) {
-                        val t = com.klinker.android.send_message.SystemMmsSender.send(
-                            context, messageId, text, listOf(addr), finalAtts,
-                            requestDeliveryReport = wantReport,
-                            requestReadReport = Prefs.get(context).requestReadReports,
-                            groupMms = false,
-                            linkRow = { linkedTid ->
-                                // register the copy the moment its telephony row
-                                // exists — before any confirmation can ingest it
-                                com.shomer.messages.util.BroadcastCopies
-                                    .record(context, linkedTid, messageId)
-                                if (firstTid == -1L) {
-                                    firstTid = linkedTid
-                                    kotlinx.coroutines.runBlocking {
-                                        repo0.db.messages().setTelephonyId(messageId, linkedTid, true)
-                                    }
-                                }
-                            }
-                        )
-                        if (t != null && t > 0) {
-                            com.shomer.messages.util.BroadcastCopies
-                                .record(context, t, messageId)
-                        }
-                        com.shomer.messages.util.DiagLog.log(
-                            context, "mms-send", "broadcast copy -> $addr tid=$t"
-                        )
-                    }
-                    return
-                }
-                val tid = com.klinker.android.send_message.SystemMmsSender.send(
-                    context, messageId, text, addresses, finalAtts,
-                    requestDeliveryReport = wantReport,
-                    requestReadReport = Prefs.get(context).requestReadReports,
-                    groupMms = true,
-                    linkRow = { linkedTid ->
-                        // synchronous link before the store row can be observed
-                        kotlinx.coroutines.runBlocking {
-                            repo0.db.messages().setTelephonyId(messageId, linkedTid, true)
-                        }
-                    }
-                )
-                com.shomer.messages.util.DiagLog.log(
-                    context, "mms-send",
-                    "own builder: msg=$messageId tid=$tid " +
-                        "d_rpt=${if (wantReport) "YES" else "no"} " +
-                        "r_rpt=${if (Prefs.get(context).requestReadReports) "YES" else "no"} " +
-                        "parts=${finalAtts.size}"
-                )
-                    if (addresses.any { it.contains("@") }) {
-                        com.shomer.messages.util.DiagLog.log(
-                            context, "mms-email",
-                            "send to email recipient(s): ${addresses.joinToString()}"
-                        )
-                    }
+                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false)
                 return
-            } catch (e: Exception) {
-                com.shomer.messages.util.DiagLog.log(
-                    context, "mms-send",
-                    "own builder failed (${e::class.java.simpleName}: ${e.message}) — falling back to engine"
-                )
             }
 
-            for ((bytes, mime, name) in finalAtts) {
-                message.addMedia(bytes, mime, name, name)
+            val wantReport = Prefs.get(context).deliveryReports
+            for (target in targets) {
+                val to = if (broadcast) listOf(target) else addresses
+                try {
+                    com.klinker.android.send_message.SystemMmsSender.send(
+                        context, messageId, text, to, finalAtts,
+                        requestDeliveryReport = wantReport,
+                        requestReadReport = Prefs.get(context).requestReadReports,
+                        groupMms = !broadcast,
+                        attemptToken = token,
+                        target = target,
+                        subscription = subscription,
+                        onPrepared = { id, file ->
+                            if (id != null) com.shomer.messages.util.BroadcastCopies.record(context, id, messageId)
+                            repo.registerDispatch(messageId, target, token, 1, id, stagedFile = file)
+                        }
+                    )
+                } catch (e: Exception) {
+                    // Do not fall back to another full send after a partial
+                    // broadcast or when handoff to the first route is unclear.
+                    com.shomer.messages.util.DiagLog.log(
+                        context, "mms-send", "could not submit msg=$messageId: ${e.javaClass.simpleName}")
+                    repo.onDispatchResult(messageId, target, token, 0, false)
+                }
             }
-            val sentIntent = Intent(context, MmsSentReceiverImpl::class.java).apply {
-                putExtra(EXTRA_MESSAGE_ID, messageId)
-            }
-            transaction.setExplicitBroadcastForSentMms(sentIntent)
-            transaction.sendNewMessage(message)
-            com.shomer.messages.util.DiagLog.log(
-                context, "mms-send",
-                "handed to engine: msg=$messageId to=${addresses.size} attachments=${attachments.size}"
-            )
         } catch (e: Exception) {
             com.shomer.messages.util.DiagLog.log(
-                context, "mms-send", "FAILED before engine: msg=$messageId ${e::class.java.simpleName}: ${e.message}"
-            )
-            val repo = Repo.get(context)
-            repo.scope.launch { repo.onMmsSent(messageId, ok = false) }
+                context, "mms-send", "FAILED before handoff: msg=$messageId ${e.javaClass.simpleName}")
+            for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    internal fun managerForOutgoing(context: Context, subscription: Int): android.telephony.SmsManager {
+        // Do not use Repo.smsManagerFor's catch-and-default behavior for sends.
+        return when {
+            subscription < 0 -> android.telephony.SmsManager.getDefault()
+            Build.VERSION.SDK_INT >= 31 ->
+                checkNotNull(context.getSystemService(android.telephony.SmsManager::class.java))
+                    .createForSubscriptionId(subscription)
+            else -> android.telephony.SmsManager.getSmsManagerForSubscriptionId(subscription)
         }
     }
 

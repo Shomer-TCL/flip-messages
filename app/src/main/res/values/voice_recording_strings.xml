@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_note_no_room">Not enough room for a voice note</string>
+</resources>

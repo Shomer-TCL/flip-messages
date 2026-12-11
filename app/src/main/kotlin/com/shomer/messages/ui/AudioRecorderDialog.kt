@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.shomer.messages.R
@@ -18,46 +19,31 @@ import java.io.File
  */
 object AudioRecorderDialog {
 
-    fun show(activity: Activity, onDone: (path: String, mime: String, name: String) -> Unit) {
+    fun show(
+        activity: Activity,
+        maxBytes: () -> Long = { VoiceRecordingBudget.available(activity) },
+        onDone: (path: String, mime: String, name: String) -> Unit
+    ) {
         val dp = { v: Int -> (v * activity.resources.displayMetrics.density).toInt() }
-        val dir = File(activity.filesDir, "parts").apply { mkdirs() }
-        // short, clear name: Voice_MMDD-HHMM.ext, e.g. Voice_1030-0915.m4a.
-        // No spaces (some carriers mangle them in MMS part names); a second
-        // recording in the same minute becomes Voice_1030-0915_2.m4a.
-        val stamp = java.text.SimpleDateFormat("MMdd-HHmm", java.util.Locale.US)
-            .format(java.util.Date())
+        val stamp = java.text.SimpleDateFormat("MMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
         // format is user-selectable: raw AMR is the one carriers transcode
         val fmt = com.shomer.messages.util.Prefs.get(activity).voiceFormat
         val ext = when (fmt) { "amr" -> "amr"; "3gp" -> "3gp"; else -> "m4a" }
         val mime = when (fmt) {
             "amr" -> "audio/amr"; "3gp" -> "audio/3gpp"; else -> "audio/mp4"
         }
-        val outFile = run {
-            var n = 1
-            var f = File(dir, "Voice_$stamp.$ext")
-            while (f.exists()) { n++; f = File(dir, "Voice_${stamp}_$n.$ext") }
-            f
-        }
-
+        var outFile: File? = null
         var dialogRef: AlertDialog? = null
         var stopRecordingRef: (() -> Unit)? = null
-        var limitHit = false
+        var discardInterruptedRef: (() -> Unit)? = null
         var recorder: MediaRecorder? = null
         var recording = false
         var recorded = false
-        // true only once Attach handed the file over; any other
-        // way out (Cancel, Back, pause) deletes the recording file
         var attached = false
         var seconds = 0
+        var startedAt = 0L
+        var budget = 0L
         val handler = Handler(Looper.getMainLooper())
-        // the file must fit in one MMS. The recorder stops by
-        // itself at the carrier limit (minus room for the text + headers).
-        val maxBytes = (com.shomer.messages.util.CarrierMms.limits(activity).maxBytes - 50 * 1024)
-            .coerceAtLeast(100 * 1024)
-        // rough bytes per second for the "time left" hint (AMR 12.2 kbps,
-        // AAC voice 24 kbps + container)
-        val bytesPerSec = if (fmt == "amr" || fmt == "3gp") 1_600 else 3_200
-        val maxSeconds = maxBytes / bytesPerSec
         val audioManager = activity.getSystemService(android.content.Context.AUDIO_SERVICE)
             as android.media.AudioManager
         var focusRequest: Any? = null
@@ -84,81 +70,101 @@ object AudioRecorderDialog {
         lateinit var tick: Runnable
         tick = Runnable {
             if (recording) {
-                seconds++
-                val left = (maxSeconds - seconds).coerceAtLeast(0)
-                status.text = activity.getString(R.string.rec_time_left_fmt,
-                    String.format("%d:%02d", seconds / 60, seconds % 60),
-                    String.format("%d:%02d", left / 60, left % 60))
-                handler.postDelayed(tick, 1000)
+                seconds = ((SystemClock.elapsedRealtime() - startedAt) / 1000).toInt()
+                status.text = formatClock(seconds)
+                if (recorder?.captureSilenced() == true) {
+                    discardInterruptedRef?.invoke()
+                } else if (seconds >= MAX_SECONDS ||
+                    (outFile?.length() ?: 0L) >= budget - VoiceRecordingBudget.SEAL_RESERVE
+                ) {
+                    stopRecordingRef?.invoke()
+                } else {
+                    handler.postDelayed(tick, 200)
+                }
             }
         }
 
-        val focusListener = android.media.AudioManager.OnAudioFocusChangeListener { change ->
-            // a call (or anything else taking the audio) stops and
-            // keeps what was recorded so far
-            if (change == android.media.AudioManager.AUDIOFOCUS_LOSS ||
-                change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-                handler.post { stopRecordingRef?.invoke() }
-            }
-        }
+        var focusListener: android.media.AudioManager.OnAudioFocusChangeListener? = null
         fun abandonFocus() {
             try {
                 if (android.os.Build.VERSION.SDK_INT >= 26) {
                     (focusRequest as? android.media.AudioFocusRequest)?.let { audioManager.abandonAudioFocusRequest(it) }
                 } else {
-                    @Suppress("DEPRECATION") audioManager.abandonAudioFocus(focusListener)
+                    @Suppress("DEPRECATION")
+                    focusListener?.let { audioManager.abandonAudioFocus(it) }
                 }
             } catch (_: Exception) {}
             focusRequest = null
+            focusListener = null
         }
-        fun requestFocus() {
+        fun requestFocus(expected: MediaRecorder) {
+            val listener = android.media.AudioManager.OnAudioFocusChangeListener { change ->
+                if (change == android.media.AudioManager.AUDIOFOCUS_LOSS ||
+                    change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    handler.post { if (recorder === expected) discardInterruptedRef?.invoke() }
+                }
+            }
+            focusListener = listener
             try {
                 if (android.os.Build.VERSION.SDK_INT >= 26) {
                     val req = android.media.AudioFocusRequest.Builder(
                         android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
-                        .setOnAudioFocusChangeListener(focusListener, handler)
+                        .setOnAudioFocusChangeListener(listener, handler)
                         .build()
                     focusRequest = req
                     audioManager.requestAudioFocus(req)
                 } else {
-                    @Suppress("DEPRECATION") audioManager.requestAudioFocus(focusListener,
+                    @Suppress("DEPRECATION") audioManager.requestAudioFocus(listener,
                         android.media.AudioManager.STREAM_VOICE_CALL,
                         android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                 }
             } catch (_: Exception) {}
         }
 
-        fun stopRecording() {
-            // recording is ending (or never ran): let the screen time out
-            // normally again. Done BEFORE the early return so every exit path
-            // (toggle, Attach, Cancel/dismiss) clears it.
-            try {
+        var screenHeld = false
+
+        fun stopRecording(keep: Boolean) {
+            handler.removeCallbacks(tick)
+            if (screenHeld) {
                 activity.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            } catch (_: Exception) {}
+                screenHeld = false
+            }
             if (!recording) return
             recording = false
+            seconds = ((SystemClock.elapsedRealtime() - startedAt) / 1000).toInt()
             abandonFocus()
-            try {
-                recorder?.stop()
-                recorded = outFile.exists() && outFile.length() > 0
-            } catch (_: Exception) {
-                // after the size-limit auto-stop the file is already complete
-                // and stop() may throw; keep it then
-                recorded = limitHit && outFile.exists() && outFile.length() > 0
-            }
-            try { recorder?.release() } catch (_: Exception) {}
+            val r = recorder
             recorder = null
+            val silenced = r?.captureSilenced() == true
+            val stopped = r != null && runCatching { r.stop() }.isSuccess
+            runCatching { r?.release() }
+            val file = outFile
+            recorded = keep && !silenced && stopped && file != null && file.length() in 1..budget
+            if (!recorded) {
+                runCatching { file?.delete() }
+                outFile = null
+            }
             toggle.text = activity.getString(R.string.rec_start)
-            status.text = if (recorded)
+            status.text = if (recorded) {
                 activity.getString(R.string.rec_done_fmt, seconds / 60, seconds % 60)
-            else activity.getString(R.string.rec_ready)
-            // move focus to Attach so the user isn't stranded on Record
+            } else {
+                activity.getString(if (keep) R.string.rec_failed else R.string.rec_ready)
+            }
             if (recorded) attachRow.requestFocus()
         }
 
         fun startRecording() {
             var r: MediaRecorder? = null
+            var candidate: File? = null
+            val available = runCatching { maxBytes() }.getOrDefault(0)
+            if (available < VoiceRecordingBudget.MIN_BYTES) {
+                status.text = activity.getString(R.string.voice_note_no_room)
+                return
+            }
             try {
+                val dir = File(activity.filesDir, "parts").apply { mkdirs() }
+                val file = File.createTempFile("Voice_${stamp}_", ".$ext", dir)
+                candidate = file
                 @Suppress("DEPRECATION")
                 r = MediaRecorder()
                 r.setAudioSource(MediaRecorder.AudioSource.MIC)
@@ -182,91 +188,111 @@ object AudioRecorderDialog {
                         r.setAudioEncodingBitRate(24000)
                     }
                 }
-                r.setOutputFile(outFile.absolutePath)
-                r.setMaxFileSize(maxBytes.toLong())
+                val newRecorder = r
+                r.setOutputFile(file.absolutePath)
+                r.setMaxFileSize(available)
+                r.setMaxDuration((MAX_SECONDS + 1) * 1000)
                 r.setOnInfoListener { _, what, _ ->
                     if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED ||
                         what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) {
-                        handler.post {
-                            limitHit = true
-                            stopRecordingRef?.invoke()
-                            if (recorded) {
-                                status.text = activity.getString(R.string.rec_limit_fmt, seconds / 60, seconds % 60)
-                                DsmsToast.makeText(activity, R.string.rec_limit_msg,
-                                    android.widget.Toast.LENGTH_SHORT).show()
-                            }
+                        handler.post { if (recorder === newRecorder) stopRecording(true) }
+                    }
+                }
+                r.setOnErrorListener { _, _, _ ->
+                    handler.post {
+                        if (recorder === newRecorder) {
+                            stopRecording(false)
+                            status.text = activity.getString(R.string.rec_failed)
                         }
                     }
                 }
-                requestFocus()
+                requestFocus(newRecorder)
                 r.prepare()
                 r.start()
+                runCatching { outFile?.delete() }
+                outFile = file
                 recorder = r
-                limitHit = false
+                budget = available
                 recording = true
                 recorded = false
                 seconds = 0
+                startedAt = SystemClock.elapsedRealtime()
                 status.text = "0:00"
                 toggle.text = activity.getString(R.string.rec_stop)
-                handler.postDelayed(tick, 1000)
+                handler.postDelayed(tick, 200)
                 // keep the screen on while recording — only once the recorder
                 // really started, so a failed start never holds the screen
                 try {
-                    activity.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    val flag = android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                    val window = activity.window
+                    if (window != null && (window.attributes.flags and flag) == 0) {
+                        window.addFlags(flag)
+                        screenHeld = true
+                    }
                 } catch (_: Exception) {}
             } catch (e: Exception) {
                 status.text = activity.getString(R.string.rec_failed)
                 // release the NEW recorder (the mic stayed blocked)
                 try { r?.release() } catch (_: Exception) {}
-                try { recorder?.release() } catch (_: Exception) {}
                 recorder = null
                 recording = false
                 abandonFocus()
-                runCatching { outFile.delete() }
+                runCatching { candidate?.delete() }
             }
         }
 
-        stopRecordingRef = { stopRecording() }
-        toggle.setOnClickListener { if (recording) stopRecording() else startRecording() }
+        stopRecordingRef = { stopRecording(true) }
+        discardInterruptedRef = { stopRecording(false) }
+        toggle.setOnClickListener { if (recording) stopRecording(true) else startRecording() }
 
-        // flip closed, screen off, Home, or a call screen on top
-        // pauses this screen — stop and keep what was recorded so far (he
-        // can still Attach it when he comes back)
+        // An interruption stops the microphone without keeping the incomplete take.
         val lifecycle = object : android.app.Application.ActivityLifecycleCallbacks {
-            override fun onActivityPaused(a: Activity) { if (a === activity && recording) stopRecording() }
+            override fun onActivityPaused(a: Activity) { if (a === activity && recording) stopRecording(false) }
             override fun onActivityCreated(a: Activity, b: android.os.Bundle?) {}
             override fun onActivityStarted(a: Activity) {}
             override fun onActivityResumed(a: Activity) {}
             override fun onActivityStopped(a: Activity) {}
             override fun onActivitySaveInstanceState(a: Activity, b: android.os.Bundle) {}
-            override fun onActivityDestroyed(a: Activity) {}
+            override fun onActivityDestroyed(a: Activity) {
+                if (a === activity) runCatching { dialogRef?.dismiss() }
+            }
         }
-        activity.application.registerActivityLifecycleCallbacks(lifecycle)
-
         val dialog = DsmsFrameworkAlertBuilder(activity)
             .setCustomTitle(Dialogs.title(activity, activity.getString(R.string.attach_menu_record)))
             .setView(column)
             .create()
         dialogRef = dialog
         onAttach = {
-            stopRecording()
-            if (recorded) {
-                attached = true
-                dialog.dismiss()
-                onDone(outFile.absolutePath, mime, outFile.name)
-            } else {
+            stopRecording(true)
+            val file = outFile
+            val available = runCatching { maxBytes() }.getOrDefault(0)
+            if (!recorded || file == null) {
                 status.text = activity.getString(R.string.rec_nothing)
+            } else if (file.length() !in 1..available) {
+                status.text = activity.getString(R.string.voice_note_no_room)
+            } else {
+                try {
+                    onDone(file.absolutePath, mime, "Voice_${stamp}.$ext")
+                    attached = true
+                    dialog.dismiss()
+                } catch (_: Exception) {
+                    status.text = activity.getString(R.string.rec_failed)
+                }
             }
         }
         dialog.setOnDismissListener {
-            if (recording) stopRecording()
+            if (recording) stopRecording(false)
             abandonFocus()
             activity.application.unregisterActivityLifecycleCallbacks(lifecycle)
             // Cancel / Back after recording used to keep the file
-            if (!attached) runCatching { outFile.delete() }
+            if (!attached) runCatching { outFile?.delete() }
             handler.removeCallbacksAndMessages(null)
         }
         dialog.show()
+        activity.application.registerActivityLifecycleCallbacks(lifecycle)
         toggle.requestFocus()
     }
+
+    private fun formatClock(seconds: Int) = "%d:%02d".format(seconds / 60, seconds % 60)
+    private const val MAX_SECONDS = 180
 }

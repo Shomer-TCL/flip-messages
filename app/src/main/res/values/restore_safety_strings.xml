@@ -1,0 +1,6 @@
+<resources>
+    <string name="restore_archive_too_large">This backup is too large to restore on this device.</string>
+    <string name="restore_already_running">A restore is already running.</string>
+    <string name="restore_cancelled_rows">Restore stopped. %1$d messages added.</string>
+    <string name="restore_summary">Messages added: %1$d. Could not restore: %2$d. Scheduled messages kept without sending: %3$d.</string>
+</resources>

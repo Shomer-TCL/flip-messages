@@ -57,6 +57,7 @@ class App : Application(), ImageLoaderFactory {
         // set the app's light/dark mode before ANY screen is created
         try { com.shomer.messages.ui.ThemeUtils.applyNightMode(this) } catch (_: Exception) {}
         com.shomer.messages.util.Formatters.init(this)
+        com.shomer.messages.util.PhoneUtils.init(this)
         // soft keys work from the first start on the TCL Flip 2 (no setup)
         try { com.shomer.messages.util.SoftkeyAuto.applyIfNeeded(this) } catch (_: Exception) {}
         com.shomer.messages.data.Repo.get(this).backfillPartDims()

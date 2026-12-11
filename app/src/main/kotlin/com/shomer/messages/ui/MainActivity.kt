@@ -19,6 +19,7 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.shomer.messages.R
 import com.shomer.messages.data.ChangeBus
 import com.shomer.messages.data.ConversationEntity
@@ -40,7 +41,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
      *  coming back shows the newest chats; consumed by that one load. */
     private var scrollTopOnNextLoad = true
     private var restoreListState: android.os.Parcelable? = null
-    private var restoreFocusPosition = -1
+    private var restoreFocusedConversationId = RecyclerView.NO_ID
     /** Instead of "always back to the top" after a chat:
      *  the chat just left keeps the cursor. If it moved to the top (a
      *  message sent / arrived), the list goes to the top with it; if it
@@ -54,7 +55,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         super.onCreate(savedInstanceState)
         if (savedInstanceState != null) {
             restoreListState = savedInstanceState.getParcelable("chat_list_state")
-            restoreFocusPosition = savedInstanceState.getInt("chat_list_focus", -1)
+            restoreFocusedConversationId = savedInstanceState.getLong("chat_list_focused_id", RecyclerView.NO_ID)
             scrollTopOnNextLoad = false
         }
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -132,11 +133,14 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putParcelable("chat_list_state", binding.convoList.layoutManager?.onSaveInstanceState())
-        outState.putInt("chat_list_focus", binding.convoList.focusedChild?.let { binding.convoList.getChildAdapterPosition(it) } ?: -1)
+        val focusedId = binding.convoList.focusedChild
+            ?.let(binding.convoList::getChildViewHolder)?.itemId ?: RecyclerView.NO_ID
+        outState.putLong("chat_list_focused_id", focusedId)
         super.onSaveInstanceState(outState)
     }
 
     override fun onPause() {
+        scroller?.cancelPendingFocus()
         // Arrivals already displayed while foregrounded must not cause a later jump.
         val arrivals = getSharedPreferences("arrivals", MODE_PRIVATE)
         arrivals.edit().putLong("list_seen", arrivals.getLong("generation", 0L)).apply()
@@ -362,19 +366,20 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
             if (restored != null && !scrollTopOnNextLoad && list.isNotEmpty()) {
                 binding.convoList.layoutManager?.onRestoreInstanceState(restored)
                 restoreListState = null
-                val pos = restoreFocusPosition
-                if (pos in list.indices) binding.convoList.post { scroller?.focusPosition(pos) }
+                val pos = list.indexOfFirst { it.id == restoreFocusedConversationId }
+                restoreFocusedConversationId = RecyclerView.NO_ID
+                if (pos >= 0) scroller?.postFocusPosition(pos)
             } else if (followIdx >= 0 && !scrollTopOnNextLoad) {
                 val f = currentFocus
                 val listHasCursor = f == null || binding.convoList.hasFocus() || f === binding.convoList
                 if (followIdx == 0) {
                     // it is (now) the top chat: top of the list, cursor on it
                     binding.convoList.scrollToPosition(0)
-                    if (listHasCursor) binding.convoList.post { scroller?.focusPosition(0) }
+                    if (listHasCursor) scroller?.postFocusPosition(0)
                 } else if (listHasCursor && focusedPos != followIdx) {
                     // same place as before: nothing scrolls; only if the
                     // cursor drifted does it go back onto that chat
-                    binding.convoList.post { scroller?.focusPosition(followIdx) }
+                    scroller?.postFocusPosition(followIdx)
                 }
             } else if (list.isNotEmpty() && (scrollTopOnNextLoad || (wasAtTop && topChanged))) {
                 scrollTopOnNextLoad = false
@@ -383,7 +388,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
                 // nowhere): never pull focus out of the search box/header
                 val f = currentFocus
                 if (f == null || binding.convoList.hasFocus() || f === binding.convoList) {
-                    binding.convoList.post { scroller?.focusPosition(0) }
+                    scroller?.postFocusPosition(0)
                 }
             } else if (list.isNotEmpty()) {
                 scrollTopOnNextLoad = false
@@ -482,12 +487,11 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         // own emergency focus reassignment, which can fight our hand-off.
         binding.convoList.requestFocus()
         setHeaderFocusable(false)
-        binding.convoList.post {
-            if (!binding.convoList.hasFocus()) binding.convoList.requestFocus()
+        if (binding.convoList.hasFocus()) {
             val lm = binding.convoList.layoutManager as? LinearLayoutManager
             val first = lm?.findFirstCompletelyVisibleItemPosition()?.takeIf { it >= 0 }
                 ?: lm?.findFirstVisibleItemPosition()?.takeIf { it >= 0 } ?: 0
-            scroller?.focusPosition(first)
+            scroller?.postFocusPosition(first)
         }
     }
 
@@ -1011,6 +1015,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     // ============================== keys ==============================
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_BACK) scroller?.cancelPendingFocus()
         if (softkeys?.handleKey(event) == true) return true
         // the filter banner sits between the list and the header in the focus
         // chain: list-at-top + UP lands here first, UP again reaches the

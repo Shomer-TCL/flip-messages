@@ -6,6 +6,7 @@ import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
 import androidx.room.Fts4
+import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -120,8 +121,42 @@ data class MessageEntity(
     val elementsExtracted: Boolean = false,
     // reconciliation link to the system telephony provider
     val telephonyId: Long? = null,
-    val telephonyIsMms: Boolean = false
+    val telephonyIsMms: Boolean = false,
+    // An empty token means a queued outgoing row has not been handed to a transport.
+    @ColumnInfo(defaultValue = "''") val dispatchToken: String = "",
+    // Snapshot the selected broadcast/group semantics at enqueue, not at retry.
+    @ColumnInfo(defaultValue = "-1") val dispatchMode: Int = -1
 )
+
+@Entity(
+    tableName = "outgoing_dispatch",
+    primaryKeys = ["messageId", "target"],
+    foreignKeys = [ForeignKey(entity = MessageEntity::class, parentColumns = ["id"],
+        childColumns = ["messageId"], onDelete = ForeignKey.CASCADE)]
+)
+data class OutgoingDispatch(
+    val messageId: Long,
+    val target: String,
+    val token: String,
+    val isMms: Boolean,
+    val sent: String,
+    val delivered: String,
+    val providerId: Long? = null,
+    val providerDate: Long? = null,
+    val stagedFile: String? = null
+)
+
+@Dao
+interface OutgoingDispatchDao {
+    @Query("SELECT * FROM outgoing_dispatch WHERE messageId = :id")
+    suspend fun forMessage(id: Long): List<OutgoingDispatch>
+
+    @Query("SELECT * FROM outgoing_dispatch WHERE messageId = :id AND target = :target AND token = :token")
+    suspend fun find(id: Long, target: String, token: String): OutgoingDispatch?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun put(row: OutgoingDispatch)
+}
 
 @Entity(tableName = "parts", indices = [Index(value = ["messageId"])])
 data class PartEntity(
@@ -547,14 +582,31 @@ interface MessageDao {
     @Query("DELETE FROM messages WHERE telephonyId = :tId AND telephonyIsMms = :isMms AND id != :keepId")
     suspend fun deleteOthersByTelephony(tId: Long, isMms: Boolean, keepId: Long)
 
-    @Query(
-        """DELETE FROM messages WHERE convoId = :convoId AND isMine = :isMine
-           AND body = :body AND date BETWEEN :lo AND :hi AND id != :keepId
-           AND deletedAt IS NULL"""
-    )
-    suspend fun deleteTwins(
-        convoId: Long, isMine: Boolean, body: String, lo: Long, hi: Long, keepId: Long
-    )
+    @Query("""UPDATE messages SET dispatchToken = :token WHERE id = :id AND isMine = 1
+        AND deletedAt IS NULL AND status = 1 AND dispatchToken = ''""")
+    suspend fun claimDispatch(id: Long, token: String): Int
+
+    @Query("UPDATE messages SET subId = :subId WHERE id = :id AND dispatchToken = :token")
+    suspend fun setDispatchSubscription(id: Long, token: String, subId: Int): Int
+
+    @Query("""UPDATE messages SET status = 5 WHERE id = :id AND isMine = 1
+        AND deletedAt IS NULL AND status IN (1, 9) AND dispatchToken = ''""")
+    suspend fun cancelQueuedDispatch(id: Long): Int
+
+    @Query("""UPDATE messages SET status = 1, scheduledAt = NULL, date = :date,
+        address = :recipients, isMms = :mms WHERE id = :id AND status = 6
+        AND isMine = 1 AND deletedAt IS NULL AND scheduledAt <= :date""")
+    suspend fun claimScheduled(id: Long, date: Long, recipients: String, mms: Boolean): Int
+
+    @Query("DELETE FROM messages WHERE id = :id AND status = 6 AND isMine = 1")
+    suspend fun deleteScheduled(id: Long): Int
+
+    @Query("""UPDATE messages SET status = 1, dispatchToken = '', date = :date
+        WHERE id = :id AND isMine = 1 AND deletedAt IS NULL AND status = :expectedStatus""")
+    suspend fun claimRetry(id: Long, expectedStatus: Int, date: Long): Int
+
+    @Query("UPDATE messages SET status = 1 WHERE id = :id AND status = 9 AND dispatchToken = ''")
+    suspend fun finishCompression(id: Long): Int
 
     @Query("UPDATE messages SET date = :date WHERE id = :id")
     suspend fun setDate(id: Long, date: Long)
@@ -577,11 +629,11 @@ interface MessageDao {
 
     @Query(
         """SELECT m.id AS id, m.convoId AS convoId, m.body AS body, m.date AS date, m.isMine AS isMine
-           FROM messages m JOIN messages_fts f ON m.id = f.rowid
-           WHERE messages_fts MATCH :query AND m.deletedAt IS NULL AND m.blockedByKeyword = 0
+           FROM messages m JOIN messages_fts f ON m.id = f.rowid JOIN conversations c ON c.id = m.convoId
+           WHERE messages_fts MATCH :query AND m.deletedAt IS NULL AND m.blockedByKeyword = 0 AND c.hidden = :hidden
            ORDER BY m.date DESC LIMIT 100"""
     )
-    suspend fun search(query: String): List<SearchRow>
+    suspend fun search(query: String, hidden: Boolean = false): List<SearchRow>
 
     @Query("SELECT COUNT(*) FROM messages")
     suspend fun count(): Int
@@ -712,6 +764,25 @@ interface ContactNameDao {
 
 // ============================== Database ==============================
 
+val MIGRATION_8_9 = object : androidx.room.migration.Migration(8, 9) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        val fields = db.query("PRAGMA table_info(messages)").use { c ->
+            val name = c.getColumnIndexOrThrow("name")
+            buildSet { while (c.moveToNext()) add(c.getString(name)) }
+        }
+        if ("dispatchToken" !in fields) db.execSQL("ALTER TABLE messages ADD COLUMN dispatchToken TEXT NOT NULL DEFAULT ''")
+        if ("dispatchMode" !in fields) db.execSQL("ALTER TABLE messages ADD COLUMN dispatchMode INTEGER NOT NULL DEFAULT -1")
+        // No legacy in-flight send is known to be cancelable or safe to resubmit.
+        db.execSQL("UPDATE messages SET dispatchToken = 'legacy' WHERE status IN (1, 9) AND dispatchToken = ''")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS outgoing_dispatch (
+            messageId INTEGER NOT NULL, target TEXT NOT NULL, token TEXT NOT NULL,
+            isMms INTEGER NOT NULL, sent TEXT NOT NULL, delivered TEXT NOT NULL,
+            providerId INTEGER, providerDate INTEGER, stagedFile TEXT,
+            PRIMARY KEY(messageId, target),
+            FOREIGN KEY(messageId) REFERENCES messages(id) ON UPDATE NO ACTION ON DELETE CASCADE)""")
+    }
+}
+
 val MIGRATION_7_8 = object : androidx.room.migration.Migration(7, 8) {
     override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
         // idempotent per the MIGRATION_6_7 lesson below
@@ -783,14 +854,15 @@ val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
 @Database(
     entities = [
         ConversationEntity::class, MessageEntity::class, PartEntity::class,
-        ElementEntity::class, KeywordEntity::class, ContactNameEntity::class, MessageFts::class
+        ElementEntity::class, KeywordEntity::class, ContactNameEntity::class, MessageFts::class, OutgoingDispatch::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 abstract class AppDb : RoomDatabase() {
     abstract fun conversations(): ConversationDao
     abstract fun messages(): MessageDao
+    abstract fun dispatches(): OutgoingDispatchDao
     abstract fun parts(): PartDao
     abstract fun elements(): ElementDao
     abstract fun keywords(): KeywordDao
@@ -800,7 +872,7 @@ abstract class AppDb : RoomDatabase() {
         @Volatile private var instance: AppDb? = null
         fun get(context: Context): AppDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, AppDb::class.java, "dsms.db")
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
                 .fallbackToDestructiveMigration()
                 .addCallback(object : RoomDatabase.Callback() {
                     // the schema had no migration path and Room wiped the tables:

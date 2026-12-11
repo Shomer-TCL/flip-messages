@@ -114,7 +114,7 @@
 
     <application
         android:name=".App"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
@@ -140,9 +140,15 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
-        <!-- Required for the default-SMS-app role: handles sms:/mms: SENDTO/VIEW -->
         <activity
             android:name=".ui.ComposeActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- Public share and SMS role entry. The forwarding composer stays private. -->
+        <activity
+            android:name=".ui.ExternalComposeActivity"
+            android:theme="@android:style/Theme.NoDisplay"
             android:exported="true"
             android:directBootAware="true"
             android:windowSoftInputMode="adjustResize">
@@ -231,12 +237,12 @@
 
         <receiver
             android:name=".sms.MmsReceiver"
-            android:exported="true"
+            android:exported="false"
             android:taskAffinity="com.klinker.android.messaging.MMS_RECEIVED" />
 
         <receiver
             android:name=".sms.MmsSentReceiverImpl"
-            android:exported="true"
+            android:exported="false"
             android:taskAffinity="com.klinker.android.messaging.MMS_SENT" />
 
         <!-- 3) Respond-via-message (call screen quick responses) -->
@@ -257,6 +263,7 @@
 
         <!-- ==================== App receivers ==================== -->
 
+        <receiver android:name=".sms.MmsPushReceiver$DownloadResultReceiver" android:exported="false" />
         <receiver android:name=".sms.SmsSentStatusReceiver" android:exported="false" />
         <receiver android:name=".sms.SmsDeliveredStatusReceiver" android:exported="false" />
         <receiver android:name=".sms.ScheduledSendReceiver" android:exported="false" />
@@ -264,7 +271,7 @@
 
         <receiver
             android:name=".sms.BootReceiver"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />

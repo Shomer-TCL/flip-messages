@@ -1,6 +1,5 @@
 package com.klinker.android.send_message
 
-import android.app.Activity
 import android.app.PendingIntent
 import android.content.ContentResolver
 import android.content.Context
@@ -23,8 +22,6 @@ import com.google.android.mms.pdu_alt.SendReq
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import kotlin.math.abs
-import kotlin.random.Random
 
 /**
  * Our own MMS send-request builder over the system pathway.
@@ -47,9 +44,9 @@ object SystemMmsSender {
     /**
      * Builds, persists (outbox) and hands the MMS to the system for sending.
      * Returns the telephony row id of the persisted message.
-     * Throws on any failure — caller falls back to the engine path.
+     * Throws on failure; the caller records the result without silently sending again.
      */
-    fun send(
+    suspend fun send(
         context: Context,
         appMessageId: Long,
         text: String,
@@ -58,7 +55,10 @@ object SystemMmsSender {
         requestDeliveryReport: Boolean,
         requestReadReport: Boolean = false,
         groupMms: Boolean,
-        linkRow: (Long) -> Unit = {}
+        attemptToken: String,
+        target: String,
+        subscription: Int,
+        onPrepared: suspend (Long?, String) -> Boolean
     ): Long? {
         // ---- build the send request (address handling mirrors AOSP Bugle) ----
         val req = SendReq()
@@ -220,19 +220,24 @@ object SystemMmsSender {
         val persister = PduPersister.getPduPersister(context)
         val messageUri = persister.persist(
             req, Uri.parse("content://mms/outbox"), true, groupMms, null,
-            Settings.DEFAULT_SUBSCRIPTION_ID
+            subscription.takeIf { it >= 0 } ?: Settings.DEFAULT_SUBSCRIPTION_ID
         )
         val telephonyId = messageUri?.lastPathSegment?.toLongOrNull()
 
-        // Link our app row to this store row NOW, synchronously, before the
-        // system starts sending and before any content-observer pass can see an
-        // unlinked outgoing row (that race spawned the retry duplicate).
-        if (telephonyId != null) linkRow(telephonyId)
-
-        // ---- stage the composed bytes for the system to read ----
-        val fileName = "send." + abs(Random.nextLong()) + ".dat"
+        // Register the exact provider row and app-owned staged file before
+        // the callback can arrive. Never take either identifier from the result.
+        val fileName = "send." + java.util.UUID.randomUUID().toString() + ".dat"
         val sendFile = File(context.cacheDir, fileName)
-        FileOutputStream(sendFile).use { it.write(PduComposer(context, req).make()) }
+        try {
+            FileOutputStream(sendFile).use { it.write(PduComposer(context, req).make()) }
+        } catch (e: Exception) {
+            sendFile.delete()
+            throw e
+        }
+        if (!onPrepared(telephonyId, fileName)) {
+            sendFile.delete()
+            throw IllegalStateException("MMS send no longer queued")
+        }
         val contentUri = Uri.Builder()
             .authority(context.packageName + ".MmsFileProvider")
             .path(fileName)
@@ -259,17 +264,34 @@ object SystemMmsSender {
             context, com.shomer.messages.sms.MmsSentReceiverImpl::class.java
         ).apply {
             putExtra(com.shomer.messages.sms.Sender.EXTRA_MESSAGE_ID, appMessageId)
-            putExtra("content_uri", messageUri?.toString())
-            putExtra("file_path", sendFile.absolutePath)
+            putExtra(com.shomer.messages.sms.Sender.EXTRA_ATTEMPT, attemptToken)
+            putExtra(com.shomer.messages.sms.Sender.EXTRA_RECIPIENT, target)
+            data = Uri.Builder().scheme("dsms-callback").authority("mms")
+                .appendPath(attemptToken).appendPath(target.ifEmpty { "group" }).build()
         }
-        var flags = PendingIntent.FLAG_UPDATE_CURRENT
+        var flags = PendingIntent.FLAG_ONE_SHOT
         if (Build.VERSION.SDK_INT >= 31) flags = flags or PendingIntent.FLAG_MUTABLE
         val pi = PendingIntent.getBroadcast(
             context, appMessageId.toInt(), sentIntent, flags
         )
 
         @Suppress("DEPRECATION")
-        SmsManager.getDefault().sendMultimediaMessage(context, contentUri, null, overrides, pi)
+        try {
+            com.shomer.messages.sms.Sender.managerForOutgoing(context, subscription)
+                .sendMultimediaMessage(context, contentUri, null, overrides, pi)
+        } catch (e: Exception) {
+            sendFile.delete()
+            // Scope provider cleanup to the row we persisted and registered.
+            messageUri?.let { uri ->
+                runCatching {
+                    context.contentResolver.update(uri,
+                        android.content.ContentValues(1).apply {
+                            put(android.provider.Telephony.Mms.MESSAGE_BOX, 5)
+                        }, null, null)
+                }
+            }
+            throw e
+        }
         return telephonyId
     }
 

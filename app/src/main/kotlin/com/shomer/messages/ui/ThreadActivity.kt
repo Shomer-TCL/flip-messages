@@ -31,9 +31,15 @@ import com.shomer.messages.util.MessageReactions
 import com.shomer.messages.util.Perf
 import com.shomer.messages.util.PhoneUtils
 import com.shomer.messages.util.ReactionSettings
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import java.io.File
+import kotlin.coroutines.resume
 
 class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host {
 
@@ -75,15 +81,19 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private var hasMoreNewer = false
     private var loading = false
     private var composeMode = true
+    private var replySelection: Pair<Int, Int>? = null
     /** staged attachments: (path, mime, displayName) — sent together with the next Send */
     private val pendingAttachments = ArrayList<Triple<String, String, String>>()
-    /** HOLD OK/center in the reply box: record a voice note; release attaches it.
-     *  Off when the softkey bar is hidden — there the center key is the
-     *  tap-to-send escape hatch and must keep that job. */
+    private var submitting = false
+    private var stagingJob: kotlinx.coroutines.Job? = null
+    @Volatile private var draftEpoch = 0L
+    private val draftWriteLock = Mutex()
     private val holdToRecord = HoldToRecord(
         this,
-        { if (composeMode && !sendHintActive()) binding.composeInput else null },
-        { path, mime, name -> addAttachment(path, mime, name) }
+        fieldProvider = { binding.composeInput.takeIf { composeMode && !submitting && it.hasFocus() } },
+        onDone = { path, mime, name -> addRecordedAttachment(path, mime, name) },
+        onTap = { if (sendHintActive()) send() },
+        maxBytes = { VoiceRecordingBudget.available(this, pendingAttachments, binding.composeInput.text.toString()) }
     )
 
     private var selecting = false
@@ -208,6 +218,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         // only while he is typing in the box; hide it the moment focus leaves.
         if (!prefs.touchMode) binding.composeInput.showSoftInputOnFocus = false
         binding.composeInput.setOnFocusChangeListener { v, has ->
+            if (!has) holdToRecord.cancel()
             updateSendHint(); updateCharCounter()
             if (has) {
                 setCompact(false)
@@ -359,7 +370,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     override fun onPause() {
-        prefs.setDraft(convoId, binding.composeInput.text?.toString().orEmpty())
+        holdToRecord.cancel()
+        scroller?.cancelPendingFocus()
         // last look before leaving (BACK / Home / screen off)
         markRead()
         threadShown = false
@@ -742,26 +754,30 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     private fun saveDraft() {
         val text = binding.composeInput.text?.toString().orEmpty()
-        prefs.setDraftAttachments(convoId, DraftPrompt.encode(pendingAttachments))
-        // attachment-only draft still shows as "Draft: <name>" in the list
-        val listText = text.ifBlank { pendingAttachments.firstOrNull()?.third ?: "" }
-        lifecycleScope.launch {
-            repo.db.conversations().setDraft(convoId, listText)
+        val attachments = pendingAttachments.toList()
+        prefs.setDraft(convoId, text)
+        prefs.setDraftAttachments(convoId, DraftPrompt.encode(attachments))
+        val listText = text.ifBlank { attachments.firstOrNull()?.third.orEmpty() }
+        val epoch = ++draftEpoch
+        val threadId = convoId
+        repo.scope.launch {
+            draftWriteLock.withLock {
+                if (epoch == draftEpoch) repo.db.conversations().setDraft(threadId, listText)
+            }
         }
     }
 
     private fun hasUnsent() = !binding.composeInput.text.isNullOrBlank() || pendingAttachments.isNotEmpty()
 
     private fun discardDraft() {
+        if (submitting) return
         draftRunnable?.let { draftHandler.removeCallbacks(it) }
         binding.composeInput.setText("")
         clearAttachments(deleteFiles = true)
-        prefs.setDraft(convoId, ""); prefs.setDraftAttachments(convoId, "")
-        lifecycleScope.launch { repo.db.conversations().setDraft(convoId, "") }
+        saveDraft()
     }
 
     private fun saveDraftAndExit() {
-        prefs.setDraft(convoId, binding.composeInput.text?.toString().orEmpty())
         saveDraft(); goBack()
     }
 
@@ -833,6 +849,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     private fun goBack() {
+        scroller?.cancelPendingFocus()
         if (isTaskRoot) {
             startActivity(Intent(this, MainActivity::class.java))
         }
@@ -1185,36 +1202,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private fun sendHintActive(): Boolean =
         softkeys?.shouldShow() != true && binding.composeInput.hasFocus()
 
-    /** chars-over-segments counter in the corner of the compose box */
     private fun updateCharCounter() {
-        val len = binding.composeInput.text?.length ?: 0
-        // no SMS parts in the notes chat: nothing is sent
-        if (len == 0 || !binding.composeInput.hasFocus() || com.shomer.messages.data.NotesChat.isNotes(convo)) {
-            binding.charCounter.visibility = View.GONE
-            return
-        }
-        binding.charCounter.visibility = View.VISIBLE
-        binding.charCounter.text = if (pendingAttachments.isNotEmpty()) {
-            len.toString()
-        } else {
-            // real SMS parts. Plain (GSM) text: 160 in one part,
-            // 153 per part when split; any emoji / non-GSM letter (e.g.
-            // Hebrew) makes it UCS-2: 70 in one part, 67 per part when split.
-            // Shown as (used in this part/parts).
-            val text = binding.composeInput.text?.toString() ?: ""
-            val r = try { android.telephony.SmsMessage.calculateLength(text, false) }
-                catch (_: Exception) { null }
-            if (r == null || r.size < 4 || r[0] < 1) {
-                val segs = (len + 159) / 160
-                "(${len - 160 * (segs - 1)}/$segs)"
-            } else {
-                val segs = r[0]
-                val ucs2 = r[3] == android.telephony.SmsMessage.ENCODING_16BIT
-                val perPart = if (ucs2) { if (segs > 1) 67 else 70 } else { if (segs > 1) 153 else 160 }
-                val used = (perPart - r[2]).coerceIn(0, perPart)
-                "($used/$segs)"
-            }
-        }
+        binding.charCounter.visibility = View.GONE
     }
 
     private fun updateSendHint() {
@@ -1229,18 +1218,31 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     private fun enterComposeMode() {
+        scroller?.cancelPendingFocus()
+        val input = binding.composeInput
+        val length = input.text?.length ?: 0
+        val selection = replySelection ?: (input.selectionStart to input.selectionEnd)
+        replySelection = null
         composeMode = true
         setCompact(false)
-        binding.composeInput.maxLines = prefs.composeMaxLines
+        input.maxLines = prefs.composeMaxLines
         binding.moreIndicator.visibility = View.GONE
-        binding.composeInput.requestFocus()
-        binding.composeInput.setSelection(binding.composeInput.text?.length ?: 0)
+        input.requestFocus()
+        if (selection.first >= 0 && selection.second >= 0) {
+            input.setSelection(selection.first.coerceAtMost(length), selection.second.coerceAtMost(length))
+        } else {
+            input.setSelection(length)
+        }
         updateSoftkeys()
         updateSendHint()
     }
 
     private fun enterScrollMode(focusPos: Int = rows.size - 1) {
         if (rows.isEmpty()) return
+        if (composeMode) {
+            val input = binding.composeInput
+            replySelection = input.selectionStart to input.selectionEnd
+        }
         composeMode = false
         setCompact(true)
         binding.composeInput.maxLines = 1
@@ -1274,6 +1276,11 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 if (delta != 0) binding.msgList.scrollBy(0, delta)
             }
         }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) holdToRecord.cancel()
     }
 
     override fun onDestroy() {
@@ -1337,7 +1344,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             hasMoreNewer = oldest.size >= PAGE
             updateScrollExtent()
             binding.msgList.scrollToPosition(0)
-            binding.msgList.post { scroller?.focusPosition(0, false) }
+            scroller?.postFocusPosition(0, false)
             loading = false
         }
     }
@@ -1392,24 +1399,6 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     return true
                 }
             }
-        }
-
-        // D-pad center = Send when the compose box is focused and the softkey
-        // bar is off. This is the escape hatch for keyboards that repurpose the
-        // right D-pad as Space (Kyocera E4810), leaving the on-screen Send
-        // button unreachable by D-pad. ENTER is left alone so it still inserts
-        // newlines in the multi-line input.
-        if (event.action == KeyEvent.ACTION_DOWN &&
-            event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER &&
-            event.repeatCount == 0 && sendHintActive()
-        ) {
-            send()
-            return true
-        }
-        if (event.action == KeyEvent.ACTION_UP &&
-            event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER && sendHintActive()
-        ) {
-            return true
         }
 
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_UP &&
@@ -1524,58 +1513,99 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
         }
         val wrap = Dialogs.inputPanel(this, input, getString(R.string.cut_start_hint))
-        DsmsAlertBuilder(this)
-            .setTitle(R.string.cut_video_title)
-            .setMessage(getString(R.string.cut_video_msg, durMs / 1000, maxS))
-            .setView(wrap)
-            .setPositiveButton(R.string.cut_and_send) { _, _ ->
-                val start = (input.text?.toString()?.toLongOrNull() ?: 0L)
-                    .coerceIn(0L, ((durMs / 1000 - maxS).coerceAtLeast(0L)))
-                lifecycleScope.launch {
-                    val cut = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        vc.trim(this@ThreadActivity, java.io.File(path), start * 1000, maxS * 1000)
-                    }
-                    if (cut == null) {
-                        com.shomer.messages.ui.DsmsToast.makeText(this@ThreadActivity, R.string.cut_failed,
-                            Toast.LENGTH_LONG).show()
-                        return@launch
-                    }
-                    val swapped = attachments.map { a ->
-                        if (a.first == path) Triple(cut.absolutePath, "video/mp4",
-                            name.substringBeforeLast('.', name) + "_cut.mp4") else a
-                    }
-                    repo.sendAttachment(convoId, text, swapped)
+        val start = kotlinx.coroutines.suspendCancellableCoroutine<Long?> { continuation ->
+            val dialog = DsmsAlertBuilder(this)
+                .setTitle(R.string.cut_video_title)
+                .setMessage(getString(R.string.cut_video_msg, durMs / 1000, maxS))
+                .setView(wrap)
+                .setPositiveButton(R.string.cut_and_send) { _, _ ->
+                    val value = (input.text?.toString()?.toLongOrNull() ?: 0L)
+                        .coerceIn(0L, (durMs / 1000 - maxS).coerceAtLeast(0L))
+                    if (continuation.isActive) continuation.resume(value)
                 }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+            dialog.setOnDismissListener {
+                if (continuation.isActive) continuation.resume(null)
             }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-        return null
+        } ?: return null
+        val cut = withContext(NonCancellable + kotlinx.coroutines.Dispatchers.IO) {
+            val cache = vc.trim(this@ThreadActivity, File(path), start * 1000, maxS * 1000)
+                ?: return@withContext null
+            val dir = File(filesDir, "parts").apply { mkdirs() }
+            runCatching {
+                val durable = File.createTempFile("trimmed_", ".mp4", dir)
+                if (cache.renameTo(durable)) durable else {
+                    durable.delete()
+                    null
+                }
+            }.getOrNull().also { cache.delete() }
+        }
+        if (cut == null) {
+            DsmsToast.makeText(this, R.string.cut_failed, Toast.LENGTH_LONG).show()
+            return null
+        }
+        return attachments.map { a ->
+            if (a.first == path) Triple(cut.absolutePath, "video/mp4", name.substringBeforeLast('.', name) + "_cut.mp4") else a
+        }
     }
 
-    private fun send() {
-        val text = binding.composeInput.text?.toString()?.trim().orEmpty()
-        val attachments = pendingAttachments.toList()
-        if (text.isEmpty() && attachments.isEmpty()) return
-        // pasted text has been used: clear it from the clipboard now
-        com.shomer.messages.util.ClipboardGuard.clearIfStillPasted(applicationContext)
-        prefs.setDraft(convoId, "")
-        prefs.setDraftAttachments(convoId, "")
-        binding.composeInput.setText("")
-        clearAttachments(deleteFiles = false)
+    private fun send() = submitDraft(null)
+
+    private fun submitDraft(scheduleAt: Long?) {
+        if (submitting || convo == null) return
+        val text = binding.composeInput.text?.toString().orEmpty()
+        if (text.isBlank() && pendingAttachments.isEmpty() && stagingJob?.isActive != true) return
+        submitting = true
+        binding.composeInput.isEnabled = false
         lifecycleScope.launch {
-            repo.db.conversations().setDraft(convoId, "")
-            if (attachments.isNotEmpty() &&
-                com.shomer.messages.data.NotesChat.isNotes(convo)) {
-                // notes keep the text only (Repo says so); no video-cut prompt
-                repo.sendAttachment(convoId, text, attachments)
-            } else if (attachments.isNotEmpty()) {
-                val ready = offerVideoCutIfNeeded(text, attachments) ?: return@launch
-                repo.sendAttachment(convoId, text, ready)
-            } else {
-                repo.sendText(convoId, text)
+            var replacements = emptyList<Triple<String, String, String>>()
+            var ownershipTransferred = false
+            try {
+                stagingJob?.join()
+                val attachments = pendingAttachments.toList()
+                if (scheduleAt != null && (text.isBlank() || attachments.isNotEmpty())) {
+                    DsmsToast.makeText(this@ThreadActivity, R.string.schedule_needs_text, Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                val ready = if (attachments.isNotEmpty() && !com.shomer.messages.data.NotesChat.isNotes(convo)) {
+                    offerVideoCutIfNeeded(text, attachments) ?: return@launch
+                } else attachments
+                val original = attachments.mapTo(HashSet()) { it.first }
+                replacements = ready.filterNot { it.first in original }
+                val accepted = withContext(NonCancellable) {
+                    val id = when {
+                        scheduleAt != null -> repo.scheduleMessage(convoId, text, scheduleAt)
+                        ready.isNotEmpty() -> repo.sendAttachment(convoId, text, ready)
+                        text.isNotBlank() -> repo.sendText(convoId, text)
+                        else -> null
+                    }
+                    if (id != null) {
+                        ownershipTransferred = true
+                        com.shomer.messages.util.ClipboardGuard.clearIfStillPasted(applicationContext)
+                        if (binding.composeInput.text?.toString() == text) binding.composeInput.setText("")
+                        removeSubmitted(pendingAttachments, attachments)
+                        val transmitted = ready.mapTo(HashSet()) { it.first }
+                        attachments.filterNot { it.first in transmitted }.forEach {
+                            ComposeAttachments.ownedPart(this@ThreadActivity, it.first)?.delete()
+                        }
+                        updateAttachmentChip()
+                        saveDraft()
+                    }
+                    id != null
+                }
+                if (!accepted) DsmsToast.makeText(this@ThreadActivity, R.string.delivery_failed_plain, Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                DsmsToast.makeText(this@ThreadActivity, R.string.delivery_failed_plain, Toast.LENGTH_SHORT).show()
+            } finally {
+                if (!ownershipTransferred) replacements.forEach { ComposeAttachments.ownedPart(this@ThreadActivity, it.first)?.delete() }
+                submitting = false
+                binding.composeInput.isEnabled = true
+                if (threadShown) enterComposeMode()
             }
         }
-        enterComposeMode()
     }
 
     /** Puts text/attachments shared from another app into the compose box.
@@ -1596,7 +1626,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         if (paths.isNullOrEmpty()) return
         var skipped = 0
         paths.forEachIndexed { i, path ->
-            val f = File(path)
+            val f = ComposeAttachments.ownedPart(this, path) ?: run { skipped++; return@forEachIndexed }
             val mime = mimes?.getOrNull(i) ?: "application/octet-stream"
             val name = names?.getOrNull(i) ?: f.name
             if (!f.exists() || f.length() <= 0) { skipped++; return@forEachIndexed }
@@ -1610,10 +1640,20 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         ).show()
     }
 
+    private fun addRecordedAttachment(path: String, mime: String, name: String) {
+        if (com.shomer.messages.util.AttachLimits.fits(this, pendingAttachments, mime, File(path).length())) {
+            addAttachment(path, mime, name)
+        } else {
+            ComposeAttachments.ownedPart(this, path)?.delete()
+            DsmsToast.makeText(this, R.string.attachment_too_large, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun addAttachment(path: String, mime: String, name: String) {
         pendingAttachments.add(Triple(path, mime, name))
         updateAttachmentChip()
-        enterComposeMode()
+        saveDraft()
+        if (!submitting) enterComposeMode()
     }
 
     private fun updateAttachmentChip() {
@@ -1640,33 +1680,27 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     /** OK on the chip: list every staged file — pick one to remove, or remove all. */
     private fun manageAttachments() {
-        if (pendingAttachments.isEmpty()) return
-        val labels = pendingAttachments.map { it.third } + getString(R.string.remove_all)
+        if (submitting || pendingAttachments.isEmpty()) return
+        val snapshot = pendingAttachments.toList()
+        val labels = snapshot.map { it.third } + getString(R.string.remove_all)
         DsmsAlertBuilder(this)
-            .setTitle(getString(R.string.attached_n, pendingAttachments.size))
+            .setTitle(getString(R.string.attached_n, snapshot.size))
             .setItems(labels.toTypedArray()) { _, which ->
-                if (which < pendingAttachments.size) {
-                    val item = pendingAttachments[which]
-                    DsmsAlertBuilder(this)
-                        .setMessage(getString(R.string.remove_one_confirm, item.third))
-                        .setPositiveButton(R.string.remove) { _, _ ->
-                            runCatching { File(item.first).delete() }
-                            pendingAttachments.removeAt(which)
-                            updateAttachmentChip()
-                            enterComposeMode()
-                        }
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .show()
-                } else {
-                    clearAttachments(deleteFiles = true)
+                val item = snapshot.getOrNull(which)
+                fun remove(attachment: Triple<String, String, String>) {
+                    if (pendingAttachments.remove(attachment)) ComposeAttachments.ownedPart(this, attachment.first)?.delete()
+                    updateAttachmentChip()
+                    saveDraft()
                     enterComposeMode()
                 }
+                if (item == null) snapshot.forEach(::remove)
+                else showDraftAttachmentActions(this, item) { remove(item) }
             }
             .show()
     }
 
     private fun clearAttachments(deleteFiles: Boolean) {
-        if (deleteFiles) pendingAttachments.forEach { runCatching { File(it.first).delete() } }
+        if (deleteFiles) pendingAttachments.forEach { ComposeAttachments.ownedPart(this, it.first)?.delete() }
         pendingAttachments.clear()
         binding.attachmentRow.visibility = View.GONE
         binding.attachThumb.setImageDrawable(null)
@@ -1832,8 +1866,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             ).show()
             return
         }
-        com.shomer.messages.ui.AudioRecorderDialog.show(this) { path, mime, name ->
-            addAttachment(path, mime, name)
+        AudioRecorderDialog.show(this, maxBytes = { VoiceRecordingBudget.available(this, pendingAttachments, binding.composeInput.text.toString()) }) { path, mime, name ->
+            addRecordedAttachment(path, mime, name)
         }
     }
 
@@ -1976,53 +2010,16 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 }
                 return
             }
-            lifecycleScope.launch {
-                var skipped = 0
-                for (uri in uris) {
-                    if (pendingAttachments.size >= com.shomer.messages.util.AttachLimits.MAX_ITEMS) { skipped++; continue }
-                    try {
-                        val mime = contentResolver.getType(uri)
-                            ?: android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(
-                                uri.lastPathSegment.orEmpty().substringAfterLast('.', "").lowercase())
-                            ?: "application/octet-stream"
-                        val ext = com.shomer.messages.util.MimeExt.forMime(mime)
-                        // carry the source's display name (song title, photo
-                        // name) into our filename, ahead of the usual suffix
-                        val display = try {
-                            contentResolver.query(
-                                uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
-                                null, null, null
-                            )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-                        } catch (_: Exception) { null }
-                        val baseName = display?.substringBeforeLast('.')
-                            ?.replace(Regex("[^A-Za-z0-9 _-]"), "")?.trim()
-                            ?.replace(' ', '_')?.take(40)?.takeIf { it.isNotBlank() }
-                            ?.plus("_") ?: ""
-                        val dir = File(filesDir, "parts").apply { mkdirs() }
-                        val out = File(dir, "${baseName}out_${System.currentTimeMillis()}_${uris.indexOf(uri)}$ext")
-                        contentResolver.openInputStream(uri)?.use { input ->
-                            out.outputStream().use { output -> input.copyTo(output) }
-                        }
-                        if (out.exists() && out.length() > 0 &&
-                        !com.shomer.messages.util.AttachLimits.fits(this@ThreadActivity, pendingAttachments, mime, out.length())
-                    ) {
-                        // over the MMS limits (multi-select): drop it, tell the user below
-                        out.delete(); skipped++
-                    } else if (out.exists() && out.length() > 0) {
-                            // staged, not sent — goes out with the next Send press
-                            addAttachment(out.absolutePath, mime, out.name)
-                        }
-                    } catch (e: Exception) {
-                        com.shomer.messages.util.DiagLog.log(
-                            this@ThreadActivity, "attach",
-                            "stage failed: ${e.message} uri=$uri"
-                        )
-                    }
+            val previous = stagingJob
+            stagingJob = lifecycleScope.launch {
+                previous?.join()
+                var skipped = (uris.size - 64).coerceAtLeast(0)
+                for (uri in uris.take(64).distinct()) {
+                    val item = ComposeAttachments.stage(this@ThreadActivity, uri, pendingAttachments.toList())
+                    if (item == null) skipped++ else addAttachment(item.first, item.second, item.third)
                 }
-                if (skipped > 0) com.shomer.messages.ui.DsmsToast.makeText(
-                    this@ThreadActivity, getString(R.string.attach_skipped, skipped),
-                    android.widget.Toast.LENGTH_LONG
-                ).show()
+                if (skipped > 0) DsmsToast.makeText(
+                    this@ThreadActivity, getString(R.string.attach_skipped, skipped), Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -2369,8 +2366,14 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     com.shomer.messages.ui.DsmsToast.makeText(this, R.string.retry_on_service_armed, Toast.LENGTH_SHORT).show()
                 }
             }
-            MsgStatus.SENDING -> items += getString(R.string.cancel_sending) to {
-                lifecycleScope.launch { repo.cancelSending(m.id) }
+            MsgStatus.SENDING, MsgStatus.COMPRESSING -> if (m.dispatchToken.isEmpty()) {
+                items += getString(R.string.cancel_sending) to {
+                    lifecycleScope.launch {
+                        if (!repo.cancelSending(m.id)) {
+                            DsmsToast.makeText(this@ThreadActivity, R.string.send_already_started, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
             }
             MsgStatus.CANCELED -> items += getString(R.string.resend) to { lifecycleScope.launch { repo.retry(m.id) } }
             MsgStatus.SCHEDULED -> {
@@ -2943,18 +2946,17 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
 
     private fun scheduleSend() {
-        val text = binding.composeInput.text?.toString()?.trim().orEmpty()
-        if (text.isEmpty()) {
-            com.shomer.messages.ui.DsmsToast.makeText(this, R.string.schedule_needs_text, android.widget.Toast.LENGTH_SHORT).show()
+        if (submitting) return
+        val text = binding.composeInput.text?.toString().orEmpty()
+        if (text.isBlank()) {
+            DsmsToast.makeText(this, R.string.schedule_needs_text, Toast.LENGTH_SHORT).show()
             return
         }
-        com.shomer.messages.ui.ScheduleTimePicker.show(this) { at ->
-            binding.composeInput.setText("")
-            lifecycleScope.launch {
-                repo.db.conversations().setDraft(convoId, "")
-                repo.scheduleMessage(convoId, text, at)
-            }
+        if (pendingAttachments.isNotEmpty() || stagingJob?.isActive == true) {
+            DsmsToast.makeText(this, R.string.schedule_remove_attachments, Toast.LENGTH_SHORT).show()
+            return
         }
+        ScheduleTimePicker.show(this) { at -> submitDraft(at) }
     }
 
     private fun deleteThreadFlow(c: ConversationEntity) {

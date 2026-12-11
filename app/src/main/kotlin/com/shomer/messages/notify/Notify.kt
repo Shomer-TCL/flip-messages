@@ -205,6 +205,7 @@ object NotificationHelper {
             .setContentIntent(contentPi)
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .addAction(0, context.getString(R.string.action_mark_read), markReadPi)
             .addAction(run {
@@ -365,7 +366,7 @@ class ReplyReceiver : BroadcastReceiver() {
         val repo = Repo.get(context)
         repo.scope.launch {
             try {
-                repo.sendText(convoId, text)
+                if (repo.sendText(convoId, text) == null) return@launch
                 repo.db.messages().markThreadRead(convoId)
                 repo.refreshConversation(convoId)
                 NotificationHelper.cancel(context, convoId, refreshSingle = true)

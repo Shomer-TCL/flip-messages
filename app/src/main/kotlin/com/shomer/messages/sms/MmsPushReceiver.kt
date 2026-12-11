@@ -6,7 +6,6 @@ import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.database.DatabaseUtils
 import android.net.Uri
 import android.os.Build
@@ -26,8 +25,6 @@ import com.shomer.messages.util.MmsUserAgent
 import java.io.File
 import java.util.Collections
 import java.util.UUID
-import kotlin.math.abs
-import kotlin.random.Random
 
 /**
  * Incoming MMS, handled by us instead of the engine's PushReceiver.
@@ -294,7 +291,7 @@ class MmsPushReceiver : BroadcastReceiver() {
         context: Context, sm: SmsManager, location: String,
         transactionId: String, uri: Uri?, subId: Int
     ) {
-        val fileName = "download." + abs(Random.nextLong()) + ".dat"
+        val fileName = "download." + UUID.randomUUID() + ".dat"
         val downloadFile = File(context.cacheDir, fileName)
         val contentUri = Uri.Builder()
             .authority(context.packageName + ".MmsFileProvider")
@@ -302,30 +299,17 @@ class MmsPushReceiver : BroadcastReceiver() {
             .scheme(ContentResolver.SCHEME_CONTENT)
             .build()
 
-        val action = ACTION_PREFIX + UUID.randomUUID().toString()
-        val result = DownloadResultReceiver()
-        val filter = IntentFilter(action)
-        if (Build.VERSION.SDK_INT >= 33) {
-            context.applicationContext.registerReceiver(
-                result, filter, Context.RECEIVER_EXPORTED
-            )
-        } else {
-            context.applicationContext.registerReceiver(result, filter)
-        }
-
-        val done = Intent(action).apply {
+        val done = Intent(context, DownloadResultReceiver::class.java).apply {
+            action = ACTION_PREFIX + UUID.randomUUID().toString()
             putExtra(MmsReceivedReceiver.EXTRA_FILE_PATH, downloadFile.path)
             putExtra(MmsReceivedReceiver.EXTRA_LOCATION_URL, location)
             putExtra(MmsReceivedReceiver.EXTRA_TRANSACTION_ID, transactionId)
             putExtra(MmsReceivedReceiver.EXTRA_TRIGGER_PUSH, true)
             putExtra(MmsReceivedReceiver.EXTRA_URI, uri)
             putExtra(MmsReceivedReceiver.SUBSCRIPTION_ID, subId)
-            putExtra("nova_tr_id", transactionId)
         }
-        var flags = PendingIntent.FLAG_CANCEL_CURRENT
-        if (Build.VERSION.SDK_INT >= 31) flags = flags or PendingIntent.FLAG_IMMUTABLE
         val pi = PendingIntent.getBroadcast(
-            context, abs(Random.nextInt()), done, flags
+            context, 0, done, PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val overrides = Bundle()
@@ -345,13 +329,33 @@ class MmsPushReceiver : BroadcastReceiver() {
                     ?.let { "UA=$it" } ?: "none")
         )
         markDownloadInFlight(transactionId)
-        sm.downloadMultimediaMessage(context, location, contentUri, overrides, pi)
+        try {
+            sm.downloadMultimediaMessage(context, location, contentUri, overrides, pi)
+        } catch (e: Exception) {
+            inFlight.remove(transactionId)
+            pi.cancel()
+            downloadFile.delete()
+            DiagLog.log(context, "mms-push", "download could not start: ${e.javaClass.simpleName}")
+        }
     }
 
-    /** Hands the finished download to the existing receive pipeline. */
-    private class DownloadResultReceiver : BroadcastReceiver() {
+    /** An app-created immutable carrier PendingIntent is the only entry to this receiver. */
+    class DownloadResultReceiver : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            try { context.applicationContext.unregisterReceiver(this) } catch (_: Exception) {}
+            if (intent.action?.startsWith(ACTION_PREFIX) != true) return
+            val unlocked = Build.VERSION.SDK_INT < 24 ||
+                context.getSystemService(android.os.UserManager::class.java)?.isUserUnlocked != false
+            if (!unlocked) return
+            val transaction = intent.getStringExtra(MmsReceivedReceiver.EXTRA_TRANSACTION_ID) ?: return
+            val path = intent.getStringExtra(MmsReceivedReceiver.EXTRA_FILE_PATH) ?: return
+            val file = runCatching { File(path).canonicalFile }.getOrNull() ?: return
+            if (!file.name.matches(Regex("download\\.[0-9a-f-]{36}\\.dat")) ||
+                file.parentFile != context.cacheDir.canonicalFile) return
+            if (resultCode != android.app.Activity.RESULT_OK || !file.isFile || file.length() == 0L) {
+                inFlight.remove(transaction)
+                file.delete()
+                return
+            }
             // ENGINE PARITY: the parse-and-persist that follows runs after this
             // receiver returns; hold the CPU so it cannot stall half-done
             try {
@@ -359,22 +363,7 @@ class MmsPushReceiver : BroadcastReceiver() {
                 pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "nova:mms-download")
                     .acquire(60_000L)
             } catch (_: Exception) {}
-            val http = intent.getIntExtra(SmsManager.EXTRA_MMS_HTTP_STATUS, 0)
-            DiagLog.log(
-                context, "mms-push",
-                "download finished rc=$resultCode http=$http -> receive pipeline"
-            )
-            // the engine's onReceive (final, can't be overridden) does an
-            // unguarded Log.v(filePath); forwarding an intent without the
-            // file-path extra crashes the process ("println needs a message").
-            // A result with no file can't be persisted anyway — stop here.
-            if (intent.getStringExtra(MmsReceivedReceiver.EXTRA_FILE_PATH) == null) {
-                DiagLog.log(
-                    context, "mms-push",
-                    "download result without file path — not forwarded"
-                )
-                return
-            }
+            DiagLog.log(context, "mms-push", "download completed")
             val forwarded = Intent(intent).apply {
                 action = MmsReceivedReceiver.MMS_RECEIVED
                 setClass(context, MmsReceiver::class.java)
@@ -383,12 +372,11 @@ class MmsPushReceiver : BroadcastReceiver() {
             // confirm retrieval to the MMSC (M-NotifyResp.ind, STATUS_RETRIEVED).
             // Without this the sender's carrier may never generate their
             // delivery report — "your app doesn't answer delivery requests"
-            intent.getStringExtra("nova_tr_id")?.let { tr ->
-                sendRetrievedNotifyResp(context, tr)
-            }
+            sendRetrievedNotifyResp(context, transaction,
+                intent.getIntExtra(MmsReceivedReceiver.SUBSCRIPTION_ID, -1))
         }
 
-        private fun sendRetrievedNotifyResp(context: Context, trId: String) {
+        private fun sendRetrievedNotifyResp(context: Context, trId: String, subId: Int) {
             try {
                 val ind = com.google.android.mms.pdu_alt.NotifyRespInd(
                     18, /* MMS 1.2 */
@@ -407,7 +395,8 @@ class MmsPushReceiver : BroadcastReceiver() {
                     .path(f.name)
                     .scheme(android.content.ContentResolver.SCHEME_CONTENT)
                     .build()
-                SmsManager.getDefault().sendMultimediaMessage(context, uri, null, null, null)
+                com.shomer.messages.data.Repo.smsManagerFor(context, subId)
+                    .sendMultimediaMessage(context, uri, null, null, null)
                 DiagLog.log(
                     context, "mms-delivery",
                     "notify-resp (retrieved) sent tr_id=$trId"

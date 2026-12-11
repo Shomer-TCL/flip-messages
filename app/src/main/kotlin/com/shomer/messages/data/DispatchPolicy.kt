@@ -1,0 +1,46 @@
+package com.shomer.messages.data
+
+/** Persist one terminal result per part; duplicates and late results can't reverse it. */
+internal object DispatchPolicy {
+    private const val PENDING = '.'
+    private const val OK = 'Y'
+    private const val FAILED = 'N'
+
+    fun pending(count: Int) = PENDING.toString().repeat(count.coerceAtLeast(1))
+
+    fun part(previous: String, index: Int, ok: Boolean): String {
+        if (previous.getOrNull(index) != PENDING) return previous
+        return previous.replaceRange(index, index + 1, if (ok) OK.toString() else FAILED.toString())
+    }
+
+    fun deliveryPart(previous: String, index: Int, ok: Boolean): String {
+        // A non-success status report can be temporary. Leave it unchanged
+        // so a later definitive delivery report can advance it.
+        return if (ok) part(previous, index, true) else previous
+    }
+
+    fun dispatchStatus(sent: String, delivered: String): Int = when {
+        PENDING in sent -> MsgStatus.SENDING
+        FAILED in sent -> MsgStatus.FAILED
+        delivered.isNotEmpty() && delivered.all { it == OK } -> MsgStatus.DELIVERED
+        else -> MsgStatus.SENT
+    }
+
+    fun aggregate(statuses: Collection<Int>): Int = when {
+        statuses.isEmpty() || statuses.any { it == MsgStatus.SENDING } -> MsgStatus.SENDING
+        statuses.any { it == MsgStatus.FAILED } -> MsgStatus.FAILED
+        statuses.all { it == MsgStatus.READ_BY_RECIPIENT } -> MsgStatus.READ_BY_RECIPIENT
+        statuses.all { it == MsgStatus.READ_BY_RECIPIENT || it == MsgStatus.DELIVERED } -> MsgStatus.DELIVERED
+        else -> MsgStatus.SENT
+    }
+
+    fun legacyPhoneKey(address: String): String {
+        val raw = address.trim().lowercase(java.util.Locale.ROOT)
+        if ('@' in raw) return raw
+        val digits = raw.filter(Char::isDigit)
+        return digits.ifEmpty { raw }.takeLast(10)
+    }
+
+    fun wantsMms(addresses: List<String>, segments: Int, threshold: Int, groupMms: Boolean): Boolean =
+        groupMms || segments > threshold || addresses.any { '@' in it }
+}

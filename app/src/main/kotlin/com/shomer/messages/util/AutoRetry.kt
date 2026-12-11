@@ -25,22 +25,18 @@ object AutoRetry {
 
     fun add(context: Context, messageId: Long) {
         val p = Prefs.get(context)
-        p.autoRetryIds = p.autoRetryIds + messageId.toString()
-        DiagLog.log(context, "sms-send", "auto-retry armed for msg=$messageId")
-        // the bubble reads "Retrying…" while parked, not "Failed"
+        synchronized(this) { p.autoRetryIds = p.autoRetryIds + messageId.toString() }
         val repo = com.shomer.messages.data.Repo.get(context)
         repo.scope.launch(Dispatchers.IO) {
-            val m = repo.db.messages().byId(messageId)
-            if (m != null && m.status == com.shomer.messages.data.MsgStatus.FAILED) {
-                repo.db.messages().setStatus(
-                    messageId, com.shomer.messages.data.MsgStatus.RETRYING)
-                repo.refreshConversation(m.convoId)
-                com.shomer.messages.data.ChangeBus.ping()
+            if (!repo.armAutomaticRetry(messageId)) {
+                val m = repo.db.messages().byId(messageId)
+                if (m?.status != com.shomer.messages.data.MsgStatus.RETRYING) remove(context, messageId)
             }
+            register(context.applicationContext)
         }
-        register(context.applicationContext)
     }
 
+    @Synchronized
     private fun remove(context: Context, messageId: Long) {
         val p = Prefs.get(context)
         p.autoRetryIds = p.autoRetryIds - messageId.toString()
@@ -50,6 +46,16 @@ object AutoRetry {
     fun sweep(context: Context) {
         val ids = pending(context)
         if (ids.isEmpty()) { unregister(context); return }
+        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+        // Not being able to inspect service is not evidence it is in service.
+        // A known IN_SERVICE listener event can still trigger the sweep.
+        val inService = android.os.Build.VERSION.SDK_INT >= 26 && runCatching {
+            tm.serviceState?.state == ServiceState.STATE_IN_SERVICE
+        }.getOrDefault(false)
+        if (inService) sweepInService(context, ids)
+    }
+
+    private fun sweepInService(context: Context, ids: Set<Long>) {
         val repo = com.shomer.messages.data.Repo.get(context)
         repo.scope.launch(Dispatchers.IO) {
             for (id in ids) {
@@ -80,7 +86,7 @@ object AutoRetry {
             val l = object : PhoneStateListener() {
                 @Deprecated("Deprecated in Java")
                 override fun onServiceStateChanged(state: ServiceState?) {
-                    if (state?.state == ServiceState.STATE_IN_SERVICE) sweep(context)
+                    if (state?.state == ServiceState.STATE_IN_SERVICE) sweepInService(context, pending(context))
                 }
             }
             @Suppress("DEPRECATION")

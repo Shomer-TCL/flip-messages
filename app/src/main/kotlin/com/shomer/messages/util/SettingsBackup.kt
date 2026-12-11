@@ -216,17 +216,27 @@ object SettingsBackup {
      *  backup .zip that carries a settings.json inside. */
     fun readFromUri(context: Context, uri: Uri): Parsed? {
         val resolver = context.contentResolver
-        // peek at the first bytes: "PK" = zip
-        val isZip = resolver.openInputStream(uri)?.use { s ->
-            val b = ByteArray(2)
-            s.read(b) == 2 && b[0] == 'P'.code.toByte() && b[1] == 'K'.code.toByte()
-        } ?: throw java.io.FileNotFoundException(uri.toString())
-        return resolver.openInputStream(uri)?.use { raw ->
-            if (!isZip) return@use read(raw.buffered())
-            java.util.zip.ZipInputStream(raw.buffered()).use { zip ->
+        return resolver.openInputStream(uri)?.buffered()?.use { raw ->
+            raw.mark(2)
+            val isZip = raw.read() == 'P'.code && raw.read() == 'K'.code
+            raw.reset()
+            val budget = com.shomer.messages.data.RestoreBudget()
+            val settingsLimit = 512L * 1024
+            val buffer = ByteArray(8192)
+            if (!isZip) {
+                val input = budget.entry(raw, settingsLimit)
+                val parsed = read(input)
+                while (input.read(buffer) != -1) { }
+                return@use parsed
+            }
+            java.util.zip.ZipInputStream(raw).use archive@{ zip ->
                 var entry = zip.nextEntry
                 while (entry != null) {
-                    if (entry.name == ZIP_ENTRY) return@use read(zip)
+                    val target = entry.name == ZIP_ENTRY
+                    val input = budget.entry(zip, if (target) settingsLimit else 32L * 1024 * 1024)
+                    val parsed = if (target) read(input) else null
+                    while (input.read(buffer) != -1) { }
+                    if (target) return@archive parsed
                     zip.closeEntry()
                     entry = zip.nextEntry
                 }

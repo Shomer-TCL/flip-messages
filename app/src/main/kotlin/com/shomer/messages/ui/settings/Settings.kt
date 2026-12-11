@@ -1449,6 +1449,12 @@ class HiddenConversationsActivity : SimpleListActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding.list.adapter = adapter
+        binding.btnAction.visibility = View.VISIBLE
+        binding.btnAction.setText(R.string.menu_search)
+        binding.btnAction.setOnClickListener {
+            startActivity(Intent(this, com.shomer.messages.ui.SearchActivity::class.java)
+                .putExtra(com.shomer.messages.ui.SearchActivity.EXTRA_HIDDEN_ONLY, true))
+        }
     }
 
     override fun load() {
