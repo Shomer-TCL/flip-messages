@@ -62,3 +62,15 @@ were verified. Keep logs redacted; screenshots should use synthetic data.
   Compose with the first staged. Verify one copy of each and that edited text is
   preserved. During a long contact list jump, change the query, press Back, or
   leave the window; no delayed focus jump should pull focus away.
+
+### Storage settings
+
+- Have a received MMS with an attachment, a draft with a photo or voice note,
+  an outgoing attachment and a scheduled or failed send. Run Clear MMS cache.
+  Reopen the received photo from the thread and full-screen viewer, then reopen
+  the draft. Only the verified local copy of the received attachment can be
+  cleared; no carrier connection should be needed to restore it.
+- Set Keep per chat to a small number and test both Apply now and ordinary
+  arrival of new messages. Locked and unresolved sends must remain available,
+  including scheduled, failed, canceled, and unconfirmed rows. The history
+  limit only counts received and successfully sent messages.

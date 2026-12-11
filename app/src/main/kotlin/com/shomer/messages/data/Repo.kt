@@ -202,23 +202,36 @@ class Repo private constructor(private val context: Context) {
         if (allowTrim) maybeTrimConversation(convoId)
     }
 
-    /** If auto-delete is on and this conversation is over the keep limit, drop
-     *  its oldest unlocked messages. Cheap: only runs when the setting is on. */
     private suspend fun maybeTrimConversation(convoId: Long) {
         val prefs = Prefs.get(context)
-        if (!prefs.autoDeleteOld) return
-        // notes are the user's own; "keep only the last N messages" never trims them
-        if (NotesChat.isNotes(db.conversations().byId(convoId))) return
-        val keep = prefs.autoDeleteKeep
-        val victims = db.messages().messagesBeyondKeep(convoId, keep)
-        if (victims.isEmpty()) return
-        for (m in victims) {
-            db.parts().byMessage(m.id).forEach { runCatching { File(it.filePath).delete() } }
-            db.parts().deleteByMessage(m.id)
-            db.elements().deleteByMessage(m.id)
-            deleteFromTelephony(m)
-            db.messages().hardDelete(m.id)
+        if (!prefs.autoDeleteOld || NotesChat.isNotes(db.conversations().byId(convoId))) return
+        if (trimCompletedHistory(convoId, prefs.autoDeleteKeep)) {
+            refreshConversation(convoId, allowTrim = false)
         }
+    }
+
+    private suspend fun trimCompletedHistory(convoId: Long, keep: Int): Boolean {
+        if (keep < 1) return false
+        var changed = false
+        for (m in db.messages().messagesBeyondKeep(convoId, keep)) {
+            val parts = db.withTransaction {
+                // A user can lock a row while an older victim snapshot is in
+                // flight. Recheck before touching its files or provider copy.
+                val current = db.messages().retentionVictim(m.id) ?: return@withTransaction null
+                if (current.convoId != convoId) return@withTransaction null
+                val owned = db.parts().byMessage(current.id)
+                deleteFromTelephony(current)
+                db.parts().deleteByMessage(current.id)
+                db.elements().deleteByMessage(current.id)
+                db.messages().hardDelete(current.id)
+                owned
+            } ?: continue
+            changed = true
+            for (part in parts) {
+                if (db.parts().countByPath(part.filePath) == 0) runCatching { File(part.filePath).delete() }
+            }
+        }
+        return changed
     }
 
     private fun senderNameOf(m: MessageEntity, convo: ConversationEntity?): String {
@@ -2049,43 +2062,102 @@ class Repo private constructor(private val context: Context) {
         } catch (_: Exception) {}
     }
 
-    /** Delete downloaded MMS media files from app storage. Messages and their
-     *  part rows are kept; the file re-downloads from the carrier when the
-     *  message is next opened. Frees space without losing any conversation. */
-    suspend fun clearMmsCache() {
-        try {
-            // downloaded MMS files only — notes' attachments (parts/notes/)
-            // can't be downloaded again, so they are never cleared here
-            File(context.filesDir, "parts").listFiles()?.forEach { f ->
-                if (f.isFile) runCatching { f.delete() }
+    private suspend fun redeemableMmsPart(part: PartEntity): Pair<File, Uri>? {
+        val parent = db.messages().byId(part.messageId) ?: return null
+        val mms = parent.telephonyId?.takeIf { it > 0 } ?: return null
+        if (parent.isMine || !parent.isMms || !parent.telephonyIsMms || parent.deletedAt != null) return null
+        val file = File(part.filePath)
+        val partId = IncomingMmsCache.providerPartId(file.name, parent.id) ?: return null
+        val root = File(context.filesDir, "parts").canonicalFile
+        if (file.absoluteFile.parentFile?.canonicalFile != root ||
+            file.canonicalFile != File(root, file.name)
+        ) return null
+        val provider = context.contentResolver
+        val exact = android.content.ContentUris.withAppendedId(Telephony.Mms.CONTENT_URI, mms)
+        val inbox = provider.query(exact, arrayOf(Telephony.Mms.MESSAGE_BOX, Telephony.Mms.MESSAGE_TYPE),
+            null, null, null)?.use {
+            it.moveToFirst() && it.getInt(0) == Telephony.Mms.MESSAGE_BOX_INBOX &&
+                it.getInt(1) == com.google.android.mms.pdu_alt.PduHeaders.MESSAGE_TYPE_RETRIEVE_CONF
+        } == true
+        if (!inbox) return null
+        val source = Uri.parse("content://mms/part/$partId")
+        val belongs = provider.query(source, arrayOf("mid"), null, null, null)
+            ?.use { it.moveToFirst() && it.getLong(0) == mms } == true
+        return if (belongs) file to source else null
+    }
+
+    /** Only evict exact copies which can be rebuilt from the device's MMS store.
+     * Leave composition, outgoing, saved, imported and working files alone. */
+    suspend fun clearMmsCache() = withContext(Dispatchers.IO) {
+        var after = 0L
+        while (true) {
+            val batch = db.parts().incomingCachePage(after)
+            if (batch.isEmpty()) break
+            for (part in batch) {
+                after = part.id
+                mmsIngestMutex.withLock {
+                    try {
+                        val (file, source) = redeemableMmsPart(part) ?: return@withLock
+                        if (!file.isFile || file.length() != part.size ||
+                            part.size !in 1..IncomingMmsCache.MAX_BYTES ||
+                            db.parts().countByPath(part.filePath) != 1
+                        ) return@withLock
+                        val identical = context.contentResolver.openInputStream(source)?.use { native ->
+                            file.inputStream().use { local ->
+                                IncomingMmsCache.sameBytes(local, native, part.size)
+                            }
+                        } == true
+                        if (identical) file.delete()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Unreadable provider or ambiguous ownership: keep the file.
+                    }
+                }
             }
-        } catch (_: Exception) {}
-        // also the transient download scratch files
-        try {
-            context.cacheDir.listFiles()?.forEach { f ->
-                if (f.name.startsWith("download.")) runCatching { f.delete() }
-            }
-        } catch (_: Exception) {}
+        }
         ChangeBus.ping()
     }
 
-    /** Auto-delete: keep only the newest `keep` messages per conversation,
-     *  removing older unlocked ones (and their telephony rows, so they can't
-     *  resurrect). Locked messages are always kept and don't count. */
-    suspend fun enforceAutoDelete(keep: Int) {
-        if (keep < 1) return
+    /** Recreate a missing cache file on demand, from the same local provider
+     * row and part, without placing a network request or changing its DB key. */
+    suspend fun restoreIncomingMmsCopies(parts: List<PartEntity>): Boolean = withContext(Dispatchers.IO) {
+        var restored = false
+        for (part in parts) {
+            if (part.size !in 1..IncomingMmsCache.MAX_BYTES ||
+                IncomingMmsCache.providerPartId(File(part.filePath).name, part.messageId) == null ||
+                File(part.filePath).exists()
+            ) continue
+            mmsIngestMutex.withLock {
+                var pending: File? = null
+                try {
+                    val (file, source) = redeemableMmsPart(part) ?: return@withLock
+                    if (file.exists() || db.parts().countByPath(part.filePath) != 1) return@withLock
+                    val temp = File.createTempFile(".mms-copy-", ".pending", file.parentFile)
+                    pending = temp
+                    val copied = context.contentResolver.openInputStream(source)?.use { input ->
+                        temp.outputStream().use { output ->
+                            IncomingMmsCache.copyExact(input, output, part.size)
+                        }
+                    } == true
+                    if (copied && !file.exists() && temp.renameTo(file)) restored = true
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // The provider no longer has a complete copy.
+                } finally {
+                    pending?.delete()
+                }
+            }
+        }
+        restored
+    }
+
+    suspend fun enforceAutoDelete(keep: Int) = withContext(Dispatchers.IO) {
+        if (keep < 1) return@withContext
         for (c in db.conversations().visible()) {
             if (NotesChat.isNotes(c)) continue
-            val victims = db.messages().messagesBeyondKeep(c.id, keep)
-            if (victims.isEmpty()) continue
-            for (m in victims) {
-                db.parts().byMessage(m.id).forEach { runCatching { File(it.filePath).delete() } }
-                db.parts().deleteByMessage(m.id)
-                db.elements().deleteByMessage(m.id)
-                deleteFromTelephony(m)
-                db.messages().hardDelete(m.id)
-            }
-            refreshConversation(c.id)
+            if (trimCompletedHistory(c.id, keep)) refreshConversation(c.id, allowTrim = false)
         }
         ChangeBus.ping()
     }

@@ -428,10 +428,10 @@
     <string name="pref_group_colors_summary">Give each sender in a group a distinct bubble color</string>
     <string name="pref_thumb_size">Picture/video thumbnail size</string>
     <string name="pref_thumb_size_summary">How large image and video previews appear in conversations</string>
-    <string name="auto_delete_warning">This will keep only the most recent messages in each conversation and permanently delete older ones as new messages arrive. Locked messages are kept. This cannot be undone. Turn on?</string>
+    <string name="auto_delete_warning">This will keep only the most recent messages in each conversation and permanently delete older ones as new messages arrive. Locked messages and sends that haven’t finished are kept. This cannot be undone. Turn on?</string>
     <string name="auto_delete_count_title">Messages to keep per chat</string>
-    <string name="auto_delete_apply_warning">Apply now? Conversations longer than %1$d messages will have their oldest messages permanently deleted.</string>
-    <string name="clear_cache_warning">Remove all downloaded MMS media files from the cache? Your messages stay; media will re-download when you open those messages. Continue?</string>
+    <string name="auto_delete_apply_warning">Apply now? Only completed message history counts toward the limit of %1$d messages per chat. Locked messages and sends that haven’t finished are kept.</string>
+    <string name="clear_cache_warning">Clear temporary copies of received MMS attachments? Your messages, drafts and outgoing attachments stay. The phone can load the cleared copies again from its message storage.</string>
     <string name="clear_cache_done">MMS cache cleared</string>
     <string name="notif_status">Notification status</string>
     <string name="about_open_repo">Project page</string>

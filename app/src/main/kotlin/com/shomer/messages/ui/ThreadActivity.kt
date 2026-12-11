@@ -783,6 +783,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
         val ids = messages.map { it.id }
         val parts = if (ids.isEmpty()) emptyList() else repo.db.parts().byMessages(ids)
+        if (parts.isNotEmpty()) repo.restoreIncomingMmsCopies(parts)
         val elements = if (ids.isEmpty()) emptyList() else repo.db.elements().byMessages(ids)
         val partsBy = parts.groupBy { it.messageId }
         val elsBy = elements.groupBy { it.messageId }

@@ -578,6 +578,11 @@ class MediaViewerActivity : BaseActivity() {
 
         override fun onBindViewHolder(holder: VH, position: Int) {
             val p = parts[position]
+            if (!File(p.filePath).isFile) lifecycleScope.launch {
+                if (repo.restoreIncomingMmsCopies(listOf(p)) &&
+                    holder.bindingAdapterPosition == position && parts.getOrNull(position)?.id == p.id
+                ) onBindViewHolder(holder, position)
+            }
             val img = holder.b.pageImage as ZoomImageView
             img.onChanged = null
             img.tag = null

@@ -37,6 +37,9 @@ object MsgStatus {
     const val SEND_INTERRUPTED = 12
 }
 
+private const val RETENTION_HISTORY = "deletedAt IS NULL AND locked = 0 AND (isMine = 0 OR status IN (" +
+    MsgStatus.SENT + ", " + MsgStatus.DELIVERED + ", " + MsgStatus.READ_BY_RECIPIENT + "))"
+
 object GroupMode {
     const val BROADCAST = 0
     const val GROUP_MMS = 1
@@ -497,12 +500,15 @@ interface MessageDao {
     @Query("SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND blockedByKeyword = 0")
     suspend fun countInConvo(convoId: Long): Int
 
-    // oldest unlocked live messages in a conversation beyond the newest `keep`,
-    // for auto-delete. Locked messages are never returned.
-    @Query("""SELECT * FROM messages WHERE convoId = :convoId AND deletedAt IS NULL
-              AND locked = 0
-              ORDER BY date DESC LIMIT -1 OFFSET :keep""")
+    // Only received and successfully sent history counts toward this limit.
+    // Failed, canceled, scheduled and unresolved outbound rows stay actionable.
+    @Query("""SELECT * FROM messages WHERE convoId = :convoId AND """ + RETENTION_HISTORY +
+        " ORDER BY date DESC, id DESC LIMIT -1 OFFSET :keep")
     suspend fun messagesBeyondKeep(convoId: Long, keep: Int): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE id = :id AND " + RETENTION_HISTORY)
+    suspend fun retentionVictim(id: Long): MessageEntity?
+
 
     @Query(
         """SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL
@@ -710,6 +716,12 @@ interface PartDao {
 
     @Query("SELECT * FROM parts")
     suspend fun allParts(): List<PartEntity>
+
+    @Query("""SELECT p.* FROM parts p JOIN messages m ON m.id = p.messageId
+        WHERE p.id > :after AND m.isMine = 0 AND m.isMms = 1 AND m.telephonyIsMms = 1
+        AND m.telephonyId IS NOT NULL AND m.deletedAt IS NULL
+        ORDER BY p.id LIMIT 64""")
+    suspend fun incomingCachePage(after: Long): List<PartEntity>
 
     // backup paging; parts belong to MMS messages only
     @Query("SELECT * FROM parts WHERE id > :afterId ORDER BY id ASC LIMIT :limit")
