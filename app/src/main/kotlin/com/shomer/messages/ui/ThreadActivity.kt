@@ -90,7 +90,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private val pendingAttachments = ArrayList<Triple<String, String, String>>()
     private var submitting = false
     private var stagingJob: kotlinx.coroutines.Job? = null
-    private var draftGeneration = 0L
+    private var draftGeneration: Long? = null
     private val holdToRecord = HoldToRecord(
         this,
         fieldProvider = { binding.composeInput.takeIf { composeMode && !submitting && it.hasFocus() } },
@@ -254,10 +254,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         })
         val stored = prefs.storedDraft(convoId)
         draftGeneration = stored.generation
-        if (binding.composeInput.text.isNullOrBlank() && stored.text.isNotBlank()) {
-            binding.composeInput.setText(stored.text)
-            binding.composeInput.setSelection(stored.start, stored.end)
-        }
+        // Room's draft column is a list preview (it can contain an attachment name).
+        // The per-thread snapshot is the only source of editor text and selection.
+        if (stored.text.isNotEmpty()) binding.composeInput.setText(stored.text)
+        binding.composeInput.setSelection(stored.start, stored.end)
         if (pendingAttachments.isEmpty()) {
             DraftPrompt.decode(stored.attachments).forEach { pendingAttachments.add(it) }
             if (pendingAttachments.isNotEmpty()) updateAttachmentChip()
@@ -286,8 +286,6 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             )
             binding.msgList.adapter = adapter
             applyChatBackground()
-            binding.composeInput.setText(c.draft)
-            if (c.draft.isNotBlank()) binding.composeInput.setSelection(c.draft.length)
             // shared/forwarded content means the user wants to send: open at the box
             val hadShared = intent.hasExtra(EXTRA_SHARED_TEXT) || intent.hasExtra(EXTRA_SHARED_PATHS)
             applySharedContent()
@@ -776,11 +774,17 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         binding.msgList.postDelayed(markReadSoon, 150)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        saveDraft()
+        super.onSaveInstanceState(outState)
+    }
+
     private fun saveDraft() {
+        val generation = draftGeneration ?: return
         val input = binding.composeInput
         val text = input.text?.toString().orEmpty()
         val threadId = convoId
-        if (!prefs.saveDraftSnapshot(threadId, draftGeneration, text, DraftPrompt.encode(pendingAttachments.toList()),
+        if (!prefs.saveDraftSnapshot(threadId, generation, text, DraftPrompt.encode(pendingAttachments.toList()),
                 input.selectionStart, input.selectionEnd)) return
         repo.scope.launch { repo.refreshDraftPreview(threadId) }
     }
@@ -1374,6 +1378,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     override fun onDestroy() {
+        draftRunnable?.let(draftHandler::removeCallbacks)
         holdToRecord.cancel()
         super.onDestroy()
     }

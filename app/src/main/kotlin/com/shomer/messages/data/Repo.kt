@@ -543,6 +543,9 @@ class Repo private constructor(private val context: Context) {
     suspend fun ownNumbersForRestore(): Set<String> =
         withContext(Dispatchers.IO) { ownNumbers }
 
+    internal suspend fun verifiedOwnNumbersForRestore(): Set<String> =
+        withContext(Dispatchers.IO) { simOwnNumbers }
+
     /** Cheap synchronous copy for display filtering (prefs + cached SIM set). */
     fun ownNumbersForDisplay(): Set<String> = ownNumbers
 

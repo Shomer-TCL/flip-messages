@@ -59,10 +59,6 @@ object BackupHelper {
         BACKUP("nova-backup-", ".zip"), SETTINGS("nova-settings-", ".json")
     }
 
-    private data class RestoreMmsKey(
-        val date: Long, val box: Int, val address: String, val body: String, val parts: List<String>
-    )
-
     private data class RestorePart(
         val oldMessageId: Long, val mime: String, val name: String,
         val storedName: String, val size: Long
@@ -881,28 +877,16 @@ object BackupHelper {
             }
             val smsSeen = readSmsKeys(candidates)
             candidates.clear()
-            // MMS remains a count-based comparison because the provider only
-            // stores seconds. Count real messages with a part so an incomplete
-            // prior write does not hide the backup row; do not delete old rows.
-            val mmsSystemCount = HashMap<Long, Int>()
-            if (messages.any { it.entity.isMms }) {
-                val partMids = HashSet<Long>()
-                (resolver.query(Uri.parse("content://mms/part"), arrayOf("mid"), null, null, null)
-                    ?: throw RestoreStoreUnavailable()).use { c ->
-                    while (c.moveToNext()) partMids.add(c.getLong(0))
-                }
-                (resolver.query(Telephony.Mms.CONTENT_URI,
-                    arrayOf(Telephony.Mms.DATE, Telephony.Mms.MESSAGE_BOX, Telephony.Mms._ID),
-                    null, null, null) ?: throw RestoreStoreUnavailable()).use { c ->
-                    while (c.moveToNext()) {
-                        if (c.getLong(2) !in partMids) continue
-                        val key = c.getLong(0) * 10 + c.getInt(1)
-                        mmsSystemCount[key] = (mmsSystemCount[key] ?: 0) + 1
-                    }
-                }
-            }
-            val mmsSystemUsed = HashMap<Long, Int>()
-            val mmsBackupSeen = HashSet<RestoreMmsKey>()
+            // Date and direction only narrow the candidates. Unreadable or
+            // incomplete phone rows never count as copies of a backup message.
+            val mmsSlots = messages.asSequence().map { it.entity }.filter {
+                it.isMms && it.deletedAt == null && !RestoreSchedulePolicy.keepsLocal(it.status, it.scheduledAt)
+            }.map { MmsRestoreMatcher.Slot(it.date / 1000, it.isMine) }.toSet()
+            // Guessed/learned numbers remain compatible with the legacy writer,
+            // but are never enough evidence to erase a recipient from a match.
+            val verifiedOwn = if (mmsSlots.isEmpty()) emptySet() else repo.verifiedOwnNumbersForRestore()
+            val existingMms = NativeMmsRestoreIndex(context, verifiedOwn, mmsSlots) { if (cancelled()) throw Cancelled() }
+            val seenArchiveMms = HashSet<Long>()
 
             val threadIdCache = HashMap<String, Long>()
             fun threadIdFor(addrs: Collection<String>): Long {
@@ -1052,16 +1036,25 @@ object BackupHelper {
                             firstRow = false
                         }
                     } else {
-                        val box = if (e.isMine) Telephony.Mms.MESSAGE_BOX_SENT
-                            else Telephony.Mms.MESSAGE_BOX_INBOX
-                        val exactKey = RestoreMmsKey(e.date, box, e.address, e.body, msgParts.map { it.storedName })
-                        if (!mmsBackupSeen.add(exactKey)) continue      // repeated inside the backup
-                        val dupKey = (e.date / 1000) * 10 + box
-                        val have = mmsSystemCount[dupKey] ?: 0
-                        val used = mmsSystemUsed[dupKey] ?: 0
-                        if (used < have) {                               // already on the phone
-                            mmsSystemUsed[dupKey] = used + 1
-                            continue
+                        if (!seenArchiveMms.add(m.oldId)) continue
+                        val slot = MmsRestoreMatcher.Slot(e.date / 1000, e.isMine)
+                        if (existingMms.mayHave(slot)) {
+                            val people = MmsRestoreMatcher.people(e.isMine, listOf(e.address),
+                                restoreMmsParticipants(e, convoAddrs), verifiedOwn, PhoneUtils::normalize)
+                            if (people != null) {
+                                val binary = msgParts.map { p ->
+                                    val file = File(stage, File(p.storedName).name)
+                                    if (!file.isFile) null else file.inputStream().use { input ->
+                                        MmsRestoreMatcher.digestPart(input, p.mime, RESTORE_PART_BYTES,
+                                            p.size.takeIf { it > 0 }) { if (cancelled()) throw Cancelled() }
+                                    }
+                                }
+                                if (binary.none { it == null }) {
+                                    val body = e.body.takeUnless { it == placeholderBody }.orEmpty()
+                                    val candidate = MmsRestoreMatcher.content(people, body, binary.filterNotNull())
+                                    if (candidate != null && existingMms.take(slot, candidate) != null) continue
+                                }
+                            }
                         }
                         requireDefaultSmsRole()
                         val sysId = insertSystemMms(context, e, convoAddrs, msgParts, stage, own,
@@ -1077,6 +1070,8 @@ object BackupHelper {
                         ))
                     }
                 } catch (e: RestoreRoleLost) {
+                    throw e
+                } catch (e: Cancelled) {
                     throw e
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
@@ -1279,6 +1274,8 @@ object BackupHelper {
             restoreRoleRequired(context)
         } catch (_: RestoreStoreUnavailable) {
             Outcome(false, context.getString(com.shomer.messages.R.string.restore_store_unavailable))
+        } catch (_: NativeMmsRestoreIndex.StoreUnavailable) {
+            Outcome(false, context.getString(com.shomer.messages.R.string.restore_store_unavailable))
         } catch (_: Cancelled) {
             Outcome(true, context.getString(com.shomer.messages.R.string.restore_cancelled_rows,
                 insertedSms + insertedMms), cancelled = true)
@@ -1294,6 +1291,10 @@ object BackupHelper {
             tempDir?.let { runCatching { it.deleteRecursively() } }
         }
     }
+
+    private fun restoreMmsParticipants(e: MessageEntity, convoAddrs: List<String>): List<String> =
+        if (e.isMine) e.address.split("|").filter { it.isNotBlank() }.ifEmpty { convoAddrs }
+        else convoAddrs.ifEmpty { listOf(e.address) }
 
     /** Insert an MMS (pdu + addr rows + parts) into the system store.
      *  The addr rows are written the way our importer expects, so re-import
@@ -1311,11 +1312,8 @@ object BackupHelper {
         val resolver = context.contentResolver
         val dateSec = e.date / 1000
 
-        val participants = if (e.isMine)
-            e.address.split("|").filter { it.isNotBlank() }.ifEmpty { convoAddrs }
-        else convoAddrs.ifEmpty { listOf(e.address) }
-        val threadAddrs = participants.filter { PhoneUtils.normalize(it) !in own }
-            .ifEmpty { participants }
+        val participants = restoreMmsParticipants(e, convoAddrs)
+        val threadAddrs = participants.filter { PhoneUtils.normalize(it) !in own }.ifEmpty { participants }
 
         // column set mirrors what long-standing restore tools write, so strict
         // stock messengers (old-AOSP derivatives like Sonim's) accept the rows
