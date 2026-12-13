@@ -10,6 +10,7 @@ import android.provider.Telephony
 import android.telephony.PhoneNumberUtils
 import android.telephony.SubscriptionManager
 import com.shomer.messages.data.MsgStatus
+import com.shomer.messages.data.OutgoingLinePolicy
 import com.shomer.messages.R
 import com.shomer.messages.data.Repo
 import com.shomer.messages.util.Prefs
@@ -27,18 +28,55 @@ object Sender {
         (if (mutable && Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE
         else if (!mutable) PendingIntent.FLAG_IMMUTABLE else 0)
 
-    /** Do not fall back to a random SIM when Android has no texting default. */
+    internal fun hasOutgoingRole(context: Context): Boolean = runCatching {
+        Telephony.Sms.getDefaultSmsPackage(context) == context.packageName &&
+            context.checkSelfPermission(android.Manifest.permission.SEND_SMS) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
+
     @Suppress("MissingPermission")
-    private fun resolveSubscription(context: Context): Int? {
-        if (Build.VERSION.SDK_INT < 24) return -1 // Legacy platform SMS manager.
-        val configured = SubscriptionManager.getDefaultSmsSubscriptionId()
-        if (configured >= 0 && configured != Int.MAX_VALUE) return configured
+    private fun activeSubscriptions(context: Context): List<android.telephony.SubscriptionInfo> =
+        runCatching {
+            context.getSystemService(SubscriptionManager::class.java)?.activeSubscriptionInfoList.orEmpty()
+        }.getOrDefault(emptyList())
+
+    internal fun watchableSubscriptions(context: Context): Set<Int> =
+        if (Build.VERSION.SDK_INT < 24) setOf(OutgoingLinePolicy.LEGACY_SINGLE_LINE)
+        else activeSubscriptions(context).map { it.subscriptionId }.filter { it >= 0 && it != Int.MAX_VALUE }.toSet()
+
+    internal fun resolveSubscription(context: Context): Int? {
+        if (!hasOutgoingRole(context)) return null
+        val legacy = Build.VERSION.SDK_INT < 24
+        val configured = if (legacy) OutgoingLinePolicy.LEGACY_SINGLE_LINE else
+            SubscriptionManager.getDefaultSmsSubscriptionId()
+        return OutgoingLinePolicy.select(configured, activeSubscriptions(context).map { it.subscriptionId }, legacy)
+    }
+
+    internal fun canUseSubscription(context: Context, pinned: Int): Boolean =
+        hasOutgoingRole(context) && OutgoingLinePolicy.reusable(
+            pinned, activeSubscriptions(context).map { it.subscriptionId }, Build.VERSION.SDK_INT < 24
+        )
+
+    @Suppress("MissingPermission")
+    internal fun hasServiceOnSubscription(context: Context, pinned: Int): Boolean {
+        if (!canUseSubscription(context, pinned) || Build.VERSION.SDK_INT < 26) return false
         return runCatching {
-            val subscriptions = context.getSystemService(SubscriptionManager::class.java)
-                ?.activeSubscriptionInfoList.orEmpty()
-            subscriptions.singleOrNull()?.subscriptionId
-                ?.takeIf { it >= 0 && it != Int.MAX_VALUE }
-        }.getOrNull()
+            context.getSystemService(android.telephony.TelephonyManager::class.java)
+                ?.createForSubscriptionId(pinned)?.serviceState?.state == android.telephony.ServiceState.STATE_IN_SERVICE
+        }.getOrDefault(false)
+    }
+
+    /** The selected line's actual number, never a learned/global or another SIM's identity. */
+    @Suppress("MissingPermission", "DEPRECATION")
+    internal fun verifiedOwnNumber(context: Context, pinned: Int): Pair<String, String>? {
+        if (pinned < 0) return null
+        val subscription = activeSubscriptions(context).singleOrNull { it.subscriptionId == pinned } ?: return null
+        val number = runCatching {
+            if (Build.VERSION.SDK_INT >= 33) context.getSystemService(SubscriptionManager::class.java)?.getPhoneNumber(pinned)
+            else subscription.number
+        }.getOrNull().orEmpty()
+        if (number.isBlank()) return null
+        return number to subscription.countryIso.orEmpty()
     }
 
     /** Broadcast/single SMS: one provider outbox row + one system send per recipient. */
@@ -49,12 +87,11 @@ object Sender {
             val targets = addresses.map { PhoneNumberUtils.stripSeparators(it).orEmpty() }
                 .distinct()
             val token = repo.beginDispatch(messageId, targets, mms = false) ?: return@launch
-            val subscription = resolveSubscription(app)
-            if (subscription == null) {
-                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false)
+            val subscription = repo.db.messages().byId(messageId)?.subId ?: return@launch
+            if (!canUseSubscription(app, subscription)) {
+                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
                 return@launch
             }
-            repo.db.messages().setDispatchSubscription(messageId, token, subscription)
             for (target in targets) {
                 try {
                     if (!sendSmsSingle(app, repo, messageId, token, text, target, subscription)) {
@@ -111,7 +148,7 @@ object Sender {
             deliveredIntents += if (wantDelivery)
                 smsCallback(context, messageId, token, dest, i, delivered = true) else null
         }
-        if (!repo.markDispatchHandoff(messageId, dest, token)) return false
+        if (!canUseSubscription(context, subscription) || !repo.markDispatchHandoff(messageId, dest, token)) return false
         smsManager.sendMultipartTextMessage(dest, null, parts, sentIntents, deliveredIntents)
         return true
     }
@@ -148,12 +185,11 @@ object Sender {
                 else previous.all { it.target.isNotEmpty() }
             val targets = if (broadcast) addresses.distinct() else listOf("")
             val token = repo.beginDispatch(messageId, targets, mms = true) ?: return@launch
-            val subscription = resolveSubscription(app)
-            if (subscription == null) {
-                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false)
+            val subscription = m.subId
+            if (!canUseSubscription(app, subscription)) {
+                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
                 return@launch
             }
-            repo.db.messages().setDispatchSubscription(messageId, token, subscription)
             prepareMms(app, repo, messageId, token, text, addresses, targets, broadcast, attachments, subscription)
         }
     }
@@ -169,7 +205,7 @@ object Sender {
             // system's IO error (rc=5). Shrink images; refuse what can't shrink.
             // the carrier's own limit for this SIM (the AOSP Messaging approach),
             // minus slop for headers + the SMIL compatibility part
-            val limits = com.shomer.messages.util.CarrierMms.limits(context)
+            val limits = com.shomer.messages.util.CarrierMms.limits(context, subscription)
             val cap = limits.maxBytes - 30 * 1024
             com.shomer.messages.util.DiagLog.log(
                 context, "mms-send",
@@ -195,7 +231,7 @@ object Sender {
                     ).show()
                 }
                 repo.scope.launch {
-                    for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false)
+                    for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
                 }
             }
             val loaded = ArrayList<Att>()
@@ -225,7 +261,7 @@ object Sender {
                         context, R.string.attachment_too_large, android.widget.Toast.LENGTH_LONG
                     ).show()
                 }
-                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false)
+                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
                 return
             }
             val fixedBytes = fixedBytesL.toInt()
@@ -269,7 +305,7 @@ object Sender {
                         context, R.string.attachment_too_large, android.widget.Toast.LENGTH_LONG
                     ).show()
                 }
-                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false)
+                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
                 return
             }
 
@@ -289,7 +325,12 @@ object Sender {
                             if (id != null) com.shomer.messages.util.BroadcastCopies.record(context, id, messageId)
                             repo.registerDispatch(messageId, target, token, 1, id, stagedFile = file)
                         },
-                        beforeHandoff = { repo.markDispatchHandoff(messageId, target, token) }
+                        beforeHandoff = {
+                            val claimed = canUseSubscription(context, subscription) &&
+                                repo.markDispatchHandoff(messageId, target, token)
+                            if (!claimed) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
+                            claimed
+                        }
                     )
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
@@ -301,9 +342,11 @@ object Sender {
                     repo.onDispatchResult(messageId, target, token, 0, false, submissionUnknown = true)
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             com.shomer.messages.util.DiagLog.log(
-                context, "mms-send", "FAILED before handoff: msg=$messageId ${e.javaClass.simpleName}")
+                context, "mms-send", "MMS preparation/dispatch failed: msg=$messageId ${e.javaClass.simpleName}")
             for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false, submissionUnknown = true)
         }
     }

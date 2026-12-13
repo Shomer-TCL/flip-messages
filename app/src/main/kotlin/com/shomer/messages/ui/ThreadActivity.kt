@@ -90,8 +90,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private val pendingAttachments = ArrayList<Triple<String, String, String>>()
     private var submitting = false
     private var stagingJob: kotlinx.coroutines.Job? = null
-    @Volatile private var draftEpoch = 0L
-    private val draftWriteLock = Mutex()
+    private var draftGeneration = 0L
     private val holdToRecord = HoldToRecord(
         this,
         fieldProvider = { binding.composeInput.takeIf { composeMode && !submitting && it.hasFocus() } },
@@ -161,11 +160,11 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         binding.btnBack.setOnClickListener { goBack() }
         binding.unreadChip.setOnClickListener {
             binding.msgList.scrollToPosition((rows.size - 1).coerceAtLeast(0))
-            markRead()
+            scheduleMarkRead()
         }
         binding.msgList.addOnScrollListener(object : androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(rv: androidx.recyclerview.widget.RecyclerView, newState: Int) {
-                if (newState == androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_IDLE) markRead()
+                if (newState == androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_IDLE) scheduleMarkRead()
             }
             // D-pad scrolling uses scrollBy (no idle event) and a new message
             // appears through a layout pass; both report here (dx=dy=0 after layout)
@@ -253,15 +252,14 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 }
             }
         })
-        if (binding.composeInput.text.isNullOrBlank()) {
-            val draft = prefs.draft(convoId)
-            if (draft.isNotBlank()) {
-                binding.composeInput.setText(draft)
-                binding.composeInput.setSelection(draft.length)
-            }
+        val stored = prefs.storedDraft(convoId)
+        draftGeneration = stored.generation
+        if (binding.composeInput.text.isNullOrBlank() && stored.text.isNotBlank()) {
+            binding.composeInput.setText(stored.text)
+            binding.composeInput.setSelection(stored.start, stored.end)
         }
         if (pendingAttachments.isEmpty()) {
-            DraftPrompt.decode(prefs.draftAttachments(convoId)).forEach { pendingAttachments.add(it) }
+            DraftPrompt.decode(stored.attachments).forEach { pendingAttachments.add(it) }
             if (pendingAttachments.isNotEmpty()) updateAttachmentChip()
         }
         updateSendHint()
@@ -297,7 +295,6 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             // find the first unread BEFORE anything can mark it read,
             // so the "New messages" line and the landing spot are right.
             val firstUnread = repo.db.messages().firstUnreadId(convoId) ?: -1L
-            dividerCaptured = true
             adapter.newDividerMessageId = firstUnread
             val target = intent.getLongExtra(EXTRA_TARGET_MESSAGE_ID, -1L)
             when {
@@ -307,7 +304,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 firstUnread > 0 && !hadShared -> loadAround(firstUnread)
                 else -> loadLatest(focusBottom = true)
             }
-            markRead()
+            scheduleMarkRead()
         }
     }
 
@@ -352,7 +349,6 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     override fun onResume() {
         super.onResume()
         visibleConvoId = convoId
-        NotificationHelper.cancel(this, convoId)
         // the mute / blocked / vibrate state can be changed from the list or
         // this thread's own menu — re-read it so the top-bar badge is current
         lifecycleScope.launch {
@@ -365,7 +361,6 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         applyComposeButtonLayout()
         updateSoftkeys()
         threadShown = true
-        fullReadCheckDue = true
         scheduleMarkRead()
         // color / style / thumbnail settings can change while a settings screen
         // was on top; rebind so they take effect on return without reopening
@@ -381,8 +376,6 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         viewportNavigation++
         holdToRecord.cancel()
         scroller?.cancelPendingFocus()
-        // last look before leaving (BACK / Home / screen off)
-        markRead()
         threadShown = false
         binding.msgList.removeCallbacks(markReadSoon)
         super.onPause()
@@ -670,7 +663,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             val lockedCount = selectedIds.count { id -> rows.firstOrNull { it.msg.id == id }?.msg?.locked == true }
             val ids = selectedIds.toList()
             if (lockedCount > 0) {
-                DsmsAlertBuilder(this@ThreadActivity)
+                DsmsAlertBuilder(this@ThreadActivity).destructive()
                     .setMessage(getString(R.string.delete_selected_locked, ids.size, lockedCount))
                     .setPositiveButton(R.string.delete_all) { _, _ ->
                         lifecycleScope.launch { if (repo.deleteMessages(ids, includeLocked = true)) exitSelection() }
@@ -681,7 +674,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     .setNegativeButton(android.R.string.cancel, null)
                     .show()
             } else {
-                DsmsAlertBuilder(this@ThreadActivity)
+                DsmsAlertBuilder(this@ThreadActivity).destructive()
                     .setMessage(getString(R.string.delete_selected_confirm, ids.size))
                     .setPositiveButton(R.string.delete) { _, _ ->
                         lifecycleScope.launch { if (repo.deleteMessages(ids, includeLocked = true)) exitSelection() }
@@ -692,84 +685,59 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
     }
 
-    private var dividerCaptured = false
 
-    /** Reads are marked by VISIBILITY: only messages the user has actually
-     *  scrolled to count as read. The chip at the bottom shows how many unread
-     *  remain below, and clears as they're seen.
-     *
-     *  Fix for "newest message stays unread": the old version measured
-     *  the last visible row right after a new message was added, BEFORE the
-     *  list had laid it out, so it marked only up to the previous message —
-     *  and nothing measured again (D-pad scrolling uses scrollBy, which never
-     *  reports "scroll idle"). Now: re-check after every layout/scroll
-     *  (scheduleMarkRead), and when the newest message is on screen mark the
-     *  WHOLE thread read, exactly like "Mark as read" in the list. The DB work
-     *  runs in the app scope so pressing BACK right away can't cancel it, and
-     *  the list is pinged to recount. */
+    private var readRefreshRunning = false
+    private var readRefreshAgain = false
+
+    /** Debounced after settled layout; a sliver or a jump must not mark an unseen prefix read. */
     private fun markRead() {
-        // callable from onResume, which runs BEFORE the async convo load has
-        // created the adapter — nothing to mark yet in that window
-        if (!::adapter.isInitialized) return
-        if (!threadShown) return          // screen off / another app on top
-        // perf: the full check (read-report scan, notification clean-up, the
-        // whole-database unread count) runs once per showing of the screen
-        // and whenever this pass marks something new; the passes after each
-        // scroll/layout in between only do the cheap per-chat queries
-        val fullCheck = fullReadCheckDue
-        fullReadCheckDue = false
-        val lm = binding.msgList.layoutManager as? androidx.recyclerview.widget.LinearLayoutManager
-        val lastVis = lm?.findLastVisibleItemPosition() ?: -1
-        val snapshot = rows
-        val loadedSnapshot = loadedRows
-        val hiddenSnap = hiddenTargets
-        val anchor = snapshot.getOrNull(lastVis)?.msg
-        val rowCount = snapshot.size
-        val moreNewer = hasMoreNewer
-        val lastLoadedId = loadedSnapshot.lastOrNull()?.msg?.id ?: snapshot.lastOrNull()?.msg?.id
+        if (!::adapter.isInitialized || !threadShown || !hasWindowFocus()) return
+        if (readRefreshRunning) { readRefreshAgain = true; return }
+        val list = binding.msgList
+        if (!list.isShown || list.isComputingLayout || list.hasPendingAdapterUpdates()) return
+        val top = list.paddingTop
+        val bottom = list.height - list.paddingBottom
+        if (bottom <= top) return
+        val visibleParents = buildMap<Long, Boolean> {
+            for (i in 0 until list.childCount) {
+                val child = list.getChildAt(i)
+                if (!child.isShown || child.height <= 0) continue
+                if (!com.shomer.messages.util.ReadMarking.isMeaningfullyVisible(child.top, child.bottom, top, bottom)) continue
+                val holder = list.getChildViewHolder(child)
+                val row = rows.getOrNull(holder.bindingAdapterPosition) ?: continue
+                if (holder.itemId == row.msg.id && !row.isSystemLine) put(row.msg.id, row.msg.isMine)
+            }
+        }
+        val visible = visibleParents.filterValues { !it }.keys
+        val unseenIncoming = loadedRows.asSequence().filter { !it.msg.isMine }.map { it.msg.id }.toHashSet()
+        val exactIds = com.shomer.messages.util.ReadMarking.exactIncoming(
+            visible, visibleParents.keys, hiddenTargets, unseenIncoming).toList()
         val cid = convoId
         val app = applicationContext
+        readRefreshRunning = true
         lifecycleScope.launch {
-            if (!dividerCaptured) {
-                dividerCaptured = true
-                val firstUnread = repo.db.messages().firstUnreadId(cid)
-                adapter.newDividerMessageId = firstUnread?.let { hiddenSnap[it] ?: it } ?: -1L
+            try {
+                val left = repo.scope.async {
+                    val msgs = repo.db.messages()
+                    val changed = exactIds.chunked(500).sumOf { msgs.markExactRead(cid, it) }
+                    if (changed > 0) {
+                        runCatching { repo.sendPendingReadRecs(cid, visible) }
+                        repo.refreshConversation(cid)
+                        ChangeBus.ping()
+                    }
+                    if (changed > 0) NotificationHelper.afterShadeRead(app, cid)
+                    msgs.unreadCount(cid)
+                }.await()
+                if (!threadShown) return@launch
+                binding.unreadChip.text = left.toString()
+                binding.unreadChip.visibility = if (left > 0) View.VISIBLE else View.GONE
+            } finally {
+                readRefreshRunning = false
+                if (readRefreshAgain) {
+                    readRefreshAgain = false
+                    scheduleMarkRead()
+                }
             }
-            val left = repo.scope.async {
-                val msgs = repo.db.messages()
-                val mode = com.shomer.messages.util.ReadMarking.decide(
-                    lastVis, rowCount, moreNewer, lastLoadedId, msgs.newest(cid)?.id
-                )
-                val changed = when (mode) {
-                    com.shomer.messages.util.ReadMarking.Mode.ALL ->
-                        msgs.markThreadReadCount(cid)
-                    com.shomer.messages.util.ReadMarking.Mode.UP_TO ->
-                        if (anchor != null) {
-                            val dates = loadedSnapshot.associate { it.msg.id to it.msg.date }
-                            val reactions = com.shomer.messages.util.ReadMarking.hiddenIdsForAnchor(
-                                hiddenSnap, dates, anchor.date, anchor.id
-                            )
-                            msgs.markReadUpTo(cid, anchor.date, anchor.id) +
-                                reactions.chunked(500).sumOf { msgs.markExactRead(cid, it) }
-                        } else 0
-                    else -> 0
-                }
-                // answer any read-report requests now that these are read
-                if (fullCheck || changed > 0) {
-                    try { repo.sendPendingReadRecs(cid) } catch (_: Exception) {}
-                }
-                if (changed > 0) {
-                    repo.refreshConversation(cid)   // list count / bold / badge
-                    ChangeBus.ping()                // list recounts even if already shown
-                }
-                val n = msgs.unreadCount(cid)
-                if (n == 0 && (fullCheck || changed > 0)) {
-                    NotificationHelper.afterShadeRead(app, cid)
-                }
-                n
-            }.await()
-            binding.unreadChip.text = left.toString()
-            binding.unreadChip.visibility = if (left > 0) View.VISIBLE else View.GONE
         }
     }
 
@@ -799,31 +767,22 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     /** True between onResume and onPause: only then does looking count as reading. */
     private var threadShown = false
 
-    /** Next markRead does the full check (see markRead); set on every resume. */
-    private var fullReadCheckDue = true
-
     private val markReadSoon = Runnable { markRead() }
 
     /** Mark after the list has settled (layout done), debounced. */
     private fun scheduleMarkRead() {
-        if (!::binding.isInitialized) return
+        if (!::binding.isInitialized || !threadShown) return
         binding.msgList.removeCallbacks(markReadSoon)
         binding.msgList.postDelayed(markReadSoon, 150)
     }
 
     private fun saveDraft() {
-        val text = binding.composeInput.text?.toString().orEmpty()
-        val attachments = pendingAttachments.toList()
-        prefs.setDraft(convoId, text)
-        prefs.setDraftAttachments(convoId, DraftPrompt.encode(attachments))
-        val listText = text.ifBlank { attachments.firstOrNull()?.third.orEmpty() }
-        val epoch = ++draftEpoch
+        val input = binding.composeInput
+        val text = input.text?.toString().orEmpty()
         val threadId = convoId
-        repo.scope.launch {
-            draftWriteLock.withLock {
-                if (epoch == draftEpoch) repo.db.conversations().setDraft(threadId, listText)
-            }
-        }
+        if (!prefs.saveDraftSnapshot(threadId, draftGeneration, text, DraftPrompt.encode(pendingAttachments.toList()),
+                input.selectionStart, input.selectionEnd)) return
+        repo.scope.launch { repo.refreshDraftPreview(threadId) }
     }
 
     private fun hasUnsent() = !binding.composeInput.text.isNullOrBlank() || pendingAttachments.isNotEmpty()
@@ -849,7 +808,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         val seenT = HashSet<String>()
         val messages = messages0.filter { m ->
             val t = m.telephonyId ?: return@filter true
-            seenT.add((if (m.telephonyIsMms) "m" else "s") + t)
+            val fingerprint = m.providerFingerprint ?: return@filter true
+            seenT.add((if (m.telephonyIsMms) "m" else "s") + "$t:$fingerprint")
         }
         val ids = messages.map { it.id }
         val parts = if (ids.isEmpty()) emptyList() else repo.db.parts().byMessages(ids)
@@ -1217,16 +1177,12 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     private fun leaveHeader() {
-        // move focus to the list FIRST, then lock the header (see MainActivity)
         binding.msgList.requestFocus()
         setHeaderFocusable(false)
-        binding.msgList.post {
-            if (!binding.msgList.hasFocus()) binding.msgList.requestFocus()
-            val lm = binding.msgList.layoutManager as? androidx.recyclerview.widget.LinearLayoutManager
-            val first = lm?.findFirstCompletelyVisibleItemPosition()?.takeIf { it >= 0 }
-                ?: lm?.findFirstVisibleItemPosition()?.takeIf { it >= 0 } ?: 0
-            scroller?.focusPosition(first)
-        }
+        val lm = binding.msgList.layoutManager as? LinearLayoutManager
+        val first = lm?.findFirstCompletelyVisibleItemPosition()?.takeIf { it >= 0 }
+            ?: lm?.findFirstVisibleItemPosition()?.takeIf { it >= 0 } ?: 0
+        if (binding.msgList.hasFocus()) scroller?.postFocusPosition(first)
     }
 
     /** Compose-bar buttons for the current mode:
@@ -1329,7 +1285,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         // slot is Send — make D-pad-down from the text box land there first,
         // instead of Android's default nearest pick (the attach slot on the left)
         if (prefs.softkeysFocusable && composeMode && softkeys?.shouldShow() == true) {
-            binding.composeInput.nextFocusDownId = binding.softkeyBar.softRight.id
+            binding.composeInput.nextFocusDownId = if (prefs.sendOnLeft) binding.softkeyBar.softLeft.id else binding.softkeyBar.softRight.id
         } else {
             binding.composeInput.nextFocusDownId = View.NO_ID
         }
@@ -1380,30 +1336,41 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     /** Focus the newest message but keep the list scrolled to the very bottom —
      *  a tall last message stays bottom-aligned until the next D-pad up sub-scrolls it. */
     private fun focusBottomPinned() {
-        // a trailing "— switched to … —" line is inert: pin to the last REAL
-        // message, or D-pad-up from the compose box has nothing to land on
-        var pos = rows.size - 1
-        while (pos >= 0 && rows[pos].isSystemLine) pos--
-        if (pos < 0) return
-        binding.msgList.scrollToPosition(pos)
-        binding.msgList.post {
-            val vh = binding.msgList.findViewHolderForAdapterPosition(pos) ?: return@post
-            vh.itemView.requestFocus()
-            binding.msgList.post {
-                val v = binding.msgList.findViewHolderForAdapterPosition(pos)?.itemView ?: return@post
-                val viewBottom = binding.msgList.height - binding.msgList.paddingBottom
-                val delta = v.bottom - viewBottom
-                if (delta != 0) binding.msgList.scrollBy(0, delta)
+        val pos = rows.indexOfLast { !it.isSystemLine }
+        val id = rows.getOrNull(pos)?.msg?.id ?: return
+        val list = binding.msgList
+        val epoch = viewportNavigation
+        val revision = windowRevision
+        val origin = currentFocus
+        fun current() = !composeMode && viewportNavigation == epoch && windowRevision == revision &&
+            list.isAttachedToWindow && hasWindowFocus()
+        fun attempt(remaining: Int) {
+            if (!current() || (currentFocus != null && currentFocus !== origin && !list.hasFocus())) return
+            val row = list.findViewHolderForItemId(id)?.itemView
+            if (row == null || (!row.hasFocus() && !row.requestFocus())) {
+                if (remaining > 0) list.postOnAnimation { attempt(remaining - 1) }
+                return
+            }
+            list.postOnAnimation {
+                if (!current() || list.focusedChild !== row || list.findViewHolderForItemId(id)?.itemView !== row) return@postOnAnimation
+                val delta = row.bottom - (list.height - list.paddingBottom)
+                if (delta != 0) list.scrollBy(0, delta)
             }
         }
+        list.scrollToPosition(pos)
+        list.postOnAnimation { attempt(4) }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (!::binding.isInitialized) return
         if (!hasFocus) {
             viewportNavigation++
+            scroller?.cancelPendingFocus()
+            binding.msgList.removeCallbacks(markReadSoon)
+            (binding.msgList.focusedChild?.let(binding.msgList::getChildViewHolder) as? MessageAdapter.VH)?.cancelPress?.invoke()
             holdToRecord.cancel()
-        }
+        } else scheduleMarkRead()
     }
 
     override fun onDestroy() {
@@ -1577,7 +1544,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_BACK) {
                 // physical Back from the header means "leave this conversation",
                 // same as the on-screen back arrow
-                finish()
+                goBack()
                 return true
             }
         } else if (binding.btnBack.isFocusable && !binding.btnBack.hasFocus() && !binding.btnOverflow.hasFocus()) {
@@ -1598,7 +1565,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             }
         }
 
-        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_CALL) {
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_CALL && event.repeatCount == 0) {
             convo?.let { c ->
                 if (!c.isGroup && !com.shomer.messages.data.NotesChat.isNotes(c)) {
                     try {
@@ -1699,6 +1666,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         if (submitting || convo == null) return
         val text = binding.composeInput.text?.toString().orEmpty()
         if (text.isBlank() && pendingAttachments.isEmpty() && stagingJob?.isActive != true) return
+        val submitNavigation = viewportNavigation
         submitting = true
         binding.composeInput.isEnabled = false
         lifecycleScope.launch {
@@ -1746,7 +1714,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 if (!ownershipTransferred) replacements.forEach { ComposeAttachments.ownedPart(this@ThreadActivity, it.first)?.delete() }
                 submitting = false
                 binding.composeInput.isEnabled = true
-                if (threadShown) enterComposeMode()
+                if (threadShown && hasWindowFocus() && viewportNavigation == submitNavigation && composeMode) enterComposeMode()
             }
         }
     }
@@ -2582,13 +2550,13 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private fun deleteMessage(m: MessageEntity) {
         val doDelete = { lifecycleScope.launch { repo.deleteMessage(m.id) }; Unit }
         if (m.locked) {
-            DsmsAlertBuilder(this)
+            DsmsAlertBuilder(this).destructive()
                 .setMessage(R.string.delete_locked_confirm)
                 .setPositiveButton(R.string.delete) { _, _ -> doDelete() }
                 .setNegativeButton(android.R.string.cancel, null)
                 .show()
         } else {
-            DsmsAlertBuilder(this)
+            DsmsAlertBuilder(this).destructive()
                 .setMessage(R.string.delete_message_confirm)
                 .setPositiveButton(R.string.delete) { _, _ -> doDelete() }
                 .setNegativeButton(android.R.string.cancel, null)
@@ -3055,7 +3023,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         lifecycleScope.launch {
             val locked = repo.db.messages().lockedCount(c.id)
             if (locked > 0) {
-                DsmsAlertBuilder(this@ThreadActivity)
+                DsmsAlertBuilder(this@ThreadActivity).destructive()
                     .setTitle(R.string.delete_thread)
                     .setMessage(getString(R.string.delete_thread_locked, locked))
                     .setPositiveButton(R.string.delete_all) { _, _ ->
@@ -3067,7 +3035,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     .setNegativeButton(android.R.string.cancel, null)
                     .show()
             } else {
-                DsmsAlertBuilder(this@ThreadActivity)
+                DsmsAlertBuilder(this@ThreadActivity).destructive()
                     .setMessage(getString(R.string.delete_thread_confirm, c.displayTitle()))
                     .setPositiveButton(R.string.delete) { _, _ ->
                         lifecycleScope.launch { if (repo.deleteThread(c.id, true)) finish() }

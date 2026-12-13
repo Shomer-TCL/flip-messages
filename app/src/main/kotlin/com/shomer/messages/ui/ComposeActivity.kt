@@ -21,6 +21,8 @@ import com.shomer.messages.util.Prefs
 import com.shomer.messages.util.PhoneUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -31,6 +33,16 @@ class ComposeActivity : BaseActivity() {
     private lateinit var binding: ActivityComposeBinding
     private lateinit var repo: Repo
     private var contacts: List<ContactsHelper.Contact> = emptyList()
+    private data class ContactSearchRow(val contact: ContactsHelper.Contact, val name: String, val t9: String,
+        val digits: String, val identity: String, val names: List<String>, val t9Names: List<String>)
+    private var contactIndex = emptyList<ContactSearchRow>()
+    private var contactNamesByIdentity = emptyMap<String, String>()
+    private var suggestionSearch: kotlinx.coroutines.Job? = null
+    private var queryGeneration = 0L
+    private var pendingSuggestionEntry = false
+
+    private data class RecipientPress(val key: Int, val device: Int, val time: Long, val text: String, val picking: Boolean)
+    private var recipientPress: RecipientPress? = null
     private val recipients = ArrayList<String>()
     private var groupMode = GroupMode.BROADCAST
     private val pendingAttachments = ArrayList<Triple<String, String, String>>()
@@ -97,7 +109,18 @@ class ComposeActivity : BaseActivity() {
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun afterTextChanged(s: Editable?) { filterSuggestions(s?.toString().orEmpty()) }
         })
-        binding.recipientInput.setOnEditorActionListener { _, _, _ -> addTypedRecipient(); true }
+        binding.recipientInput.setOnEditorActionListener { _, _, event ->
+            if (event == null && binding.recipientInput.hasFocus() && hasWindowFocus()) {
+                confirmRecipientInput()
+                true
+            } else false
+        }
+        binding.recipientInput.setOnFocusChangeListener { _, focused ->
+            if (!focused) {
+                recipientPress = null
+                pendingSuggestionEntry = false
+            }
+        }
         binding.bodyInput.setOnFocusChangeListener { _, focused -> if (!focused) holdToRecord.cancel() }
 
         softkeys = Softkeys(this, binding.softkeyBar).also { updateComposeSoftkeys(it) }
@@ -123,8 +146,22 @@ class ComposeActivity : BaseActivity() {
         // grows with the text; the blinking cursor marks focus.
 
         lifecycleScope.launch {
-            contacts = withContext(Dispatchers.IO) { ContactsHelper.loadAll(this@ComposeActivity) }
-            if (pickMode) filterSuggestions(binding.recipientInput.text?.toString().orEmpty())
+            val (loaded, indexed) = withContext(Dispatchers.IO) {
+                val found = ContactsHelper.loadAll(this@ComposeActivity)
+                found to found.map { contact ->
+                    val name = contact.name.lowercase()
+                    val t9 = t9Of(contact.name)
+                    ContactSearchRow(contact, name, t9, contact.number.filter(Char::isDigit),
+                        PhoneUtils.normalize(contact.number), name.split(wordSplit), t9.split(wordSplit))
+                }.sortedBy { it.name }
+            }
+            contacts = loaded
+            contactIndex = indexed
+            contactNamesByIdentity = indexed.associate { it.identity to it.contact.name }
+            updateRecipientLabel()
+            if (pickMode || !binding.recipientInput.text.isNullOrBlank()) {
+                filterSuggestions(binding.recipientInput.text?.toString().orEmpty())
+            }
         }
 
         usesNewDraft = savedInstanceState?.getBoolean("uses_new_draft")
@@ -134,10 +171,18 @@ class ComposeActivity : BaseActivity() {
             handleIncomingIntent()
             if (usesNewDraft && recipients.isEmpty() && binding.bodyInput.text.isNullOrBlank() && pendingAttachments.isEmpty()) {
                 val p = Prefs.get(this)
-                binding.bodyInput.setText(p.draft(NEW_DRAFT_ID))
-                pendingAttachments.addAll(DraftPrompt.decode(p.draftAttachments(NEW_DRAFT_ID)))
-                newDraftState.getString("recipients", "").orEmpty().split('|').filterTo(recipients) { isValidRecipient(it) }
-                groupMode = newDraftState.getInt("group_mode", groupMode)
+                val draft = p.storedDraft(NEW_DRAFT_ID)
+                binding.bodyInput.setText(draft.text)
+                binding.bodyInput.setSelection(draft.start, draft.end)
+                pendingAttachments.addAll(DraftPrompt.decode(draft.attachments))
+                val legacy = draft.recipients == null && draft.generation == 0L
+                val committed = draft.recipients ?: if (legacy) newDraftState.getString("recipients", "").orEmpty() else ""
+                committed.split('|').filterTo(recipients) { isValidRecipient(it) }
+                groupMode = draft.groupMode ?: if (legacy) newDraftState.getInt("group_mode", groupMode) else groupMode
+                if (draft.recipientQuery.isNotBlank()) {
+                    binding.recipientInput.setText(draft.recipientQuery)
+                    binding.recipientInput.setSelection(draft.recipientQuery.length)
+                }
             }
         } else {
             savedInstanceState.getStringArrayList("recipients")?.let { recipients.addAll(it) }
@@ -421,67 +466,64 @@ class ComposeActivity : BaseActivity() {
 
     private fun filterSuggestions(q: String) {
         cancelSuggestionFocus()
-        if (q.isBlank() && pickMode && contacts.isNotEmpty()) {
-            suggestionAdapter.hlQuery = ""
-            suggestionAdapter.hlDigits = ""
-            suggestionAdapter.submit(contacts.sortedBy { it.name.lowercase() })
-            setSuggestionsShown(true)
-            return
-        }
-        if (q.isBlank()) {
-            suggestionAdapter.submit(emptyList())
+        recipientPress = null
+        suggestionSearch?.cancel()
+        val generation = ++queryGeneration
+        val picking = pickMode
+        val index = contactIndex
+        val typed = q.trim()
+        val lower = typed.lowercase()
+        val digits = typed.filter(Char::isDigit)
+        val matchT9 = prefs.t9ContactMatch
+        val addLabel = getString(R.string.add_number_row)
+        if (suggestionsSuppressed && q != suppressedQuery) suggestionsSuppressed = false
+        suggestionAdapter.submit(emptyList())
+        if (typed.isBlank() && !picking || suggestionsSuppressed) {
+            pendingSuggestionEntry = false
             setSuggestionsShown(false)
             return
         }
-        val lower = q.lowercase()
-        val qDigits = q.filter { it.isDigit() }
-        // T9: digits match the letters on the keypad keys, so "323" finds
-        // "Dad" — alongside plain name and number-substring matching. ALL
-        // matches show; the list scrolls. Ordering: whole-name prefix first,
-        // then any WORD prefix ("ma" ranks "Sir Manfield Barker" up), then
-        // plain contains.
-        val qd = qDigits.length >= 2
-        val t9on = prefs.t9ContactMatch
-        fun rank(c: ContactsHelper.Contact): Int {
-            val n = c.name.lowercase()
-            val t = t9Of(c.name)
-            val num = c.number.filter { it.isDigit() }
-            val words = n.split(wordSplit).filter { it.isNotBlank() }
-            val tWords = t.split(wordSplit).filter { it.isNotBlank() }
-            return when {
-                n.startsWith(lower) ||
-                    (qd && ((t9on && t.startsWith(qDigits)) ||
-                        num.startsWith(qDigits))) -> 0
-                words.any { it.startsWith(lower) } ||
-                    (qd && t9on && tWords.any { it.startsWith(qDigits) }) -> 1
-                else -> 2
+        // Pending results have no selectable old target. Keep the recipient controls, not Send.
+        setSuggestionsShown(true)
+        suggestionSearch = lifecycleScope.launch {
+            val matches = withContext(Dispatchers.Default) {
+                val checkDigits = digits.length >= 2
+                if (typed.isBlank()) index.map { it.contact } else {
+                    val groups = List(3) { ArrayList<ContactsHelper.Contact>() }
+                    val normalized = PhoneUtils.normalize(typed)
+                    var hasExactNumber = false
+                    for ((i, row) in index.withIndex()) {
+                        if (i % 64 == 0) coroutineContext.ensureActive()
+                        if (!row.name.contains(lower) && !(checkDigits &&
+                                (row.digits.contains(digits) || matchT9 && row.t9.contains(digits)))) continue
+                        val rank = when {
+                            row.name.startsWith(lower) || checkDigits &&
+                                (row.digits.startsWith(digits) || matchT9 && row.t9.startsWith(digits)) -> 0
+                            row.names.any { it.startsWith(lower) } || checkDigits && matchT9 &&
+                                row.t9Names.any { it.startsWith(digits) } -> 1
+                            else -> 2
+                        }
+                        groups[rank].add(row.contact)
+                        if (row.identity == normalized) hasExactNumber = true
+                    }
+                    buildList {
+                        if (!hasExactNumber && isValidRecipient(typed)) add(ContactsHelper.Contact(addLabel, typed))
+                        groups.forEach { addAll(it) }
+                    }
+                }
             }
+            if (generation != queryGeneration || pickMode != picking || suggestionsSuppressed ||
+                binding.recipientInput.text?.toString().orEmpty() != q) return@launch
+            suggestionAdapter.hlQuery = lower
+            suggestionAdapter.hlDigits = digits
+            suggestionAdapter.hlT9 = matchT9
+            suggestionAdapter.submit(matches)
+            setSuggestionsShown(picking || matches.isNotEmpty())
+            if (pendingSuggestionEntry && matches.isNotEmpty() && binding.recipientInput.hasFocus() && hasWindowFocus()) {
+                moveSuggestionFocus(0, binding.recipientInput)
+            }
+            pendingSuggestionEntry = false
         }
-        val base = contacts.filter { c ->
-            c.name.lowercase().contains(lower) ||
-                (qd && (
-                    c.number.filter { it.isDigit() }.contains(qDigits) ||
-                        (t9on && t9Of(c.name).contains(qDigits))))
-        }.sortedBy { rank(it) }
-        suggestionAdapter.hlQuery = lower
-        suggestionAdapter.hlDigits = qDigits
-        suggestionAdapter.hlT9 = t9on
-        // the typed value itself is offered as a row even when it matches no
-        // contact — so raw numbers can be added and the field freed for the next
-        val typed = q.trim()
-        val typedOk = typed.contains("@") || typed.count { it.isDigit() } >= 3
-        val matches = if (typedOk && base.none {
-                PhoneUtils.normalize(it.number) == PhoneUtils.normalize(typed)
-            }) {
-            listOf(ContactsHelper.Contact(getString(R.string.add_number_row), typed)) + base
-        } else base
-        suggestionAdapter.submit(matches)
-        // BACK-minimized stays minimized only while the typed query is
-        // unchanged; editing it brings the list back
-        if (suggestionsSuppressed &&
-            binding.recipientInput.text?.toString().orEmpty() != suppressedQuery
-        ) suggestionsSuppressed = false
-        setSuggestionsShown(!(matches.isEmpty() || suggestionsSuppressed))
     }
 
     private fun pick(c: ContactsHelper.Contact) {
@@ -494,20 +536,26 @@ class ComposeActivity : BaseActivity() {
         val query = binding.recipientInput.text?.toString().orEmpty()
         choosingNumber = true
         lifecycleScope.launch {
+            var showingChoice = false
             try {
                 val choices = withContext(Dispatchers.IO) { contactNumberChoices(c) }
                 if (!hasWindowFocus() || pickMode != openChat ||
                     binding.recipientInput.text?.toString().orEmpty() != query) return@launch
                 if (choices.size < 2) {
+                    choosingNumber = false
                     selectNumber(c.number, openChat)
                     return@launch
                 }
                 val dialog = DsmsAlertBuilder(this@ComposeActivity)
                     .setTitle(c.name)
                     .setItems(choices.map { (number, label) -> if (label.isBlank()) number else "$number  ·  $label" }.toTypedArray()) { _, option ->
-                        selectNumber(choices[option].first, openChat)
+                        if (pickMode == openChat && binding.recipientInput.text?.toString().orEmpty() == query) {
+                            choosingNumber = false
+                            selectNumber(choices[option].first, openChat)
+                        }
                     }
                     .setNegativeButton(android.R.string.cancel, null).show()
+                showingChoice = true
                 dialog.setOnDismissListener { choosingNumber = false }
                 return@launch
             } catch (e: CancellationException) {
@@ -515,7 +563,7 @@ class ComposeActivity : BaseActivity() {
             } finally {
                 // While the modal chooser is visible the parent cannot select a
                 // second row. For a failed lookup or a changed query, unlock now.
-                choosingNumber = false
+                if (!showingChoice) choosingNumber = false
             }
         }
     }
@@ -561,7 +609,7 @@ class ComposeActivity : BaseActivity() {
         }
         binding.recipientInput.setText("")
         suggestionAdapter.submit(emptyList())
-        binding.suggestionList.visibility = View.GONE
+        setSuggestionsShown(false)
         updateRecipientLabel()
         // keep typing where the user was — not on the back arrow
         binding.recipientInput.requestFocus()
@@ -581,7 +629,7 @@ class ComposeActivity : BaseActivity() {
             recipients.add(typed)
         }
         binding.recipientInput.setText("")
-        binding.suggestionList.visibility = View.GONE
+        setSuggestionsShown(false)
         updateRecipientLabel()
         return true
     }
@@ -604,14 +652,13 @@ class ComposeActivity : BaseActivity() {
     }
 
     private fun updateRecipientLabel() {
-        val names = recipients.map { addr ->
-            contacts.firstOrNull { PhoneUtils.normalize(it.number) == PhoneUtils.normalize(addr) }?.name ?: addr
-        }
+        val names = recipients.map { addr -> contactNamesByIdentity[PhoneUtils.normalize(addr)] ?: addr }
         binding.recipientChips.text =
             if (names.isEmpty()) getString(R.string.no_recipients)
             else names.joinToString(", ")
         binding.recipientChips.setOnClickListener { removeRecipientDialog() }
-        binding.btnGroupMode.visibility = if (recipients.size > 1) View.VISIBLE else View.GONE
+        binding.btnGroupMode.visibility =
+            if (recipients.size > 1 && binding.suggestionList.visibility != View.VISIBLE) View.VISIBLE else View.GONE
         binding.btnGroupMode.text = getString(
             R.string.group_mode_line,
             getString(
@@ -871,8 +918,6 @@ class ComposeActivity : BaseActivity() {
     private var suggestionsSuppressed = false
     private var suppressedQuery = ""
 
-    private var savedGroupModeVis = View.VISIBLE
-    private var savedAttachChipVis = View.GONE
 
     /** The suggestion list takes the screen down to the BOTTOM edge: message
      *  box, action row, group-mode button, attachment chip, and softkey bar
@@ -921,11 +966,10 @@ class ComposeActivity : BaseActivity() {
 
     private fun setSuggestionsShown(shown: Boolean) {
         if (!shown) cancelSuggestionFocus()
+        if (shown != binding.suggestionList.isShown) softkeys?.cancelKeyPresses()
         val wasShown = binding.suggestionList.visibility == View.VISIBLE
         binding.suggestionList.visibility = if (shown) View.VISIBLE else View.GONE
         if (shown && !wasShown) {
-            savedGroupModeVis = binding.btnGroupMode.visibility
-            savedAttachChipVis = binding.attachChip.visibility
             // a fresh entry starts from the TOP of the results
             binding.suggestionList.scrollToPosition(0)
         }
@@ -942,8 +986,8 @@ class ComposeActivity : BaseActivity() {
         } else {
             binding.bodyScroll.visibility = View.VISIBLE
             binding.sendRow.visibility = View.VISIBLE
-            binding.btnGroupMode.visibility = savedGroupModeVis
-            binding.attachChip.visibility = savedAttachChipVis
+            binding.btnGroupMode.visibility = if (recipients.size > 1) View.VISIBLE else View.GONE
+            binding.attachChip.visibility = if (pendingAttachments.isEmpty()) View.GONE else View.VISIBLE
             binding.softkeyBar.root.visibility =
                 if (softkeys?.shouldShow() == true) View.VISIBLE else View.GONE
         }
@@ -951,32 +995,44 @@ class ComposeActivity : BaseActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!::binding.isInitialized) return super.dispatchKeyEvent(event)
         if (holdToRecord.dispatch(event)) return true
+        if (binding.recipientInput.hasFocus() && Dpad.isOk(event.keyCode)) {
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0 && !event.isCanceled && hasWindowFocus()) {
+                    recipientPress = RecipientPress(event.keyCode, event.deviceId, event.downTime,
+                        binding.recipientInput.text?.toString().orEmpty(), pickMode)
+                }
+                KeyEvent.ACTION_UP -> {
+                    val press = recipientPress
+                    recipientPress = null
+                    if (!event.isCanceled && hasWindowFocus() && press == RecipientPress(event.keyCode, event.deviceId,
+                            event.downTime, binding.recipientInput.text?.toString().orEmpty(), pickMode)) {
+                        confirmRecipientInput()
+                    }
+                }
+            }
+            return true
+        }
+        if (event.action == KeyEvent.ACTION_DOWN) recipientPress = null
+        if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && binding.recipientInput.hasFocus() &&
+            binding.suggestionList.isShown) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (suggestionAdapter.itemCount == 0 && suggestionSearch?.isActive == true) pendingSuggestionEntry = true
+                val pending = pendingSuggestionPosition?.takeIf { pendingSuggestionOrigin === binding.recipientInput }
+                val next = if (pending == null) 0 else (pending + 1).coerceAtMost(suggestionAdapter.itemCount - 1)
+                if (next >= 0 && next != pending) moveSuggestionFocus(next, binding.recipientInput)
+            }
+            return true
+        }
+        if (event.action == KeyEvent.ACTION_DOWN) pendingSuggestionEntry = false
         if (pickMode) {
             // BACK leaves the pick screen (there is no list to minimize here)
             if (event.keyCode == KeyEvent.KEYCODE_BACK) {
                 if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) goBack()
                 return true
             }
-            // OK in the box confirms what was typed (acts on key-up)
-            if (binding.recipientInput.hasFocus() && Dpad.isOk(event.keyCode)) {
-                if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) confirmTypedInPick()
-                return true
-            }
-            // DOWN from the box goes into the list, first row
-            if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN &&
-                binding.recipientInput.hasFocus() &&
-                binding.suggestionList.visibility == View.VISIBLE &&
-                suggestionAdapter.itemCount > 0
-            ) {
-                if (event.action == KeyEvent.ACTION_DOWN) {
-                    val pending = pendingSuggestionPosition
-                        ?.takeIf { pendingSuggestionOrigin === binding.recipientInput }
-                    val next = if (pending == null) 0 else (pending + 1).coerceAtMost(suggestionAdapter.itemCount - 1)
-                    if (next != pending) moveSuggestionFocus(next, binding.recipientInput)
-                }
-                return true
-            }
+
         }
         // BACK while suggestions are up: minimize the list, stay on the screen
         if (event.keyCode == KeyEvent.KEYCODE_BACK &&
@@ -984,6 +1040,9 @@ class ComposeActivity : BaseActivity() {
         ) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 suggestionsSuppressed = true
+                queryGeneration++
+                suggestionSearch?.cancel()
+                pendingSuggestionEntry = false
                 suppressedQuery = binding.recipientInput.text?.toString().orEmpty()
                 setSuggestionsShown(false)
                 // focus returns to the typing box, not the back arrow
@@ -1124,7 +1183,7 @@ class ComposeActivity : BaseActivity() {
             binding.attachChip.visibility = View.GONE
             return
         }
-        binding.attachChip.visibility = View.VISIBLE
+        binding.attachChip.visibility = if (binding.suggestionList.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         binding.attachChip.text =
             if (pendingAttachments.size == 1)
                 getString(R.string.attached_label, pendingAttachments[0].third)
@@ -1241,19 +1300,23 @@ class ComposeActivity : BaseActivity() {
         if (!usesNewDraft && (Prefs.get(this).draft(NEW_DRAFT_ID).isNotBlank() ||
                 DraftPrompt.decode(Prefs.get(this).draftAttachments(NEW_DRAFT_ID)).isNotEmpty())) return
         usesNewDraft = true
-        Prefs.get(this).setDraft(NEW_DRAFT_ID, body)
-        Prefs.get(this).setDraftAttachments(NEW_DRAFT_ID, DraftPrompt.encode(atts))
-        val typed = binding.recipientInput.text?.toString()?.trim().orEmpty()
-        val addresses = (recipients + listOfNotNull(typed.takeIf(::isValidRecipient))).distinct()
-        newDraftState.edit().putString("recipients", if (body.isBlank() && atts.isEmpty()) "" else addresses.joinToString("|"))
-            .putInt("group_mode", groupMode).apply()
+        val prefs = Prefs.get(this)
+        val snapshot = prefs.storedDraft(NEW_DRAFT_ID)
+        val keep = body.isNotBlank() || atts.isNotEmpty()
+        // A query belongs in the query box after restore; only explicitly committed chips are recipients.
+        if (!prefs.saveDraftSnapshot(NEW_DRAFT_ID, snapshot.generation, body, DraftPrompt.encode(atts),
+                binding.bodyInput.selectionStart, binding.bodyInput.selectionEnd,
+                recipients = if (keep) recipients.distinct().joinToString("|") else "",
+                recipientQuery = if (keep) binding.recipientInput.text?.toString()?.trim().orEmpty() else "",
+                groupMode = groupMode)) return
+        newDraftState.edit().clear().apply()
+
     }
 
     private fun clearNewDraft() {
         if (!usesNewDraft) return
         val prefs = Prefs.get(this)
-        prefs.setDraft(NEW_DRAFT_ID, "")
-        prefs.setDraftAttachments(NEW_DRAFT_ID, "")
+        prefs.invalidateDraft(NEW_DRAFT_ID)
         newDraftState.edit().clear().apply()
     }
 
@@ -1287,6 +1350,8 @@ class ComposeActivity : BaseActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!::binding.isInitialized) return
+        if (!pickMode && binding.suggestionList.visibility == View.VISIBLE) binding.softkeyBar.root.visibility = View.GONE
         if (resumeSharedStaging && !externalShareFinished) {
             resumeSharedStaging = false
             handleIncomingIntent(restoreShare = true)
@@ -1303,6 +1368,8 @@ class ComposeActivity : BaseActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
+            recipientPress = null
+            pendingSuggestionEntry = false
             cancelSuggestionFocus()
             holdToRecord.cancel()
         }
@@ -1312,9 +1379,29 @@ class ComposeActivity : BaseActivity() {
         DsmsToast.makeText(this, resId, android.widget.Toast.LENGTH_SHORT).show()
     }
 
+    private fun confirmRecipientInput() {
+        if (pickMode) confirmTypedInPick()
+        else if (binding.suggestionList.isShown && suggestionAdapter.itemCount > 0) {
+            moveSuggestionFocus(0, binding.recipientInput)
+        } else if (suggestionSearch?.isActive != true) addTypedRecipient()
+    }
+
+    private fun canSubmitToCommittedRecipients(): Boolean {
+        if (submitting || choosingNumber) return false
+        if (!binding.recipientInput.text.isNullOrBlank()) {
+            toastShort(R.string.confirm_recipient_before_sending)
+            binding.recipientInput.requestFocus()
+            return false
+        }
+        if (recipients.isEmpty()) {
+            toastShort(R.string.no_recipients)
+            return false
+        }
+        return true
+    }
+
     private fun startScheduled() {
-        if (submitting || !addTypedRecipient()) return
-        if (recipients.isEmpty()) { toastShort(R.string.no_recipients); return }
+        if (!canSubmitToCommittedRecipients()) return
         val body = binding.bodyInput.text?.toString().orEmpty()
         if (body.isBlank()) { toastShort(R.string.schedule_needs_text); return }
         if (pendingAttachments.isNotEmpty() || stagingJob?.isActive == true) {
@@ -1327,8 +1414,7 @@ class ComposeActivity : BaseActivity() {
     private fun start() = submit(null)
 
     private fun submit(scheduleAt: Long?) {
-        if (submitting || !addTypedRecipient()) return
-        if (recipients.isEmpty()) { toastShort(R.string.no_recipients); return }
+        if (!canSubmitToCommittedRecipients()) return
         submitting = true
         val addresses = recipients.toList()
         val mode = groupMode
@@ -1342,13 +1428,11 @@ class ComposeActivity : BaseActivity() {
                 val hasPayload = body.isNotBlank() || attachments.isNotEmpty()
                 val opened = withContext(NonCancellable) {
                     val convo = repo.getOrCreateConversation(addresses)
-                    if (hasPayload && convo.isGroup && convo.groupMode != mode) {
-                        repo.db.conversations().setGroupMode(convo.id, mode)
-                    }
+                    val overrideMode = mode.takeIf { convo.isGroup }
                     val accepted = when {
-                        scheduleAt != null -> attachments.isEmpty() && repo.scheduleMessage(convo.id, body, scheduleAt) != null
-                        attachments.isNotEmpty() -> repo.sendAttachment(convo.id, body, attachments) != null
-                        body.isNotBlank() -> repo.sendText(convo.id, body) != null
+                        scheduleAt != null -> attachments.isEmpty() && repo.scheduleMessage(convo.id, body, scheduleAt, groupModeOverride = overrideMode) != null
+                        attachments.isNotEmpty() -> repo.sendAttachment(convo.id, body, attachments, groupModeOverride = overrideMode) != null
+                        body.isNotBlank() -> repo.sendText(convo.id, body, groupModeOverride = overrideMode) != null
                         else -> true
                     }
                     if (accepted && hasPayload) {
@@ -1412,7 +1496,9 @@ class ComposeActivity : BaseActivity() {
             holder.b.suggestionName.text =
                 highlightName(c.name, hlQuery, if (hlT9) hlDigits else "")
             holder.b.suggestionNumber.text = highlightNumber(c.number, hlDigits)
-            holder.itemView.setOnClickListener { onPick(c) }
+            holder.itemView.setOnClickListener {
+                if (items.getOrNull(holder.bindingAdapterPosition) == c) onPick(c)
+            }
         }
     }
 }

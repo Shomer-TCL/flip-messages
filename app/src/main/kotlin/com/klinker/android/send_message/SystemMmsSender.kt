@@ -63,67 +63,23 @@ object SystemMmsSender {
     ): Long? {
         // ---- build the send request (address handling mirrors AOSP Bugle) ----
         val req = SendReq()
-        // FROM: set only a clean self number; otherwise leave unset so the
-        // composer emits the insert-address-token and the CARRIER fills in the
-        // verified subscriber address. Strict MMSCs (Verizon/Visible) reject
-        // the whole message with resp=132 SENDING-ADDRESS-UNRESOLVED when the
-        // From doesn't match their records — the token path is immune to every
-        // line-number quirk. (Bugle MmsUtils.createSendReq:2076-2079.)
-        val rawSelf = try { Utils.getMyPhoneNumber(context) } catch (_: Exception) { null }
-        var selfNumber = rawSelf
+        // Only use the authenticated number of the actual selected SIM. An unset From
+        // lets the carrier insert its own address. A learned/default-SIM number is not
+        // evidence and can send the wrong From on multi-SIM devices.
+        val selfNumber = com.shomer.messages.sms.Sender.verifiedOwnNumber(context, subscription)?.first
             ?.let { android.telephony.PhoneNumberUtils.stripSeparators(it) }
-            ?.takeIf { n -> n.count { it.isDigit() } >= 7 }
+            ?.takeIf { n -> n.count { it.isDigit() } in 8..15 }
         val hasEmailRecipient = addresses.any { it.contains("@") }
-        if (selfNumber == null && hasEmailRecipient) {
-            // EMAIL GATEWAY: the carrier builds the email's From header out of
-            // our MMS From. The insert-address-token gives the gateway nothing
-            // usable — a classic reason gateway mail lands in spam. When the
-            // SIM won't say the number, the trustworthy learned set (send-path
-            // + majority vote since 0.9.99) can.
-            selfNumber = try {
-                com.shomer.messages.util.Prefs.get(context)
-                    .learnedOwnNumbers.firstOrNull()?.takeIf { it.length >= 7 }
-            } catch (_: Exception) { null }
-            com.shomer.messages.util.DiagLog.log(
-                context, "mms-email",
-                "email send: SIM gave no number, learned supplied=" + (selfNumber != null)
-            )
-        }
         if (selfNumber != null) {
-            // EMAIL: the gateway constructs the email sender as
-            // <10-digit>@vtext.com. A "+1"-prefixed From gives it an address
-            // that doesn't match its own mail domain records — our bounced
-            // sends carried from=+1732..., while the engine-path send that
-            // DELIVERED did not. National format for email recipients.
-            val fromVal = if (hasEmailRecipient && selfNumber.length == 12 &&
-                selfNumber.startsWith("+1")
-            ) selfNumber.substring(2)
-            else if (hasEmailRecipient && selfNumber.length == 11 &&
-                selfNumber.startsWith("1")
-            ) selfNumber.substring(1)
-            else selfNumber
-            req.from = EncodedStringValue(fromVal)
-            if (fromVal != selfNumber) {
-                com.shomer.messages.util.DiagLog.log(
-                    context, "mms-email", "email From normalized: $selfNumber -> $fromVal"
-                )
+            // US email gateways expect the verified subscriber number in national form.
+            val fromValue = when {
+                hasEmailRecipient && selfNumber.length == 12 && selfNumber.startsWith("+1") -> selfNumber.drop(2)
+                hasEmailRecipient && selfNumber.length == 11 && selfNumber.startsWith("1") -> selfNumber.drop(1)
+                else -> selfNumber
             }
+            req.from = EncodedStringValue(fromValue)
         }
-        com.shomer.messages.util.DiagLog.log(
-            context, "mms-send",
-            "from=" + (selfNumber ?: "insert-address-token")
-        )
-        // authoritative own-number learning: this From came from the
-        // subscription itself, not from a message row someone else wrote
-        if (selfNumber != null) {
-            try {
-                val p = com.shomer.messages.util.Prefs.get(context)
-                val n = com.shomer.messages.util.PhoneUtils.normalize(selfNumber)
-                if (n.isNotBlank() && n !in p.learnedOwnNumbers) {
-                    p.learnedOwnNumbers = p.learnedOwnNumbers + n
-                }
-            } catch (_: Exception) {}
-        }
+
         // TO: emails pass through; phone numbers are stripped of spaces,
         // dashes and parentheses — formatted numbers are another resp=132
         // trigger on strict MMSCs.
@@ -249,7 +205,7 @@ object SystemMmsSender {
             putBoolean(SmsManager.MMS_CONFIG_GROUP_MMS_ENABLED, groupMms)
             putInt(
                 SmsManager.MMS_CONFIG_MAX_MESSAGE_SIZE,
-                com.shomer.messages.util.CarrierMms.limits(context).maxBytes
+                com.shomer.messages.util.CarrierMms.limits(context, subscription).maxBytes
             )
             // Carrier transcoding (Verizon -> QCELP audio, heavy image
             // recompression) is driven by the capabilities we advertise. These
@@ -276,24 +232,14 @@ object SystemMmsSender {
             context, appMessageId.toInt(), sentIntent, flags
         )
 
-        @Suppress("DEPRECATION")
-        try {
-            if (!beforeHandoff()) throw IllegalStateException("MMS send no longer queued")
-            com.shomer.messages.sms.Sender.managerForOutgoing(context, subscription)
-                .sendMultimediaMessage(context, contentUri, null, overrides, pi)
-        } catch (e: Exception) {
+        if (!beforeHandoff()) {
             sendFile.delete()
-            // Scope provider cleanup to the row we persisted and registered.
-            messageUri?.let { uri ->
-                runCatching {
-                    context.contentResolver.update(uri,
-                        android.content.ContentValues(1).apply {
-                            put(android.provider.Telephony.Mms.MESSAGE_BOX, 5)
-                        }, null, null)
-                }
-            }
-            throw e
+            throw IllegalStateException("MMS send no longer queued")
         }
+        // From this point a failed binder call does not prove that the system didn't
+        // take ownership. Keep its file/row for the callback or cache lifecycle.
+        com.shomer.messages.sms.Sender.managerForOutgoing(context, subscription)
+            .sendMultimediaMessage(context, contentUri, null, overrides, pi)
         return telephonyId
     }
 

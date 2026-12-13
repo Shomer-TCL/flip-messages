@@ -276,7 +276,12 @@ class DpadScroller(
         val holder = rv.findViewHolderForAdapterPosition(position)
         if (holder != null && (target.rowId == RecyclerView.NO_ID || holder.itemId == target.rowId)) {
             if (holder.itemView.isFocusable) {
-                holder.itemView.requestFocus()
+                if (!holder.itemView.hasFocus() && !holder.itemView.requestFocus() &&
+                    target.rowId != RecyclerView.NO_ID && attemptsRemaining > 0) {
+                    rv.postOnAnimation {
+                        applyFocus(target.copy(originalPosition = position), allowScroll = false, attemptsRemaining = attemptsRemaining - 1)
+                    }
+                }
             } else {
                 // The stable target was laid out and turned out to be a non-interactive system row.
                 // Only try an already laid-out neighboring row, not a replacement for a removed ID.

@@ -120,6 +120,7 @@ class App : Application(), ImageLoaderFactory {
         val repo = Repo.get(this)
         repo.cleanRecycleBin()
         repo.recoverInterruptedSends()
+        com.shomer.messages.sms.MmsPushReceiver.recoverInterruptedDownloads(this)
         repo.rescheduleAllAlarms()
         com.shomer.messages.util.Reminders.rescheduleAll(this)
         repo.runElementBacklog()
@@ -137,6 +138,9 @@ class App : Application(), ImageLoaderFactory {
             contentResolver.registerContentObserver(Telephony.Sms.CONTENT_URI, true, telephonyObserver)
             contentResolver.registerContentObserver(Telephony.Mms.CONTENT_URI, true, telephonyObserver)
         } catch (_: Exception) {}
+        // A previous process can die after the provider persisted a row and
+        // before Room recorded it. Reconcile without waiting for another SMS.
+        repo.syncRecentFromTelephony()
 
         // Photo changes may keep the SAME URI. Debounce provider notifications,
         // but do not drop the final change behind the normal 60-second throttle.

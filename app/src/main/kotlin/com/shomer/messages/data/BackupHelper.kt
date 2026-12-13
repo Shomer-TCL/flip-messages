@@ -386,8 +386,6 @@ object BackupHelper {
                 w.name("recipientStatuses").value(m.recipientStatuses)
                 if (m.deliveryDebug.isNotBlank()) w.name("deliveryDebug").value(m.deliveryDebug)
                 w.name("elementsExtracted").value(m.elementsExtracted)
-                if (m.telephonyId != null) w.name("telephonyId").value(m.telephonyId)
-                w.name("telephonyIsMms").value(m.telephonyIsMms)
                 w.endObject()
                 tick()
             }
@@ -656,7 +654,7 @@ object BackupHelper {
                                             var locked = false; var deletedAt: Long? = null; var isMms = false
                                             var subId = -1; var scheduledAt: Long? = null; var blocked = false
                                             var rStatuses = ""; var extracted = true
-                                            var tId: Long? = null; var tMms = false; var dDebug = ""
+                                            var dDebug = ""
                                             r.beginObject()
                                             while (r.hasNext()) when (r.nextName()) {
                                                 "id" -> id = r.nextLong()
@@ -676,8 +674,6 @@ object BackupHelper {
                                                 "recipientStatuses" -> rStatuses = r.nextString()
                                                 "deliveryDebug" -> dDebug = r.nextString()
                                                 "elementsExtracted" -> extracted = r.nextBoolean()
-                                                "telephonyId" -> tId = r.nextLong()
-                                                "telephonyIsMms" -> tMms = r.nextBoolean()
                                                 else -> r.skipValue()
                                             }
                                             r.endObject()
@@ -687,8 +683,7 @@ object BackupHelper {
                                                 deletedAt = deletedAt, isMms = isMms, subId = subId,
                                                 scheduledAt = scheduledAt, blockedByKeyword = blocked,
                                                 recipientStatuses = rStatuses, deliveryDebug = dDebug,
-                                                elementsExtracted = extracted,
-                                                telephonyId = tId, telephonyIsMms = tMms
+                                                elementsExtracted = extracted
                                             )))
                                         }
                                         r.endArray()

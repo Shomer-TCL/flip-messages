@@ -1,0 +1,74 @@
+package com.shomer.messages.data
+
+import android.content.ContentUris
+import android.content.Context
+import android.net.Uri
+import android.provider.Telephony
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+
+/** A provider row ID is a locator, not a stable identity. Never act on the locator alone. */
+internal object ProviderMessageIdentity {
+    private val sms = arrayOf("date", "date_sent", "address", "body", "type", "sub_id")
+    private val mms = arrayOf("date", "date_sent", "m_type", "tr_id", "ct_l", "sub_id", "m_id", "msg_box")
+
+    data class Snapshot(val id: Long, val isMms: Boolean, val cells: Map<String, String?>) {
+        val isIncoming get() = cells[if (isMms) "msg_box" else "type"] == "1"
+        val line get() = cells["sub_id"]?.toIntOrNull() ?: -1
+        val carrierId get() = cells["m_id"]?.trim()?.takeIf { it.isNotEmpty() }
+        val canDelete get() = cells["date"]?.toLongOrNull()?.let { it > 0 } == true &&
+            if (isMms) !cells["tr_id"].isNullOrBlank() || !cells["ct_l"].isNullOrBlank() ||
+                (isIncoming && carrierId != null)
+            else !cells["address"].isNullOrBlank() && cells.containsKey("body") && cells["type"]?.toIntOrNull()?.let { it in 1..6 } == true
+
+        // Outgoing box changes and an MMSC-assigned ID after handoff are not a new message.
+        val fingerprint get() = digest(
+            (if (isMms) "mms" else "sms"), id.toString(), if (isIncoming) "in" else "out",
+            *cells.entries.filter { (key, _) ->
+                key != "type" && key != "msg_box" && (key != "m_id" || isIncoming)
+            }.sortedBy { it.key }.flatMap { listOf(it.key, it.value) }.toTypedArray()
+        )
+        fun guard(): Pair<String, Array<String>> = cells.entries
+            .joinToString(" AND ") { (key, value) -> if (value == null) "$key IS NULL" else "$key = ?" } to
+            cells.values.filterNotNull().toTypedArray()
+
+        fun matchesVerified(expected: String?, expectedMine: Boolean) =
+            canDelete && isIncoming != expectedMine && expected != null && fingerprint == expected
+    }
+
+    fun uri(isMms: Boolean, id: Long): Uri = ContentUris.withAppendedId(
+        if (isMms) Telephony.Mms.CONTENT_URI else Telephony.Sms.CONTENT_URI, id
+    )
+
+    fun read(context: Context, isMms: Boolean, id: Long): Snapshot? {
+        if (id <= 0) return null
+        fun query(columns: Array<String>): Snapshot? = context.contentResolver.query(
+            uri(isMms, id), columns, null, null, null
+        )?.use { cursor ->
+            if (!cursor.moveToFirst()) null
+            else Snapshot(id, isMms, columns.mapIndexed { index, key -> key to cursor.getString(index) }.toMap())
+        }
+        val columns = if (isMms) mms else sms
+        return try { query(columns) } catch (_: IllegalArgumentException) {
+            runCatching { query(columns.filterNot { it == "sub_id" || it == "date_sent" }.toTypedArray()) }.getOrNull()
+        } catch (_: Exception) { null }
+    }
+
+    fun digest(vararg components: String?): String = digestBytes(components.map { it?.toByteArray(Charsets.UTF_8) })
+
+    fun incomingSmsDigest(subId: Int, format: String?, pdus: Array<*>?): String? {
+        if (subId < 0 || pdus == null || pdus.size !in 1..255) return null
+        val parts = pdus.map { (it as? ByteArray)?.takeIf { pdu -> pdu.size in 1..4096 } ?: return null }
+        return digestBytes(listOf("sms-pdu".toByteArray(), subId.toString().toByteArray(),
+            format?.toByteArray(Charsets.UTF_8)) + parts)
+    }
+
+    private fun digestBytes(components: List<ByteArray?>): String {
+        val sha = MessageDigest.getInstance("SHA-256")
+        for (component in components) {
+            sha.update(ByteBuffer.allocate(4).putInt(component?.size ?: -1).array())
+            component?.let { sha.update(it) }
+        }
+        return sha.digest().joinToString("") { "%02x".format(it) }
+    }
+}

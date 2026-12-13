@@ -151,7 +151,7 @@ class Prefs(context: Context) {
     // phantom duplicate messages. Opt-in, with that warning in Settings.
     val requestReadReports: Boolean get() = sp.getBoolean("request_read_reports", false)
     // answer other people's read-report requests when the user reads
-    val respondReadReports: Boolean get() = sp.getBoolean("respond_read_reports", true)
+    val respondReadReports: Boolean get() = sp.getBoolean("respond_read_reports_opt_in", false)
     // center D-pad key = Send while the cursor is in the message box
     val sendOnLeft: Boolean get() = sp.getBoolean("send_on_left", false)
     val saveToSd: Boolean get() = sp.getBoolean("save_to_sd", false)
@@ -165,16 +165,62 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putBoolean("learned_numbers_reset_v99", v).apply()
     // typed digits in the recipient box also match names by keypad letters
     val t9ContactMatch: Boolean get() = sp.getBoolean("t9_contact_match", true)
-    // per-conversation compose drafts, autosaved on leaving the thread
-    fun draft(convoId: Long): String = sp.getString("draft_$convoId", "") ?: ""
-    fun draftAttachments(convoId: Long): String = sp.getString("draft_att_$convoId", "") ?: ""
-    fun setDraftAttachments(convoId: Long, v: String) {
-        if (v.isBlank()) sp.edit().remove("draft_att_$convoId").apply()
-        else sp.edit().putString("draft_att_$convoId", v).apply()
+    internal data class StoredDraft(
+        val text: String,
+        val attachments: String,
+        val start: Int,
+        val end: Int,
+        val generation: Long,
+        val recipients: String?,
+        val recipientQuery: String,
+        val groupMode: Int?
+    )
+
+    internal fun storedDraft(convoId: Long): StoredDraft = synchronized(draftGuard) {
+        val text = sp.getString("draft_$convoId", "").orEmpty()
+        val start = sp.getInt("draft_start_$convoId", text.length).coerceIn(0, text.length)
+        val end = sp.getInt("draft_end_$convoId", start).coerceIn(0, text.length)
+        StoredDraft(text, sp.getString("draft_att_$convoId", "").orEmpty(), start, end,
+            sp.getLong("draft_generation_$convoId", 0L),
+            sp.getString("draft_recipients_$convoId", null),
+            sp.getString("draft_recipient_query_$convoId", "").orEmpty(),
+            sp.getInt("draft_group_mode_$convoId", -1).takeIf { it >= 0 })
     }
-    fun setDraft(convoId: Long, v: String) {
-        if (v.isBlank()) sp.edit().remove("draft_$convoId").apply()
-        else sp.edit().putString("draft_$convoId", v).apply()
+
+    fun draft(convoId: Long): String = storedDraft(convoId).text
+    fun draftAttachments(convoId: Long): String = storedDraft(convoId).attachments
+
+    internal fun saveDraftSnapshot(
+        convoId: Long, generation: Long, text: String, attachments: String, start: Int, end: Int,
+        recipients: String? = null, recipientQuery: String = "", groupMode: Int? = null
+    ): Boolean = synchronized(draftGuard) {
+        if (storedDraft(convoId).generation != generation) return@synchronized false
+        sp.edit().putString("draft_$convoId", text).putString("draft_att_$convoId", attachments)
+            .putInt("draft_start_$convoId", start.coerceIn(0, text.length))
+            .putInt("draft_end_$convoId", end.coerceIn(0, text.length))
+            .apply {
+                if (recipients != null) {
+                    putString("draft_recipients_$convoId", recipients)
+                    putString("draft_recipient_query_$convoId", recipientQuery)
+                    if (groupMode != null) putInt("draft_group_mode_$convoId", groupMode)
+                }
+            }.apply()
+        true
+    }
+
+    /** Invalidate open composers only after an explicitly confirmed whole-thread deletion. */
+    internal fun invalidateDraft(convoId: Long) = synchronized(draftGuard) {
+        val next = storedDraft(convoId).generation + 1L
+        sp.edit().remove("draft_$convoId").remove("draft_att_$convoId")
+            .remove("draft_start_$convoId").remove("draft_end_$convoId")
+            .remove("draft_recipients_$convoId").remove("draft_recipient_query_$convoId")
+            .remove("draft_group_mode_$convoId")
+            .putLong("draft_generation_$convoId", next).apply()
+    }
+
+    fun setDraft(convoId: Long, value: String) = synchronized(draftGuard) {
+        val current = storedDraft(convoId)
+        saveDraftSnapshot(convoId, current.generation, value, current.attachments, value.length, value.length)
     }
 
     // "tid:messageId" pairs for telephony rows that are broadcast copies —
@@ -353,6 +399,7 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putLong("contacts_refreshed_at", v).apply()
 
     companion object {
+        private val draftGuard = Any()
         const val KEY_DB_REBUILT = "db_rebuilt"
         @Volatile private var instance: Prefs? = null
         fun get(context: Context): Prefs = instance ?: synchronized(this) {

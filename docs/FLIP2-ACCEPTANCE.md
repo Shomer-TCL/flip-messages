@@ -96,3 +96,42 @@ were verified. Keep logs redacted; screenshots should use synthetic data.
   that received the push.
 - Hold Up to fetch older rows, then immediately move into Reply while an MMS
   arrives. The reply field and caret must stay put unless you move them.
+
+### Keypad, identity, and send-state regression pass
+
+These are regression checks for the existing app. This section does not add a
+feature, require a real contact, or establish hardware behavior from host tests.
+
+- With a draft and a partly entered recipient, open suggestions and press the
+  physical Send soft key without choosing a number. Nothing should be queued.
+  Start a key press in an Options or search state and release it in a Send state.
+  Repeats or releases from the previous window must not submit a draft.
+- Hold OK on a message while an incoming update rebinds rows, while opening a
+  dialog, and while leaving the window. Only the same stable message may get a
+  menu, and no orphaned release may click another message. With Send-on-left,
+  Down must not land on an empty soft-key label. Back from a notification-launched
+  thread should behave the same on the header and the physical key.
+- Jump to older history from Search while newer items are unread. Only eligible
+  bubbles sufficiently visible in the focused window count as read. A hidden or
+  keyword-blocked MMS must not send a read receipt. Exercise receipt opt-in/off,
+  two SIMs, original line removed, and a repeat attempt for the same provider row.
+- Import and sync two distinct provider SMS rows with the same text in quick
+  succession, and two photos sharing a caption but different carrier IDs.
+  Keep both. Compare repeated imports of the same exact rows and a provider
+  rebuild with stale numeric IDs. The other row must not inherit status, be
+  hidden, or be deleted. Keep an unmatched email-gateway error visible without
+  changing an unrelated outgoing message.
+- Queue a synthetic test from an identified line. Change the default SIM and try
+  Retry and a due schedule; never switch to the other number silently. Revoke
+  the default SMS role mid-flow. Withhold a radio callback without closing the
+  process: status becomes unconfirmed, never an automatic second send.
+- Confirm Delete thread separately from Cancel/Keep locked with an existing
+  body, attachment and cursor. A confirmed deletion must not resurrect the old
+  draft from a closing editor; an incomplete message deletion should not erase
+  an unrelated draft. Do not check these flows against the only copy of a
+  conversation.
+- On confirmed target firmware, test the existing outer-screen alert for one
+  SMS, one MMS, and two threads while closed; read one and then both. Hide or mute
+  a chat, clear the shade, and change the SMS role. Distinguish the generic cover
+  notification count from the dedicated stock envelope. A stock-system package
+  check is not a reason for Messages to spoof a package or broadcast content.

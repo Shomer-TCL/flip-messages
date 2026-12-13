@@ -99,9 +99,6 @@ class Repo private constructor(private val context: Context) {
     // times across sync passes — spamming rejection notes and failing the
     // NEXT email message. Memory set for this run; the provider row's read
     // flag makes it restart-proof.
-    private val readRecScanLogged =
-        java.util.Collections.synchronizedSet(HashSet<Long>())
-
     private val bounceProcessed =
         java.util.Collections.synchronizedSet(HashSet<Long>())
 
@@ -137,6 +134,17 @@ class Repo private constructor(private val context: Context) {
         db.conversations().byKey(key)?.let { return it }
         val legacy = db.conversations().byKey(PhoneUtils.legacyConvoKey(addresses)) ?: return null
         return legacy.takeIf { PhoneUtils.convoKey(it.addressList()) == key }
+    }
+
+    private suspend fun routeProviderGroup(addresses: List<String>): ConversationEntity = convoMutex.withLock {
+        val precise = PhoneUtils.convoKey(addresses)
+        val wireKey = "wire-mms:$precise"
+        db.conversations().byKey(wireKey)?.let { return@withLock it }
+        findConversationForAddresses(addresses)?.takeIf { it.groupMode == GroupMode.GROUP_MMS }
+            ?.let { return@withLock it }
+        val convo = ConversationEntity(convoKey = wireKey, addresses = addresses.joinToString("|"),
+            isGroup = true, groupMode = GroupMode.GROUP_MMS)
+        db.conversations().byKey(wireKey) ?: convo.copy(id = db.conversations().insert(convo))
     }
 
     suspend fun getOrCreateConversation(addresses: List<String>): ConversationEntity = convoMutex.withLock {
@@ -220,7 +228,8 @@ class Repo private constructor(private val context: Context) {
                 val current = db.messages().retentionVictim(m.id) ?: return@withTransaction null
                 if (current.convoId != convoId) return@withTransaction null
                 val owned = db.parts().byMessage(current.id)
-                deleteFromTelephony(current)
+                // Automatic retention must not claim a deletion that the phone refused.
+                if (!deleteFromTelephony(current)) return@withTransaction null
                 db.parts().deleteByMessage(current.id)
                 db.elements().deleteByMessage(current.id)
                 db.messages().hardDelete(current.id)
@@ -306,67 +315,80 @@ class Repo private constructor(private val context: Context) {
         return ""
     }
 
+    /** Legacy links may prevent twins when the complete row still matches, but
+     * never become deletion authority retroactively. New links are exact stamps. */
+    private suspend fun matchingMmsIdentity(
+        snapshot: ProviderMessageIdentity.Snapshot, sender: String? = null, sentOnly: Boolean = false
+    ): Boolean {
+        val carrierId = snapshot.carrierId ?: return false
+        if (snapshot.line < 0) return false
+        val box = if (sentOnly) Telephony.Mms.MESSAGE_BOX_SENT else Telephony.Mms.MESSAGE_BOX_INBOX
+        val type = if (sentOnly) 128 else 132
+        val matches = runCatching {
+            context.contentResolver.query(Telephony.Mms.CONTENT_URI, arrayOf("_id"),
+                "m_id = ? AND sub_id = ? AND msg_box = ? AND m_type = ? AND _id != ?",
+                arrayOf(carrierId, snapshot.line.toString(), box.toString(), type.toString(), snapshot.id.toString()),
+                null)?.use { rows ->
+                buildList { while (rows.moveToNext()) add(rows.getLong(0)) }
+            }
+        }.getOrNull().orEmpty()
+        for (id in matches) {
+            val candidate = ProviderMessageIdentity.read(context, true, id) ?: continue
+            if (candidate.carrierId != carrierId || candidate.line != snapshot.line) continue
+            val msg = linkedProviderRow(candidate) ?: continue
+            if (sentOnly) {
+                if (msg.isMine && msg.providerFingerprint != null) return true
+            } else if (!msg.isMine && !MmsStub.isStub(msg.body) && msg.address == sender) return true
+        }
+        return false
+    }
+
+    private suspend fun linkedProviderRow(snapshot: ProviderMessageIdentity.Snapshot): MessageEntity? {
+        val candidates = db.messages().providerCandidates(snapshot.id, snapshot.isMms)
+        candidates.firstOrNull { it.providerFingerprint == snapshot.fingerprint }?.let { return it }
+        val legacy = candidates.filter { it.providerFingerprint == null && it.isMine != snapshot.isIncoming }
+        if (legacy.isEmpty()) return null
+        val date = snapshot.cells["date"]?.toLongOrNull() ?: return null
+        if (!snapshot.isMms) {
+            return legacy.singleOrNull { it.date == date && it.body == snapshot.cells["body"].orEmpty() &&
+                it.address == snapshot.cells["address"] && (it.subId < 0 || it.subId == snapshot.line) }
+        }
+        if (!snapshot.canDelete || legacy.none { it.date / 1000 == date }) return null
+        val type = if (snapshot.isIncoming) 137 else 151
+        val addresses = runCatching {
+            context.contentResolver.query(
+                Uri.parse("content://mms/${snapshot.id}/addr"), arrayOf("address"), "type = ?",
+                arrayOf(type.toString()), null
+            )?.use { rows ->
+                buildSet {
+                    while (rows.moveToNext()) rows.getString(0)?.takeIf { it.isNotBlank() && it != "insert-address-token" }
+                        ?.let { add(it.trim()) }
+                }
+            }
+        }.getOrNull().orEmpty()
+        return legacy.singleOrNull { it.date / 1000 == date && addresses.isNotEmpty() &&
+            it.address.split('|').map(String::trim).toSet() == addresses &&
+            (it.subId < 0 || it.subId == snapshot.line) }
+    }
+
     // ============================== Incoming ==============================
 
     /** Store an incoming SMS. Also writes it to the system provider (default-app duty).
      *  Returns the stored message + its conversation, or null when the sender is number-blocked. */
     suspend fun receiveSms(
-        address: String, body: String, date: Long, subId: Int, sentAt: Long = 0L
+        address: String, body: String, date: Long, subId: Int, sentAt: Long = 0L, pduDigest: String? = null
     ): Pair<MessageEntity, ConversationEntity>? = withContext(Dispatchers.IO) {
         if (isNumberBlocked(address)) return@withContext null
-        // provider row + our row as one step: the sync pass can no longer see
-        // the provider row before our row exists and add a second copy
-        smsInsertMutex.withLock { receiveSmsLocked(address, body, date, subId, sentAt) }
-    }
-
-    /** a TRUE re-delivery is the same SMS again: same sender,
-     *  same text AND the same network time stamp (the service centre's
-     *  stamp inside the SMS, [sentAt]). It is kept in the system store's
-     *  date_sent column, so look there. */
-    private fun isRedelivery(address: String, body: String, sentAt: Long): Boolean {
-        if (sentAt <= 0L || body.isBlank()) return false
-        return try {
-            context.contentResolver.query(Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID),
-                "${Telephony.Sms.TYPE} = ? AND ${Telephony.Sms.ADDRESS} = ? AND " +
-                    "${Telephony.Sms.BODY} = ? AND ${Telephony.Sms.DATE_SENT} = ?",
-                arrayOf(Telephony.Sms.MESSAGE_TYPE_INBOX.toString(), address, body, sentAt.toString()),
-                null)?.use { it.moveToFirst() } ?: false
-        } catch (_: Exception) { false }
+        smsInsertMutex.withLock { receiveSmsLocked(address, body, date, subId, sentAt, pduDigest) }
     }
 
     private suspend fun receiveSmsLocked(
-        address: String, body: String, date: Long, subId: Int, sentAt: Long
+        address: String, body: String, date: Long, subId: Int, sentAt: Long, pduDigest: String?
     ): Pair<MessageEntity, ConversationEntity>? {
-        // only a true re-delivery (same sender, text AND network
-        // time stamp) is dropped. Before, ANY same text from the same person
-        // within 10 s was dropped ("ok" then "ok" lost the second one).
-        if (isRedelivery(address, body, sentAt)) {
-            com.shomer.messages.util.DiagLog.log(
-                context, "sms-ingest", "duplicate SMS re-delivery from $address skipped (same network stamp)")
-            return null
-        }
-        // a text the user sent to their OWN number comes back as an
-        // incoming copy. Pair it with the sent one (oldest unpaired sent text
-        // with the same words in the last 15 min) and show it once: the sent
-        // bubble gets "Delivered". Each echo pairs with one sent copy, so
-        // sending "ok" twice still shows two. Only when the sender is known
-        // to be this phone's own number (SIM or learned), never for others.
-        if (body.isNotBlank() && PhoneUtils.normalize(address).let { n ->
-                n.isNotEmpty() && n in ownNumbers }) {
-            val c0 = getOrCreateConversation(listOf(address))
-            val sent = db.messages().unpairedSelfSent(c0.id, body, date - 15 * 60_000L, date + 60_000L)
-            if (sent != null) {
-                db.messages().appendDeliveryDebug(sent.id, "[self-echo]")
-                if (sent.status == MsgStatus.SENT || sent.status == MsgStatus.SENDING) {
-                    db.messages().setStatus(sent.id, MsgStatus.DELIVERED)
-                }
-                refreshConversation(c0.id)
-                ChangeBus.ping()
-                com.shomer.messages.util.DiagLog.log(
-                    context, "sms-ingest", "text to own number: incoming copy paired with sent #${sent.id}")
-                return null
-            }
-        }
+        if (pduDigest != null && db.messages().hasInboundPdu(pduDigest)) return null
+        // A text to the device's own number can legitimately produce a
+        // separate incoming row. Without an exact outgoing carrier identity,
+        // don't drop it or claim delivery merely because the words match.
 
         // 1) system provider (OS compatibility)
         val telephonyId = try {
@@ -379,8 +401,16 @@ class Repo private constructor(private val context: Context) {
                 put(Telephony.Sms.READ, 0)
                 put(Telephony.Sms.SEEN, 0)
                 put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_INBOX)
+                if (subId >= 0) put("sub_id", subId)
             }
-            context.contentResolver.insert(Telephony.Sms.CONTENT_URI, values)?.lastPathSegment?.toLongOrNull()
+            val id = try {
+                context.contentResolver.insert(Telephony.Sms.CONTENT_URI, values)
+            } catch (e: IllegalArgumentException) {
+                if (subId < 0) throw e
+                values.remove("sub_id")
+                context.contentResolver.insert(Telephony.Sms.CONTENT_URI, values)
+            }
+            id?.lastPathSegment?.toLongOrNull()
         } catch (_: Exception) { null }
 
         // 2) our DB
@@ -390,7 +420,9 @@ class Repo private constructor(private val context: Context) {
             convoId = convo.id, address = address, body = body, date = date,
             isMine = false, status = MsgStatus.RECEIVED, read = false,
             subId = subId, blockedByKeyword = blocked,
-            telephonyId = telephonyId, telephonyIsMms = false
+            telephonyId = telephonyId, telephonyIsMms = false,
+            providerFingerprint = telephonyId?.let { ProviderMessageIdentity.read(context, false, it)?.fingerprint },
+            inboundPduDigest = pduDigest
         )
         val id = db.messages().insert(msg)
         com.shomer.messages.ui.IncomingArrivals.record(context)
@@ -402,29 +434,41 @@ class Repo private constructor(private val context: Context) {
 
     // ============================== Auto-reply ==============================
 
-    /** Fire-and-forget auto-reply for a freshly stored incoming message.
-     *  The decision (AutoReply.decide) writes its bookkeeping synchronously so
-     *  two arrivals a second apart can't both pass the frequency window; the
-     *  reply itself waits out the configured delay and is cancelled when a
-     *  newer message lands in the conversation first (the user answered it
-     *  themselves). */
+    private val autoReplyMutex = Mutex()
+
+    /** Re-evaluate current preferences, stored source and originating line at actual send time. */
     fun maybeAutoReply(convo: ConversationEntity, msg: MessageEntity) {
         scope.launch {
             try {
-                if (msg.blockedByKeyword) return@launch
-                val p = Prefs.get(context)
-                val text = AutoReply.decide(p, convo, msg) ?: return@launch
-                val delayMs = p.arDelaySeconds.coerceIn(0, 120) * 1000L
+                val prefs = Prefs.get(context)
+                if (msg.blockedByKeyword || !prefs.arEnabled ||
+                    AutoReply.senderForReply(prefs, convo, msg) == null ||
+                    !Sender.canUseSubscription(context, msg.subId)
+                ) return@launch
+                val delayMs = prefs.arDelaySeconds.coerceIn(0, 120) * 1000L
                 if (delayMs > 0) kotlinx.coroutines.delay(delayMs)
-                val newest = db.messages().newest(convo.id)
-                if (newest != null && newest.id != msg.id && newest.date >= msg.date) {
-                    return@launch
+                autoReplyMutex.withLock {
+                    val live = db.messages().byId(msg.id) ?: return@withLock
+                    val current = db.conversations().byId(convo.id) ?: return@withLock
+                    if (live.convoId != current.id || live.deletedAt != null || live.isMine ||
+                        live.blockedByKeyword || current.hidden || NotesChat.isNotes(current) ||
+                        db.messages().newest(current.id)?.id != live.id ||
+                        !Sender.canUseSubscription(context, live.subId)
+                    ) return@withLock
+                    val sender = AutoReply.senderForReply(prefs, current, live) ?: return@withLock
+                    if (isNumberBlocked(sender) || matchesKeyword(live.body, sender)) return@withLock
+                    // Explicit group auto-reply opt-in can respond to the sender, never the whole group.
+                    val destination = if (current.isGroup) getOrCreateConversation(listOf(sender)) else current
+                    if (destination.isGroup || destination.hidden || NotesChat.isNotes(destination)) return@withLock
+                    val text = AutoReply.decide(prefs, current, live) ?: return@withLock
+                    queueText(destination.id, text, null, requiredLine = live.subId,
+                        exactRecipient = sender, explainBlocked = false)
                 }
-                val addr = convo.addressList().firstOrNull().orEmpty()
-                sendText(convo.id, text)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 com.shomer.messages.util.DiagLog.log(
-                    context, "auto-reply", "send failed: ${e.message}")
+                    context, "auto-reply", "send failed: ${e.javaClass.simpleName}")
             }
         }
     }
@@ -435,6 +479,8 @@ class Repo private constructor(private val context: Context) {
         if (messageUri.scheme != "content" || messageUri.authority != "mms") return@withContext
         val mmsId = messageUri.lastPathSegment?.toLongOrNull()?.takeIf { it > 0 } ?: return@withContext
         val exact = android.content.ContentUris.withAppendedId(Telephony.Mms.CONTENT_URI, mmsId)
+        val source = ProviderMessageIdentity.read(context, true, mmsId) ?: return@withContext
+        if (com.shomer.messages.util.BroadcastCopies.suppressed(context, source)) return@withContext
         val date = context.contentResolver.query(
             exact, arrayOf(Telephony.Mms.DATE, Telephony.Mms.MESSAGE_BOX, Telephony.Mms.MESSAGE_TYPE),
             null, null, null
@@ -446,7 +492,7 @@ class Repo private constructor(private val context: Context) {
         val result = mmsIngestMutex.withLock {
             val inbox = Telephony.Mms.MESSAGE_BOX_INBOX
             val ingested = ingestMmsLocked(mmsId, date, inbox, bulk = false)
-            val msg = (ingested?.first ?: db.messages().byTelephonyMms(mmsId))
+            val msg = (ingested?.first ?: linkedProviderRow(source))
                 ?.takeUnless { it.isMine || MmsStub.isStub(it.body) } ?: return@withLock null
             val convo = ingested?.second ?: db.conversations().byId(msg.convoId) ?: return@withLock null
             if (db.messages().claimIncomingNotice(msg.id) != 1) null else msg to convo
@@ -578,129 +624,41 @@ class Repo private constructor(private val context: Context) {
 
     @SuppressLint("Range")
     suspend fun ingestMms(
-        mmsId: Long, dateMs: Long, msgBox: Int, bulk: Boolean = false, repairOnly: Boolean = false
+        mmsId: Long, dateMs: Long, msgBox: Int, bulk: Boolean = false, repairOnly: Boolean = false,
+        forceStub: Boolean = false
     ): Pair<MessageEntity, ConversationEntity>? = withContext(Dispatchers.IO) {
-        mmsIngestMutex.withLock { ingestMmsLocked(mmsId, dateMs, msgBox, bulk, repairOnly) }
+        mmsIngestMutex.withLock { ingestMmsLocked(mmsId, dateMs, msgBox, bulk, repairOnly, forceStub) }
     }
 
     private suspend fun ingestMmsLocked(
-        mmsId: Long, dateMs: Long, msgBox: Int, bulk: Boolean, repairOnly: Boolean = false
+        mmsId: Long, dateMs: Long, msgBox: Int, bulk: Boolean, repairOnly: Boolean = false,
+        forceStub: Boolean = false
     ): Pair<MessageEntity, ConversationEntity>? = withContext(Dispatchers.IO) {
-        // broadcast copies are machinery of the broadcast illusion — the one
-        // real message already lives in the broadcast conversation. EVERY
-        // ingest route (sync loops, sent-confirmation, push) funnels through
-        // here, so this is the single authoritative guard against the copy
-        // reappearing as a "new" message in the one-to-one thread.
-        if (com.shomer.messages.util.BroadcastCopies.isCopy(context, mmsId)) {
-            if (msgBox == Telephony.Mms.MESSAGE_BOX_INBOX) logIngestDrop(mmsId, "broadcast-copy")
-            return@withContext null
-        }
         val resolver = context.contentResolver
-        val isMine = msgBox != Telephony.Mms.MESSAGE_BOX_INBOX
-
-        val repairRead = if (repairOnly) {
-            if (db.messages().byTelephonyMms(mmsId) != null) return@withContext null
-            val box = resolver.query(
-                android.content.ContentUris.withAppendedId(Telephony.Mms.CONTENT_URI, mmsId),
-                arrayOf("m_type", "msg_box", "read"), null, null, null
-            )?.use { c ->
-                if (!c.moveToFirst()) null else Triple(c.getInt(0), c.getInt(1), c.getInt(2) != 0)
+        val snapshot = ProviderMessageIdentity.read(context, true, mmsId) ?: return@withContext null
+        if (snapshot.cells["msg_box"]?.toIntOrNull() != msgBox) return@withContext null
+        val isMine = !snapshot.isIncoming
+        if (com.shomer.messages.util.BroadcastCopies.suppressed(context, snapshot)) return@withContext null
+        if (isMine && com.shomer.messages.util.BroadcastCopies.messageIdFor(context, snapshot) != null)
+            return@withContext null
+        val repairRead = if (repairOnly || bulk) {
+            val box = resolver.query(ProviderMessageIdentity.uri(true, mmsId),
+                arrayOf("m_type", "msg_box", "read"), null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) null else Triple(cursor.getInt(0), cursor.getInt(1), cursor.getInt(2) != 0)
             } ?: return@withContext null
-            if (msgBox != box.second || !RepairImportPolicy.isCompletedMms(box.first, box.second)) return@withContext null
+            if (msgBox != box.second || (repairOnly && !RepairImportPolicy.isCompletedMms(box.first, box.second)))
+                return@withContext null
             box.third
         } else false
 
-        // phantom-MMS-via-email diagnostics: every ingest of a row involving
-        // an email address gets a line, so a ghost message can be traced to
-        // the exact telephony row and box that produced it
-        run {
-            try {
-                context.contentResolver.query(
-                    android.net.Uri.parse("content://mms/$mmsId/addr"),
-                    arrayOf("address", "type"), null, null, null
-                )?.use { c ->
-                    val sb = StringBuilder()
-                    while (c.moveToNext()) {
-                        val a = c.getString(0) ?: continue
-                        if (a.contains("@")) sb.append("[t=${c.getInt(1)}]$a ")
-                    }
-                    if (sb.isNotEmpty() && emailDiagLogged.add(mmsId)) {
-                        com.shomer.messages.util.DiagLog.log(
-                            context, "mms-email",
-                            "ingest tid=$mmsId box=$msgBox addrs: $sb"
-                        )
-                    }
-                    if (msgBox == Telephony.Mms.MESSAGE_BOX_INBOX &&
-                        sb.contains("MAILER-DAEMON", ignoreCase = true)
-                    ) {
-                        // SUPPRESSION is unconditional — the 0.9.106 gate
-                        // wrapped it together with the side effects, so an
-                        // already-processed bounce row fell through to normal
-                        // ingest and appeared as a blank MAILER-DAEMON message
-                        // (08-09 21:51 log, msg=1065). Side effects run once.
-                        if (!repairOnly && bounceProcessed.add(mmsId) && !bounceRowDone(mmsId)) {
-                        markBounceRowDone(mmsId)
-                        // the carrier bounced an email-MMS (spam rejection).
-                        // The bounce PDU has no displayable text — ingesting it
-                        // produced a BLANK message "from unknown". Instead:
-                        // mark the pending original FAILED, drop a system line
-                        // into ITS conversation saying why, and suppress the
-                        // bounce entirely.
-                        val cutoff = System.currentTimeMillis() - 2L * 3600 * 1000
-                        // only messages the carrier CONFIRMED (post send-conf)
-                        // can be failed by a bounce — the 08-09 log shows a
-                        // stale bounce re-run marking a message FAILED while
-                        // it was still SENDING, before its own conf arrived
-                        db.messages().ownEmailSince(cutoff)
-                            .firstOrNull {
-                                it.status == MsgStatus.SENT ||
-                                    it.status == MsgStatus.DELIVERED ||
-                                    // a send whose conf never came (builder
-                                    // fallback limbo) may only exist as a
-                                    // long-stuck SENDING — a bounce is
-                                    // allowed to fail it after a minute
-                                    (it.status == MsgStatus.SENDING &&
-                                        System.currentTimeMillis() - it.date > 60_000L)
-                            }?.let { orig ->
-                                db.messages().setStatus(orig.id, MsgStatus.FAILED)
-                                db.messages().insert(
-                                    MessageEntity(
-                                        convoId = orig.convoId,
-                                        address = com.shomer.messages
-                                            .ui.MessageRow.SYSTEM_ADDRESS,
-                                        body = context.getString(
-                                            com.shomer.messages
-                                                .R.string.carrier_rejected_note
-                                        ),
-                                        date = System.currentTimeMillis(),
-                                        isMine = false,
-                                        status = MsgStatus.RECEIVED,
-                                        read = true, elementsExtracted = true
-                                    )
-                                )
-                                refreshConversation(orig.convoId)
-                                com.shomer.messages.util.DiagLog.log(
-                                    context, "mms-email",
-                                    "carrier bounce: marked msg=${orig.id} " +
-                                        "(${orig.address}) FAILED + note added"
-                                )
-                            }
-                        }
-                        com.shomer.messages.util.DiagLog.log(
-                            context, "mms-email",
-                            "carrier bounce tid=$mmsId suppressed (blank phantom)"
-                        )
-                        return@withContext null
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-
+        // Uncorrelated email delivery notices are ordinary inbox items. An
+        // address label is not a receipt for any one outgoing message.
         // the content observer and the MMS receiver can both try to ingest the same
         // message; the loser of that race used to create a blank duplicate. Ingest
         // each telephony row exactly once — and if the first pass caught it before
         // its text parts were written (blank body), heal it now instead.
-        db.messages().byTelephonyMms(mmsId)?.let { existing ->
+        linkedProviderRow(snapshot)?.let { existing ->
+            if (repairOnly || existing.deletedAt != null) return@withContext null
             if (existing.isMine) {
                 // the engine moves the box (outbox -> sent/failed) after we linked:
                 // reflect reality on our row
@@ -738,11 +696,12 @@ class Repo private constructor(private val context: Context) {
                 }
             }
         }
-        val carrierCopies = MmsPushReceiver.copies(context, receivingSim, location, trId)
+        val carrierCopies = if (!trId.isNullOrBlank())
+            MmsPushReceiver.copies(context, receivingSim, location, trId) else emptyList()
         if (repairOnly && !RepairImportPolicy.isCompletedMms(mType, msgBox)) return@withContext null
         if (mType == 130) {
             if (carrierCopies.any { it.type == 132 }) return@withContext null
-            if (Prefs.get(context).autoDownloadMms && MmsPushReceiver.startAutomatic(context, mmsId)) {
+            if (!forceStub && Prefs.get(context).autoDownloadMms && MmsPushReceiver.startAutomatic(context, mmsId)) {
                 return@withContext null
             }
             // No active download: show the same tappable row as manual mode,
@@ -766,32 +725,17 @@ class Repo private constructor(private val context: Context) {
             return@withContext null
         }
 
-        // A carrier transaction ID is not globally unique. Match a downloaded
-        // copy or pending notification only on the same SIM and exact location.
-        if (repairOnly && mType == 132 && carrierCopies.any {
-                it.id != mmsId && it.type == 132 && db.messages().byTelephonyMms(it.id) != null
-            }
-        ) return@withContext null
-        if (!repairOnly && mType == 132 && carrierCopies.isNotEmpty()) {
+        // A notification-ind stub and its retrieved payload share a physical line,
+        // content location and transaction. Only remove the exact app-side stub;
+        // don't delete a previously retrieved provider row to pick richer media.
+        if (!repairOnly && mType == 132 && !trId.isNullOrBlank()) {
             for (copy in carrierCopies) {
-                if (copy.id == mmsId) continue
-                if (copy.type == 130) {
-                    val stub = db.messages().byTelephonyMms(copy.id)
-                    if (stub != null && MmsStub.isStub(stub.body)) {
-                        db.messages().hardDelete(stub.id)
-                        refreshConversation(stub.convoId)
-                    }
-                } else if (copy.type == 132) {
-                    val existing = db.messages().byTelephonyMms(copy.id) ?: continue
-                    if (MmsStub.isStub(existing.body)) continue
-                    val betterAudio = copyHasPlayableAudio(mmsId) && !messageHasPlayableAudio(existing.id)
-                    if (betterAudio) {
-                        // Preserve the existing playable-audio repair, but
-                        // only after exact same-SIM and location matching.
-                        deleteMessage(existing.id)
-                    } else {
-                        return@withContext null
-                    }
+                if (copy.id == mmsId || copy.type != 130) continue
+                val oldSource = ProviderMessageIdentity.read(context, true, copy.id) ?: continue
+                val stub = linkedProviderRow(oldSource) ?: continue
+                if (MmsStub.isStub(stub.body)) {
+                    db.messages().hardDelete(stub.id)
+                    refreshConversation(stub.convoId)
                 }
             }
         }
@@ -815,76 +759,13 @@ class Repo private constructor(private val context: Context) {
             }
         } catch (_: Exception) {}
 
-        // GOOGLE VOICE GROUP ECHO: when a group includes a Google Voice number,
-        // the GV relay re-broadcasts the sender's own message BACK to the sender.
-        // It arrives as a normal incoming MMS whose From is THIS PHONE's number
-        // and whose Message-ID is the m_id of the message we just sent (field
-        // log 07-27: sent m_id=…0203 returned 2s later as tr_id=…020302, was
-        // downloaded with From=own number, and the app then sent a read
-        // receipt to ITSELF). Ingesting it created a phantom conversation
-        // showing our own message as received — and replies to that phantom
-        // went 1:1 to the GV number, echoing again. The real message already
-        // lives in the group thread as our sent copy, so suppress the echo
-        // entirely and delete the telephony row: that keeps the content
-        // observer from re-ingesting it and the read-receipt scanner from
-        // answering its rr=128 request. Detection is belt-and-suspenders:
-        // Message-ID matching one of OUR sent rows is airtight; From being an
-        // own number is the fallback for relays that rewrite the m_id. The
-        // log line records which signal fired so field logs can tell us if
-        // the fallback ever carries the load alone.
-        if (!isMine) {
-            logOwnNumbersSnapshotOnce()
-            val echoByMid = try {
-                var hit = false
-                resolver.query(Uri.parse("content://mms"), arrayOf("m_id"),
-                    "_id = ?", arrayOf(mmsId.toString()), null)?.use { c ->
-                    if (c.moveToFirst()) {
-                        val mid = c.getString(0)
-                        if (!mid.isNullOrBlank()) {
-                            resolver.query(Uri.parse("content://mms"), arrayOf("_id"),
-                                "m_id = ? AND msg_box = " +
-                                    Telephony.Mms.MESSAGE_BOX_SENT + " AND _id != ?",
-                                arrayOf(mid, mmsId.toString()), null)?.use { sent ->
-                                hit = sent.count > 0
-                            }
-                        }
-                    }
-                }
-                hit
-            } catch (_: Exception) { false }
-            val echoByFrom = from.isNotEmpty() &&
-                from.all { PhoneUtils.normalize(it) in ownNumbers }
-            if (echoByMid) {
-                // GRADUATED (post-0.9.99 field logs clean, pollution fixed):
-                // an incoming MMS whose Message-ID matches OUR OWN sent row is
-                // the relay handing our message back (Google Voice groups).
-                // The message already exists as our sent copy — skip creating
-                // a duplicate. NON-DESTRUCTIVE by hard rule: the provider row
-                // stays; only its read-report request is neutralized so the
-                // scanner never sends a read receipt to ourselves again.
-                com.shomer.messages.util.DiagLog.log(
-                    context, "mms-ingest",
-                    "self-echo (m_id match) skipped tid=$mmsId — relay copy " +
-                        "of our own send; provider row kept, rr neutralized"
-                )
-                if (!repairOnly) try {
-                    val cv = android.content.ContentValues(2).apply {
-                        put("rr", 0); put("read", 1)
-                    }
-                    resolver.update(Uri.parse("content://mms/$mmsId"), cv, null, null)
-                } catch (_: Exception) {}
-                return@withContext null
-            } else if (echoByFrom) {
-                // From-is-own without an m_id match has never been observed on
-                // a true echo in the field (the one time it fired alone, the
-                // own-number set was polluted). Stays detection-only.
-                com.shomer.messages.util.DiagLog.log(
-                    context, "mms-ingest",
-                    "self-echo candidate (from-only) tid=$mmsId " +
-                        "from=${from.joinToString()} — detection only, ingesting"
-                )
-            }
-        }
+        // A self-echo needs both an exact carrier ID on this line and a
+        // sender from an actual SIM; learned or ambiguous addresses prove nothing.
+        val wireSender = from.singleOrNull()
+        if (!isMine && mType == 132 && wireSender != null &&
+            PhoneUtils.normalize(wireSender) in simOwnNumbers &&
+            matchingMmsIdentity(snapshot, sentOnly = true)
+        ) return@withContext null
 
         // Participant rules (deterministic AND correct for 1:1):
         //   * received where the "to" side is just one number -> that one number is
@@ -964,8 +845,11 @@ class Repo private constructor(private val context: Context) {
             bodyText = MmsStub.encode(location.orEmpty(), trId.orEmpty(), receivingSim)
         }
 
-        val convo = if (participants == listOf("Unknown")) unresolvedMmsConversation(mmsId)
-            else getOrCreateConversation(participants)
+        val convo = when {
+            participants == listOf("Unknown") -> unresolvedMmsConversation(mmsId)
+            participants.size > 1 -> routeProviderGroup(participants)
+            else -> getOrCreateConversation(participants)
+        }
         val blocked = !isMine && matchesKeyword(bodyText, from.firstOrNull() ?: "")
         val senderAddress = if (isMine) participants.joinToString("|") else (from.firstOrNull() ?: "Unknown")
         // honest status from the actual message box — outgoing rows were all
@@ -981,85 +865,17 @@ class Repo private constructor(private val context: Context) {
             else -> MsgStatus.SENT
         }
 
-        if (repairOnly && db.messages().unlinkedOrDeletedNear(
-                convo.id, isMine, true, bodyText, dateMs - 5_000, dateMs + 5_000
-            )) return@withContext null
-
-        // RECONCILIATION — the root of the outgoing-MMS duplicates: our app row is
-        // created at send time with no telephony id, and the engine persists the
-        // telephony row moments later. The content observer then saw a telephony
-        // row it "didn't know" and ingested a second copy. If an unlinked outgoing
-        // app row matches this telephony row (same conversation, close in time,
-        // same text), LINK them instead of inserting a doppelgänger.
-        if (isMine && !repairOnly) {
-            com.shomer.messages.util.DiagLog.log(
-                context, "mms-ingest", "outgoing store row tid=$mmsId box=$msgBox reached ingest"
-            )
-            val candidates = db.messages().unlinkedOutgoing(
-                convo.id, true, dateMs - 120_000, dateMs + 120_000
-            )
-            val match = candidates
-                .filter { it.body.trim() == bodyText.trim() || (it.body.isBlank() && bodyText.isBlank()) }
-                .minByOrNull { kotlin.math.abs(it.date - dateMs) }
-            if (match != null) {
-                db.messages().setTelephonyId(match.id, mmsId, true)
-                // upgrade status only in the honest directions
-                if (status == MsgStatus.SENT && match.status in
-                    listOf(MsgStatus.SENDING, MsgStatus.FAILED)
-                ) {
-                    setStatusRespectingCancel(match.id, MsgStatus.SENT)
-                } else if (status == MsgStatus.FAILED && match.status == MsgStatus.SENDING) {
-                    setStatusRespectingCancel(match.id, MsgStatus.FAILED)
-                }
-                refreshConversation(match.convoId)
-                ChangeBus.ping()
-                return@withContext null
-            }
-        }
-        // the same incoming MMS delivered twice under two
-        // provider rows (carrier re-push with a new transaction id, common
-        // for group MMS). Same Message-ID = same message; without one, the
-        // same sender + same text in the same conversation seconds apart.
-        // Non-destructive: the provider row stays, only our second copy is
-        // not made.
-        if (!isMine) {
-            var mid: String? = null
-            try {
-                resolver.query(Uri.parse("content://mms"), arrayOf("m_id"),
-                    "_id = ?", arrayOf(mmsId.toString()), null)?.use { c ->
-                    if (c.moveToFirst()) mid = c.getString(0)
-                }
-            } catch (_: Exception) {}
-            var dupOf = 0L
-            if (!mid.isNullOrBlank()) {
-                try {
-                    resolver.query(Uri.parse("content://mms"), arrayOf("_id"),
-                        "m_id = ? AND _id != ? AND msg_box = ${Telephony.Mms.MESSAGE_BOX_INBOX}",
-                        arrayOf(mid, mmsId.toString()), null)?.use { c ->
-                        while (dupOf == 0L && c.moveToNext()) {
-                            val other = db.messages().byTelephonyMms(c.getLong(0))
-                            if (other != null && !MmsStub.isStub(other.body)) dupOf = other.id
-                        }
-                    }
-                } catch (_: Exception) {}
-            }
-            if (!repairOnly && dupOf == 0L && bodyText.isNotBlank() &&
-                db.messages().existsSimilarFrom(convo.id, senderAddress, bodyText, dateMs - 10_000, dateMs + 10_000)) {
-                dupOf = -1L
-            }
-            if (dupOf != 0L) {
-                com.shomer.messages.util.DiagLog.log(
-                    context, "mms-ingest",
-                    "duplicate incoming MMS tid=$mmsId m_id=$mid (same as msg=$dupOf) — not added again")
-                return@withContext null
-            }
-        }
+        // Different carrier IDs, or no verified PDU identity, are distinct.
+        // Never guess an outgoing link from identical captions, time or blank text.
+        if (!isMine && mType == 132 && wireSender != null &&
+            matchingMmsIdentity(snapshot, sender = wireSender)
+        ) return@withContext null
         // received MMS start unread; our own sent MMS are read
         val fixed = MessageEntity(
             convoId = convo.id, address = senderAddress, body = bodyText, date = dateMs,
             isMine = isMine, status = status, read = isMine || repairRead,
-            isMms = true, blockedByKeyword = blocked,
-            telephonyId = mmsId, telephonyIsMms = true
+            isMms = true, blockedByKeyword = blocked, subId = snapshot.line,
+            telephonyId = mmsId, telephonyIsMms = true, providerFingerprint = snapshot.fingerprint
         )
         val id = db.messages().insert(fixed)
         if (!isMine) {
@@ -1450,38 +1266,74 @@ class Repo private constructor(private val context: Context) {
 
     // ============================== Sending ==============================
 
-    /** Outgoing recipient list for a conversation: the participants MINUS this
-     *  phone's own number(s). Groups derived from received messages keep the
-     *  own number as a participant (deterministic threading on SIMs that
-     *  don't report a line number) — but SENDING to yourself makes the
-     *  carrier hand your own message back, and it put the own number into the
-     *  per-recipient status map (user report 07-29: "the sender's number
-     *  shows in message details"). Mirrors the engine's EXCLUDE_MY_NUMBER
-     *  recipient handling. Falls back to the raw list if filtering would
-     *  empty it (a self-conversation stays sendable). */
-    private fun sendTargets(convo: ConversationEntity): List<String> =
-        convo.addressList().let { all ->
-            all.filter { PhoneUtils.normalize(it) !in ownNumbers }.ifEmpty { all }
+    /** Remove only the selected line's verified own address from native group MMS.
+     * Explicit broadcast lists are left unchanged; learned numbers are never send authority. */
+    private fun sendTargets(convo: ConversationEntity, line: Int = -1): List<String> {
+        val all = convo.addressList()
+        if (!convo.isGroup || convo.groupMode != GroupMode.GROUP_MMS) return all
+        val (phone, country) = Sender.verifiedOwnNumber(context, line) ?: return all
+        fun canonical(value: String) = com.shomer.messages.util.AddressIdentity.canonical(value) {
+            if (country.length != 2) null
+            else runCatching { android.telephony.PhoneNumberUtils.formatNumberToE164(it, country.uppercase(java.util.Locale.ROOT)) }.getOrNull()
         }
+        val own = canonical(phone)
+        if (own.isBlank()) return all
+        return all.filter { canonical(it) != own }.ifEmpty { all }
+    }
 
-    private fun textUsesMms(text: String, addresses: List<String>, convo: ConversationEntity): Boolean {
-        val segments = runCatching { smsManagerFor(context, -1).divideMessage(text)?.size ?: 1 }
+    private fun textUsesMms(text: String, addresses: List<String>, convo: ConversationEntity, line: Int): Boolean {
+        val segments = runCatching { Sender.managerForOutgoing(context, line).divideMessage(text)?.size ?: 1 }
             .getOrDefault(1)
         return DispatchPolicy.wantsMms(addresses, segments,
-            com.shomer.messages.util.CarrierMms.smsToMmsThreshold(context),
+            com.shomer.messages.util.CarrierMms.smsToMmsThreshold(context, line),
             convo.isGroup && convo.groupMode == GroupMode.GROUP_MMS)
     }
 
-    /** Send text to a conversation, honoring its group mode. Returns our message id. */
-    suspend fun sendText(convoId: Long, text: String): Long? {
-        outgoingRecovery.await()
-        val convo = db.conversations().byId(convoId) ?: return null
-        // the notes chat never sends — Send just saves the note
-        if (NotesChat.isNotes(convo)) return saveNote(convoId, text)
-        val addresses = sendTargets(convo)
-        if (addresses.isEmpty() || text.isBlank()) return null
+    private fun explainSendBlock(reason: Int) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            com.shomer.messages.ui.DsmsToast.makeText(
+                context, reason, android.widget.Toast.LENGTH_LONG
+            ).show()
+        }
+    }
 
-        val asGroupMms = textUsesMms(text, addresses, convo)
+    private fun chooseOutgoingLine(required: Int? = null, explain: Boolean = true): Int? {
+        val reason: Int
+        if (!Sender.hasOutgoingRole(context)) {
+            reason = com.shomer.messages.R.string.send_requires_sms_role
+        } else if (required != null) {
+            if (Sender.canUseSubscription(context, required)) return required
+            reason = com.shomer.messages.R.string.send_original_sms_sim_unavailable
+        } else {
+            Sender.resolveSubscription(context)?.let { return it }
+            reason = com.shomer.messages.R.string.send_select_sms_sim
+        }
+        if (explain) explainSendBlock(reason)
+        return null
+    }
+
+    private fun ConversationEntity.withSendMode(override: Int?): ConversationEntity =
+        if (isGroup && (override == GroupMode.BROADCAST || override == GroupMode.GROUP_MMS))
+            copy(groupMode = checkNotNull(override)) else this
+
+    /** Accept into the durable queue only with a usable default and a pinned line. */
+    suspend fun sendText(convoId: Long, text: String, groupModeOverride: Int? = null): Long? =
+        withContext(Dispatchers.IO) { queueText(convoId, text, groupModeOverride) }
+
+    private suspend fun queueText(
+        convoId: Long, text: String, groupModeOverride: Int?,
+        requiredLine: Int? = null, exactRecipient: String? = null, explainBlocked: Boolean = true
+    ): Long? {
+        outgoingRecovery.await()
+        val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return null
+        // The notes chat never uses a radio or requires an active SIM.
+        if (NotesChat.isNotes(convo)) return saveNote(convoId, text)
+        if (text.isBlank()) return null
+        val line = chooseOutgoingLine(requiredLine, explainBlocked) ?: return null
+        val addresses = exactRecipient?.let { listOf(it) } ?: sendTargets(convo, line)
+        if (addresses.isEmpty()) return null
+
+        val asGroupMms = textUsesMms(text, addresses, convo, line)
         val now = System.currentTimeMillis()
         // every GROUP send gets the per-recipient map — group-MMS included,
         // so its details list recipients and its meta line can count
@@ -1492,7 +1344,7 @@ class Repo private constructor(private val context: Context) {
             else ""
         val msg = MessageEntity(
             convoId = convoId, address = addresses.joinToString("|"), body = text, date = now,
-            isMine = true, status = MsgStatus.SENDING, isMms = asGroupMms,
+            isMine = true, status = MsgStatus.SENDING, isMms = asGroupMms, subId = line,
             dispatchMode = convo.groupMode, recipientStatuses = initialStatuses
         )
         val id = db.messages().insert(msg)
@@ -1510,20 +1362,21 @@ class Repo private constructor(private val context: Context) {
 
     /** Send an MMS with one or more attachments (single recipient or group-MMS). */
     suspend fun sendAttachment(
-        convoId: Long, text: String, attachments: List<Triple<String, String, String>>
+        convoId: Long, text: String, attachments: List<Triple<String, String, String>>,
+        groupModeOverride: Int? = null
+    ): Long? = withContext(Dispatchers.IO) { queueAttachment(convoId, text, attachments, groupModeOverride) }
+
+    private suspend fun queueAttachment(
+        convoId: Long, text: String, attachments: List<Triple<String, String, String>>, groupModeOverride: Int?
     ): Long? {
         outgoingRecovery.await()
-        val convo = db.conversations().byId(convoId) ?: return null
-        // notes chat: attachments are kept on the phone with the note —
-        // never sent, never shrunk, no MMS size limit
+        val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return null
         if (NotesChat.isNotes(convo)) return saveNote(convoId, text, attachments)
-        val addresses = sendTargets(convo)
-        if (addresses.isEmpty() || attachments.isEmpty()) return null
-        // ONE limit everywhere: the compressor and the sender now agree on
-        // the same number (the 08-09 field failure was a hit target the
-        // sender still refused)
-        val headroom = com.shomer.messages.util.VideoCompressor
-            .targetBytes(context)
+        if (attachments.isEmpty()) return null
+        val line = chooseOutgoingLine() ?: return null
+        val addresses = sendTargets(convo, line)
+        if (addresses.isEmpty()) return null
+        val headroom = com.shomer.messages.util.VideoCompressor.targetBytes(context, line)
         val needsCompress = attachments.any { (path, mime, _) ->
             mime.startsWith("video/") &&
                 File(path).let { it.exists() && it.length() > headroom }
@@ -1535,13 +1388,15 @@ class Repo private constructor(private val context: Context) {
             val tooLong = attachments.firstOrNull { (path, mime, _) ->
                 mime.startsWith("video/") && try {
                     val r = android.media.MediaMetadataRetriever()
-                    r.setDataSource(path)
-                    val ms = r.extractMetadata(
-                        android.media.MediaMetadataRetriever.METADATA_KEY_DURATION
-                    )?.toLongOrNull() ?: 0L
-                    r.release()
-                    ms / 1000 > com.shomer.messages.util.VideoCompressor
-                        .maxDurationSec(headroom)
+                    try {
+                        r.setDataSource(path)
+                        val ms = r.extractMetadata(
+                            android.media.MediaMetadataRetriever.METADATA_KEY_DURATION
+                        )?.toLongOrNull() ?: 0L
+                        ms / 1000 > com.shomer.messages.util.VideoCompressor.maxDurationSec(headroom)
+                    } finally {
+                        r.release()
+                    }
                 } catch (_: Exception) { false }
             }
             if (tooLong != null) {
@@ -1571,7 +1426,7 @@ class Repo private constructor(private val context: Context) {
             convoId = convoId, address = addresses.joinToString("|"), body = text, date = now,
             isMine = true,
             status = if (needsCompress) MsgStatus.COMPRESSING else MsgStatus.SENDING,
-            isMms = true, dispatchMode = convo.groupMode,
+            isMms = true, dispatchMode = convo.groupMode, subId = line,
             recipientStatuses = if (convo.isGroup)
                 addresses.joinToString(",") { "${PhoneUtils.normalize(it)}=${MsgStatus.SENDING}" }
             else ""
@@ -1695,14 +1550,22 @@ class Repo private constructor(private val context: Context) {
         refreshAndPing(recovered)
     }
 
-    internal suspend fun markDispatchHandoff(messageId: Long, target: String, token: String): Boolean =
-        db.withTransaction {
+    internal suspend fun markDispatchHandoff(messageId: Long, target: String, token: String): Boolean {
+        val claimed = db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction false
-            if (m.deletedAt != null || m.status != MsgStatus.SENDING || m.dispatchToken != token) {
-                return@withTransaction false
-            }
+            if (m.deletedAt != null || m.status != MsgStatus.SENDING || m.dispatchToken != token ||
+                !Sender.canUseSubscription(context, m.subId)
+            ) return@withTransaction false
             db.dispatches().startHandoff(messageId, target, token) == 1
         }
+        if (claimed) scope.launch {
+            // Process-death recovery covers a lost timer. A live process must also stop showing
+            // Sending when Android never returns a callback. This never submits or retries.
+            kotlinx.coroutines.delay(120_000)
+            onDispatchResult(messageId, target, token, 0, false, confirmationTimedOut = true)
+        }
+        return claimed
+    }
 
     private fun dispatchStatus(row: OutgoingDispatch): Int =
         DispatchPolicy.dispatchStatus(row.sent, row.delivered, row.handoffState)
@@ -1752,7 +1615,11 @@ class Repo private constructor(private val context: Context) {
     internal suspend fun registerDispatch(
         messageId: Long, target: String, token: String, partCount: Int,
         providerId: Long?, providerDate: Long? = null, stagedFile: String? = null
-    ): Boolean = db.withTransaction {
+    ): Boolean {
+        val isMms = db.dispatches().find(messageId, target, token)?.isMms ?: return false
+        val snapshot = providerId?.let { ProviderMessageIdentity.read(context, isMms, it) }
+            ?.takeIf { !it.isIncoming && (providerDate == null || it.cells["date"]?.toLongOrNull() == providerDate) }
+        return db.withTransaction {
         val row = db.dispatches().find(messageId, target, token) ?: return@withTransaction false
         val m = db.messages().byId(messageId) ?: return@withTransaction false
         if (m.deletedAt != null || m.dispatchToken != token || m.status != MsgStatus.SENDING ||
@@ -1760,12 +1627,14 @@ class Repo private constructor(private val context: Context) {
         ) return@withTransaction false
         db.dispatches().put(row.copy(
             sent = DispatchPolicy.pending(partCount), delivered = DispatchPolicy.pending(partCount),
-            providerId = providerId, providerDate = providerDate, stagedFile = stagedFile
+            providerId = snapshot?.id, providerDate = providerDate, stagedFile = stagedFile,
+            providerFingerprint = snapshot?.fingerprint
         ))
-        if (providerId != null && m.telephonyId == null) {
-            db.messages().setTelephonyId(messageId, providerId, row.isMms)
+        if (snapshot != null && m.telephonyId == null) {
+            db.messages().linkProvider(messageId, snapshot.id, row.isMms, snapshot.fingerprint)
         }
         true
+        }
     }
 
     internal suspend fun lookupDispatch(messageId: Long, target: String, token: String): OutgoingDispatch? =
@@ -1775,13 +1644,21 @@ class Repo private constructor(private val context: Context) {
      * cannot be confused with another send, and fan-out results cannot overwrite each other. */
     internal suspend fun onDispatchResult(
         messageId: Long, target: String, token: String, part: Int, ok: Boolean,
-        delivery: Boolean = false, dispatchFailed: Boolean = false, submissionUnknown: Boolean = false
+        delivery: Boolean = false, dispatchFailed: Boolean = false, submissionUnknown: Boolean = false,
+        confirmationTimedOut: Boolean = false
     ) {
         val result = db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction null
             if (m.deletedAt != null || m.status == MsgStatus.CANCELED) return@withTransaction null
             val row = db.dispatches().find(messageId, target, token) ?: return@withTransaction null
+            if (!submissionUnknown && !dispatchFailed && !confirmationTimedOut &&
+                row.handoffState == DispatchPolicy.PREPARED
+            ) return@withTransaction null
             val updated = when {
+                confirmationTimedOut -> {
+                    if (m.dispatchToken != token) return@withTransaction null
+                    row.copy(handoffState = DispatchPolicy.afterCallbackTimeout(row.sent, row.handoffState))
+                }
                 submissionUnknown && row.handoffState != DispatchPolicy.PREPARED ->
                     row.copy(handoffState = DispatchPolicy.CONFIRMATION_UNKNOWN)
                 submissionUnknown || dispatchFailed -> row.copy(sent = row.sent.map { ch ->
@@ -1806,16 +1683,19 @@ class Repo private constructor(private val context: Context) {
         } ?: return
 
         val row = result.second
-        if (!row.isMms && row.providerId != null && row.providerDate != null) {
+        if (!row.isMms && row.providerId != null) {
             val next = dispatchStatus(row)
             if (next != MsgStatus.SENDING && next != MsgStatus.SEND_UNCONFIRMED) {
                 val box = if (next == MsgStatus.FAILED) Telephony.Sms.MESSAGE_TYPE_FAILED
                     else Telephony.Sms.MESSAGE_TYPE_SENT
                 runCatching {
+                    val native = ProviderMessageIdentity.read(context, false, row.providerId)
+                        ?.takeIf { it.matchesVerified(row.providerFingerprint, expectedMine = true) }
+                        ?: return@runCatching
+                    val (guard, args) = native.guard()
                     context.contentResolver.update(
-                        android.content.ContentUris.withAppendedId(Telephony.Sms.CONTENT_URI, row.providerId),
-                        ContentValues(1).apply { put(Telephony.Sms.TYPE, box) },
-                        "${Telephony.Sms.DATE} = ?", arrayOf(row.providerDate.toString())
+                        ProviderMessageIdentity.uri(false, native.id),
+                        ContentValues(1).apply { put(Telephony.Sms.TYPE, box) }, guard, args
                     )
                 }
             }
@@ -1886,78 +1766,29 @@ class Repo private constructor(private val context: Context) {
         } catch (_: Exception) { 0 to 0 }
     }
 
-    suspend fun sendPendingReadRecs(convoId: Long) = withContext(Dispatchers.IO) {
-        // ContentResolver.query is a plain blocking binder call — unlike Room
-        // suspend functions it does NOT hop threads by itself. Called from a
-        // Main-dispatched coroutine it froze the UI for the whole per-message
-        // scan (watchdog-proven: 4.7s / 18.9s / 7.8s). Everything below runs
-        // on IO, whoever calls it.
-        if (!Prefs.get(context).respondReadReports) {
-            com.shomer.messages.util.DiagLog.log(
-                context, "mms-delivery", "read-rec responder OFF by pref"
-            )
-            return@withContext
-        }
-        try {
-            val since = System.currentTimeMillis() - 7L * 24 * 3600 * 1000
-            // perf: only the recent received MMS rows, filtered in SQL (was:
-            // every message of the chat loaded, then filtered here)
-            val msgs = db.messages().incomingMmsSince(convoId, since)
-            for (m in msgs) {
-                val tid = m.telephonyId ?: continue
-                var mid: String? = null
-                var rr = -1
-                context.contentResolver.query(
-                    Uri.parse("content://mms"), arrayOf("m_id", "rr"),
-                    "_id = ?", arrayOf(tid.toString()), null
-                )?.use { c ->
-                    if (c.moveToFirst()) {
-                        mid = c.getString(0)
-                        rr = try { c.getInt(1) } catch (_: Exception) { -1 }
-                    }
-                }
-                if (rr != 128 || mid.isNullOrBlank()) {
-                    // once per tid per process — the finite ring buffer was
-                    // filling with dozens of copies of this line (08-09 log)
-                    if (rr != -1 && readRecScanLogged.add(tid)) {
-                        com.shomer.messages.util.DiagLog.log(
-                            context, "mms-delivery",
-                            "read-rec scan: tid=$tid rr=$rr mid=${mid ?: "<none>"} — no response due"
-                        )
-                    }
-                    continue
-                }
+    suspend fun sendPendingReadRecs(convoId: Long, exactVisibleIds: Collection<Long>) = withContext(Dispatchers.IO) {
+        if (exactVisibleIds.isEmpty() || !Prefs.get(context).respondReadReports) return@withContext
+        val since = System.currentTimeMillis() - 7 * 24 * 3600_000L
+        for (ids in exactVisibleIds.asSequence().filter { it > 0 }.distinct().chunked(100)) {
+            for (m in db.messages().readReceiptCandidates(convoId, ids, since)) {
+                if (MmsStub.isStub(m.body)) continue
                 try {
-                    val from = com.google.android.mms.pdu_alt.EncodedStringValue("insert-address-token")
-                    val ind = com.google.android.mms.pdu_alt.ReadRecInd(
-                        from, mid!!.toByteArray(), 18, /* MMS 1.2 */
-                        com.google.android.mms.pdu_alt.PduHeaders.READ_STATUS_READ,
-                        arrayOf(com.google.android.mms.pdu_alt.EncodedStringValue(m.address))
-                    )
-                    val bytes = com.google.android.mms.pdu_alt.PduComposer(context, ind).make()
-                        ?: continue
-                    val f = File(context.cacheDir, "read_rec_${System.currentTimeMillis()}")
-                    f.writeBytes(bytes)
-                    val uri = Uri.Builder()
-                        .authority(context.packageName + ".MmsFileProvider")
-                        .path(f.name).scheme(android.content.ContentResolver.SCHEME_CONTENT)
-                        .build()
-                    android.telephony.SmsManager.getDefault()
-                        .sendMultimediaMessage(context, uri, null, null, null)
-                    val cv = android.content.ContentValues(1).apply { put("rr", 129) }
-                    context.contentResolver.update(
-                        Uri.parse("content://mms/$tid"), cv, null, null
-                    )
-                    com.shomer.messages.util.DiagLog.log(
-                        context, "mms-delivery", "read-rec sent for m_id=$mid to ${m.address}"
-                    )
+                    com.shomer.messages.sms.MmsReadReceipts.submit(context, m, ::isNumberBlocked) {
+                        db.messages().readReceiptCandidates(convoId, listOf(m.id), since)
+                            .singleOrNull()?.let { current ->
+                                current.telephonyId == m.telephonyId && current.subId == m.subId &&
+                                    current.address == m.address && current.providerFingerprint == m.providerFingerprint &&
+                                    !MmsStub.isStub(current.body)
+                            } == true
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    com.shomer.messages.util.DiagLog.log(
-                        context, "mms-delivery", "read-rec failed: ${e.message}"
-                    )
+                    com.shomer.messages.util.DiagLog.log(context, "mms-delivery",
+                        "eligible read receipt could not submit: ${e.javaClass.simpleName}")
                 }
             }
-        } catch (_: Exception) {}
+        }
     }
 
     private suspend fun redeemableMmsPart(part: PartEntity, allowInBin: Boolean = false): Pair<File, Uri>? {
@@ -2115,7 +1946,7 @@ class Repo private constructor(private val context: Context) {
                 "_id = ?", arrayOf(mmsId.toString()), null
             )?.use { c -> if (c.moveToFirst()) dateMs = c.getLong(0) * 1000L }
         } catch (_: Exception) {}
-        val result = ingestMms(mmsId, dateMs, Telephony.Mms.MESSAGE_BOX_INBOX) ?: return@withContext
+        val result = ingestMms(mmsId, dateMs, Telephony.Mms.MESSAGE_BOX_INBOX, forceStub = true) ?: return@withContext
         val (msg, convo) = result
         if (!msg.isMine && !msg.blockedByKeyword) {
             com.shomer.messages.notify.NotificationHelper
@@ -2128,234 +1959,90 @@ class Repo private constructor(private val context: Context) {
     suspend fun applyMmsIndication(indId: Long, mType: Int) = handleMmsIndication(indId, mType)
 
     private suspend fun handleMmsIndication(indId: Long, mType: Int) = withContext(Dispatchers.IO) {
-        try {
-            var origMessageId: String? = null
-            var st = -1
-            // ONLY m_id and st here. These two columns exist on every provider.
-            // 0.9.60 added read_status to this same projection — and on any ROM
-            // whose provider lacks that column the whole query throws, which
-            // took DELIVERY reports down along with read reports. read_status
-            // is now read separately below so it can never do that again.
-            var alreadyProcessed = false
-            context.contentResolver.query(
-                Uri.parse("content://mms"), arrayOf("m_id", "st", "read"),
-                "_id = ?", arrayOf(indId.toString()), null
-            )?.use { c ->
-                if (c.moveToFirst()) {
-                    origMessageId = c.getString(0)
-                    st = try { c.getInt(1) } catch (_: Exception) { -1 }
-                    alreadyProcessed = try { c.getInt(2) == 1 } catch (_: Exception) { false }
-                }
+        if (mType !in intArrayOf(134, 136)) return@withContext
+        val resolver = context.contentResolver
+        val indication = ProviderMessageIdentity.read(context, true, indId) ?: return@withContext
+        val mid = indication.carrierId ?: return@withContext
+        if (!indication.isIncoming || indication.line < 0 ||
+            indication.cells["m_type"]?.toIntOrNull() != mType) return@withContext
+        val isRead = mType == 136
+        val actualStatus = runCatching {
+            resolver.query(ProviderMessageIdentity.uri(true, indId),
+                arrayOf("read", if (isRead) Telephony.Mms.READ_STATUS else "st"), null, null, null
+            )?.use { if (it.moveToFirst() && it.getInt(0) == 0 && !it.isNull(1)) it.getInt(1) else null }
+        }.getOrNull() ?: return@withContext
+        // A ReadOrigInd can explicitly say deleted without reading; a delivery
+        // forward is not proof the intended recipient retrieved the content.
+        if (actualStatus != if (isRead) 128 else 129) return@withContext
+        val recipientType = if (isRead) 137 else 151
+        val recipient = runCatching {
+            resolver.query(Uri.parse("content://mms/$indId/addr"), arrayOf("address"), "type = ?",
+                arrayOf(recipientType.toString()), null)?.use { c ->
+                buildSet {
+                    while (c.moveToNext()) c.getString(0)?.takeIf { it.isNotBlank() && it != "insert-address-token" }
+                        ?.let { add(PhoneUtils.normalize(it)) }
+                }.singleOrNull()
             }
-            // the sync path revisits every unlinked indication row on every
-            // pass; a row we have applied is marked read=1 and skipped, which
-            // stops the endless reprocessing (and the log flood) seen in the
-            // field. Unmatched rows stay unmarked so a late-stored Message-ID
-            // still gets its retry.
-            if (alreadyProcessed) return@withContext
-            // X-Mms-Read-Status, best-effort and fully isolated.
-            var readStatus = -1
-            if (mType == 136) {
-                try {
-                    context.contentResolver.query(
-                        Uri.parse("content://mms"), arrayOf(Telephony.Mms.READ_STATUS),
-                        "_id = ?", arrayOf(indId.toString()), null
-                    )?.use { c -> if (c.moveToFirst()) readStatus = c.getInt(0) }
-                } catch (_: Exception) { readStatus = -1 }
-            }
-            val kind = if (mType == 136) "read-orig-ind" else "delivery-ind"
-            com.shomer.messages.util.DiagLog.log(
-                context, "mms-delivery",
-                "$kind: m_id=$origMessageId st=$st read_status=$readStatus"
-            )
-            val mid = origMessageId
-            if (mid.isNullOrBlank()) {
-                // no Message-ID on the notice: nothing to match it against
-                com.shomer.messages.util.DiagLog.log(
-                    context, "mms-delivery", "$kind has no m_id — dropped"
-                )
-                return@withContext
-            }
-            // find the SENT telephony row carrying that Message-ID. This only
-            // works if the M-Send.conf gave us a Message-ID at send time and we
-            // stored it (see MmsSentReceiverImpl) — the usual reason a report
-            // "does nothing" is that this lookup misses, so it is logged.
-            var sentTelephonyId: Long? = null
-            context.contentResolver.query(
-                Uri.parse("content://mms"), arrayOf(Telephony.Mms._ID),
-                "m_id = ? AND ${Telephony.Mms.MESSAGE_BOX} = ${Telephony.Mms.MESSAGE_BOX_SENT}",
-                arrayOf(mid), "date DESC"
-            )?.use { c -> if (c.moveToFirst()) sentTelephonyId = c.getLong(0) }
-            val tId = sentTelephonyId ?: run {
-                if (unmatchedIndicationLogged.add(mid)) {
-                    com.shomer.messages.util.DiagLog.log(
-                        context, "mms-delivery",
-                        "$kind: no SENT row carries m_id=$mid — dropped (was the " +
-                            "Message-ID stored at send time?)"
-                    )
-                }
-                return@withContext
-            }
-            // broadcast copies: only the first copy is linked directly, so
-            // reports for the other copies resolve through the registry to the
-            // ONE broadcast message — that's what feeds the per-recipient
-            // "Delivered to N · Read by N" counts
-            var viaBroadcast = false
-            val m = db.messages().byTelephonyMms(tId)
-                ?: com.shomer.messages.util.BroadcastCopies
-                    .messageIdFor(context, tId)?.let { viaBroadcast = true; db.messages().byId(it) }
-                ?: run {
-                    com.shomer.messages.util.DiagLog.log(
-                        context, "mms-delivery",
-                        "$kind: telephony row $tId has no linked message — dropped"
-                    )
-                    return@withContext
-                }
-            val stamp = android.text.format.DateFormat.format(
-                "MM-dd HH:mm", System.currentTimeMillis())
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return@withContext
 
-            // THE 0.9.50 RULE, verbatim, because it is the one that worked in
-            // the field: a read-orig-ind arriving IS the read signal. No
-            // conditions on read_status — that column's real-world contents on
-            // these devices are unknown, and gating on an unknown is how read
-            // reports silently died. Its value is captured in the log above so
-            // the field can tell us what it actually holds; the DECISION does
-            // not depend on it.
-            val isRead = mType == 136
-            // A read notice implies delivery a fortiori: nothing can be read
-            // that was never delivered.
-            val delivered = st == 129 || st == 134 || isRead
-            val attempts = db.dispatches().forMessage(m.id)
-            if (attempts.isNotEmpty() && attempts.none { it.isMms && it.providerId == tId }) {
-                // This old provider copy is no longer the active attempt for
-                // that recipient. A late report must not change a retry.
-                return@withContext
-            }
+        val sentId = runCatching {
+            resolver.query(Telephony.Mms.CONTENT_URI, arrayOf("_id"),
+                "m_id = ? AND sub_id = ? AND msg_box = ? AND m_type = 128",
+                arrayOf(mid, indication.line.toString(), Telephony.Mms.MESSAGE_BOX_SENT.toString()), null
+            )?.use { if (it.moveToFirst()) it.getLong(0).takeIf { _ -> !it.moveToNext() } else null }
+        }.getOrNull() ?: return@withContext
+        val sent = ProviderMessageIdentity.read(context, true, sentId)?.takeIf {
+            it.carrierId == mid && it.line == indication.line && !it.isIncoming && it.canDelete
+        } ?: return@withContext
+        val message = linkedProviderRow(sent)?.takeIf {
+            sent.matchesVerified(it.providerFingerprint, expectedMine = true)
+        } ?: com.shomer.messages.util.BroadcastCopies.messageIdFor(context, sent)
+            ?.let { db.messages().byId(it) } ?: return@withContext
 
-            appendDeliveryDebugCapped(
-                m.id,
-                if (mType == 136)
-                    "[$stamp] MMS read report (read_status=$readStatus) -> read\n"
-                else
-                    "[$stamp] MMS delivery report st=$st -> " +
-                        "${if (delivered) "delivered" else "not delivered"}\n"
-            )
-            val groupResult = viaBroadcast || m.address.contains("|") ||
-                m.address.contains(",") || m.address.contains(";")
-            if (!groupResult && delivered) db.withTransaction {
-                val current = db.messages().byId(m.id) ?: return@withTransaction
-                if (current.deletedAt == null &&
-                    current.status in listOf(MsgStatus.SENDING, MsgStatus.SENT, MsgStatus.DELIVERED)) {
-                    db.messages().setStatus(m.id,
-                        if (isRead) MsgStatus.READ_BY_RECIPIENT else MsgStatus.DELIVERED)
+        val changed = db.withTransaction {
+            val current = db.messages().byId(message.id) ?: return@withTransaction false
+            if (!current.isMine || current.deletedAt != null ||
+                current.status !in listOf(MsgStatus.SENDING, MsgStatus.SENT, MsgStatus.DELIVERED, MsgStatus.READ_BY_RECIPIENT))
+                return@withTransaction false
+            val targets = current.address.split('|').map(PhoneUtils::normalize).filter(String::isNotBlank).distinct()
+            if (recipient !in targets) return@withTransaction false
+            val attempts = db.dispatches().forMessage(current.id)
+            if (attempts.isNotEmpty() && attempts.none {
+                    it.isMms && it.providerId == sentId && it.providerFingerprint == sent.fingerprint &&
+                        (it.target.isEmpty() || PhoneUtils.normalize(it.target) == recipient) &&
+                        current.dispatchToken.isNotBlank() &&
+                        (it.token == current.dispatchToken || (it.sent.isNotEmpty() && it.sent.all { part -> part == 'Y' }))
                 }
+            ) return@withTransaction false
+            if (targets.size == 1) {
+                if (isRead) db.messages().setStatus(current.id, MsgStatus.READ_BY_RECIPIENT)
+                else if (current.status != MsgStatus.READ_BY_RECIPIENT) db.messages().setStatus(current.id, MsgStatus.DELIVERED)
+                return@withTransaction true
             }
-            // group message: record WHICH recipient this notice is about, from
-            // the indication's TO address row, so the meta line can say
-            // "Delivered to X \u00b7 Read by Y"
-            try {
-                // group addresses are PIPE-joined ("a|b|c") — the old comma/
-                // semicolon test never matched them, which is why group-MMS
-                // messages showed a single status while broadcast showed
-                // per-recipient counts (user-reported)
-                if (groupResult) {
-                    // WHO the notice is about depends on the PDU type
-                    // (OMA-MMS-ENC): a DELIVERY-ind's To (151) is the
-                    // recipient it reports on, but a READ-ORIG-ind's To is
-                    // the ORIGINAL SENDER — us. The reader is its From (137).
-                    // Reading 151 for both keyed every read mark to our own
-                    // number: displayed as the wrong number before 0.9.99,
-                    // and silently filtered out after it ("sometimes doesn't
-                    // show read"). Same path serves group AND broadcast MMS.
-                    var to151: String? = null
-                    var from137: String? = null
-                    context.contentResolver.query(
-                        Uri.parse("content://mms/$indId/addr"),
-                        arrayOf("address", "type"), null, null, null
-                    )?.use { c ->
-                        while (c.moveToNext()) {
-                            val a = c.getString(0)
-                            if (a.isNullOrBlank() || a == "insert-address-token") continue
-                            when (c.getInt(1)) {
-                                151 -> if (to151 == null) to151 = a
-                                137 -> if (from137 == null) from137 = a
-                            }
-                        }
-                    }
-                    var who: String? = if (isRead) from137 ?: to151 else to151
-                    // never key a mark to our own number — that's how the
-                    // old bug hid reads; if a carrier puts us in both slots,
-                    // fall back to the other one, else drop the mark
-                    if (who != null && PhoneUtils.normalize(who!!) in ownNumbers) {
-                        val alt = if (isRead) to151 else from137
-                        who = if (alt != null && PhoneUtils.normalize(alt) !in ownNumbers) alt else null
-                        if (who == null) {
-                            com.shomer.messages.util.DiagLog.log(
-                                context, "mms-delivery",
-                                "report addr resolves to own number on all slots — mark dropped (ind=$indId)"
-                            )
-                        }
-                    }
-                    // X-Mms-Status gate: 129 Retrieved and 134 Forwarded mean
-                    // the copy reached the recipient; 128 Expired, 130
-                    // Rejected, 135 Unreachable must NOT mark Delivered
-                    // (T-Mobile emits 134s in the field, 08-09 log)
-                    if (!isRead && st !in intArrayOf(129, 134)) {
-                        com.shomer.messages.util.DiagLog.log(
-                            context, "mms-delivery",
-                            "delivery-ind st=$st is not a delivered state — no per-recipient mark"
-                        )
-                    } else if (!who.isNullOrBlank()) {
-                        val address = who
-                        val key = PhoneUtils.normalize(address)
-                        db.withTransaction {
-                            val current = db.messages().byId(m.id) ?: return@withTransaction
-                            if (current.deletedAt != null || current.status == MsgStatus.CANCELED) return@withTransaction
-                            val active = db.dispatches().forMessage(current.id)
-                            if (active.isNotEmpty() && active.none { it.isMms && it.providerId == tId }) {
-                                return@withTransaction
-                            }
-                            val recipients = current.address.split("|", ",", ";")
-                                .filter { it.isNotBlank() }
-                            if (recipients.none { PhoneUtils.normalize(it) == key }) return@withTransaction
-                            val map = current.recipientStatuses.split(",")
-                                .filter { it.contains("=") }
-                                .associate { it.substringBefore("=") to it.substringAfter("=") }
-                                .toMutableMap()
-                            val mark = if (isRead) "R" else "D"
-                            if (map[key] != "R") map[key] = mark
-                            db.messages().setRecipientStatuses(
-                                current.id, map.entries.joinToString(",") { "${it.key}=${it.value}" }
-                            )
-                            val all = recipients.map { map[PhoneUtils.normalize(it)] }
-                            when {
-                                all.all { it == "R" || it == MsgStatus.READ_BY_RECIPIENT.toString() } ->
-                                    db.messages().setStatus(current.id, MsgStatus.READ_BY_RECIPIENT)
-                                current.status != MsgStatus.READ_BY_RECIPIENT && all.all {
-                                    it in listOf("R", "D", MsgStatus.READ_BY_RECIPIENT.toString(), MsgStatus.DELIVERED.toString())
-                                } -> db.messages().setStatus(current.id, MsgStatus.DELIVERED)
-                                else -> Unit
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-            // applied: mark the indication row so no future pass re-runs it
-            try {
-                val cv = android.content.ContentValues(1).apply { put("read", 1) }
-                context.contentResolver.update(
-                    Uri.parse("content://mms/$indId"), cv, null, null
-                )
-            } catch (_: Exception) {}
-            refreshAndPing(m.convoId)
-        } catch (e: Exception) {
-            com.shomer.messages.util.DiagLog.log(
-                context, "mms-delivery", "indication handling failed: ${e.message}"
-            )
+            val marks = current.recipientStatuses.split(',').filter { it.contains('=') }
+                .associate { it.substringBefore('=') to it.substringAfter('=') }.toMutableMap()
+            if (isRead) marks[recipient] = "R"
+            else if (marks[recipient] !in setOf("R", MsgStatus.READ_BY_RECIPIENT.toString())) marks[recipient] = "D"
+            db.messages().setRecipientStatuses(current.id, marks.entries.joinToString(",") { "${it.key}=${it.value}" })
+            val values = targets.map { marks[it] }
+            val readValues = setOf("R", MsgStatus.READ_BY_RECIPIENT.toString())
+            val deliveredValues = readValues + setOf("D", MsgStatus.DELIVERED.toString())
+            if (values.all { it in readValues }) db.messages().setStatus(current.id, MsgStatus.READ_BY_RECIPIENT)
+            else if (values.all { it in deliveredValues } && current.status != MsgStatus.READ_BY_RECIPIENT)
+                db.messages().setStatus(current.id, MsgStatus.DELIVERED)
+            true
+        }
+        if (changed) {
+            val (where, args) = indication.guard()
+            runCatching {
+                resolver.update(ProviderMessageIdentity.uri(true, indId),
+                    ContentValues().apply { put("read", 1) }, where, args)
+            }
+            refreshAndPing(message.convoId)
         }
     }
 
-    /** Reality wins: a sent confirmation flips CANCELED to SENT; a failure keeps CANCELED. */
+
     private suspend fun setStatusRespectingCancel(messageId: Long, newStatus: Int) {
         val m = db.messages().byId(messageId) ?: return
         if (m.status == MsgStatus.CANCELED && newStatus == MsgStatus.FAILED) return
@@ -2392,7 +2079,10 @@ class Repo private constructor(private val context: Context) {
     suspend fun armAutomaticRetry(messageId: Long): Boolean {
         val updated = db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction null
-            if (!m.isMine || m.deletedAt != null || m.status != MsgStatus.FAILED) return@withTransaction null
+            if (!m.isMine || m.deletedAt != null || m.status != MsgStatus.FAILED ||
+                !Sender.canUseSubscription(context, m.subId) ||
+                db.dispatches().forMessage(m.id).any { dispatchStatus(it) == MsgStatus.SEND_UNCONFIRMED }
+            ) return@withTransaction null
             db.messages().setStatus(messageId, MsgStatus.RETRYING)
             m
         } ?: return false
@@ -2400,7 +2090,7 @@ class Repo private constructor(private val context: Context) {
         return true
     }
 
-    suspend fun retry(messageId: Long) = withContext(Dispatchers.IO) {
+    suspend fun retry(messageId: Long, automatic: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         outgoingRecovery.await()
         val queued = db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction null
@@ -2408,18 +2098,21 @@ class Repo private constructor(private val context: Context) {
                 return@withTransaction null
             }
             val convo = db.conversations().byId(m.convoId) ?: return@withTransaction null
-            if (NotesChat.isNotes(convo)) return@withTransaction null
+            if (NotesChat.isNotes(convo) || chooseOutgoingLine(m.subId, explain = !automatic) == null ||
+                (automatic && !Sender.hasServiceOnSubscription(context, m.subId))
+            ) return@withTransaction null
             // Existing wire recipients win over mutable group membership. For a
             // broadcast, resend only recipients with a known failed attempt.
-            val original = m.address.split("|").filter { it.isNotBlank() }.ifEmpty { sendTargets(convo) }
+            val original = m.address.split("|").filter { it.isNotBlank() }.ifEmpty { sendTargets(convo, m.subId) }
             val attempts = db.dispatches().forMessage(m.id)
             val prior = parseStatuses(m.recipientStatuses)
+            if (attempts.any { dispatchStatus(it) == MsgStatus.SEND_UNCONFIRMED }) return@withTransaction null
             val broadcast = original.size > 1 && if (attempts.isEmpty()) {
                 (m.dispatchMode.takeIf { it >= 0 } ?: convo.groupMode) == GroupMode.BROADCAST
             } else attempts.all { it.target.isNotEmpty() }
             val unsuccessful = if (broadcast && attempts.isNotEmpty()) {
                 val failed = attempts.filter {
-                    DispatchPolicy.dispatchStatus(it.sent, it.delivered) == MsgStatus.FAILED
+                    dispatchStatus(it) == MsgStatus.FAILED
                 }.map { PhoneUtils.normalize(it.target) }.toSet()
                 original.filter { itNormalized -> PhoneUtils.normalize(itNormalized) in failed }
             } else if (broadcast && m.status !in listOf(MsgStatus.CANCELED, MsgStatus.SEND_INTERRUPTED)) {
@@ -2437,12 +2130,9 @@ class Repo private constructor(private val context: Context) {
             ) return@withTransaction null
             // A retry retains the old exact row as a known provider copy and
             // links the new provider outbox separately. No text/time purges.
-            if (m.telephonyIsMms) m.telephonyId?.let {
-                com.shomer.messages.util.BroadcastCopies.record(context, it, m.id)
-            }
             db.messages().clearTelephonyId(m.id)
             Triple(m, unsuccessful, db.parts().byMessage(m.id))
-        } ?: return@withContext
+        } ?: return@withContext false
         val (m, targets, parts) = queued
         if (m.isMms || parts.isNotEmpty()) {
             Sender.sendMms(context, m.id, m.body, targets,
@@ -2451,6 +2141,7 @@ class Repo private constructor(private val context: Context) {
             Sender.sendSmsToAll(context, m.id, m.body, targets)
         }
         refreshAndPing(m.convoId)
+        true
     }
 
     // ---- scheduled ----
@@ -2466,20 +2157,24 @@ class Repo private constructor(private val context: Context) {
         id
     }
 
-    suspend fun scheduleMessage(convoId: Long, text: String, sendAt: Long): Long? {
-        val convo = db.conversations().byId(convoId) ?: return null
-        if (NotesChat.isNotes(convo)) return saveNote(convoId, text)
-        val addresses = sendTargets(convo)
-        if (addresses.isEmpty() || text.isBlank()) return null
+    suspend fun scheduleMessage(
+        convoId: Long, text: String, sendAt: Long, groupModeOverride: Int? = null
+    ): Long? = withContext(Dispatchers.IO) {
+        val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return@withContext null
+        if (NotesChat.isNotes(convo)) return@withContext saveNote(convoId, text)
+        if (text.isBlank()) return@withContext null
+        val line = chooseOutgoingLine() ?: return@withContext null
+        val addresses = sendTargets(convo, line)
+        if (addresses.isEmpty()) return@withContext null
         val msg = MessageEntity(
             convoId = convoId, address = addresses.joinToString("|"), body = text, date = sendAt,
-            isMine = true, status = MsgStatus.SCHEDULED, scheduledAt = sendAt,
-            isMms = textUsesMms(text, addresses, convo), dispatchMode = convo.groupMode
+            isMine = true, status = MsgStatus.SCHEDULED, scheduledAt = sendAt, subId = line,
+            isMms = textUsesMms(text, addresses, convo, line), dispatchMode = convo.groupMode
         )
         val id = db.messages().insert(msg)
         setAlarm(id, sendAt)
         refreshAndPing(convoId)
-        return id
+        id
     }
 
     suspend fun cancelScheduled(messageId: Long) {
@@ -2504,6 +2199,7 @@ class Repo private constructor(private val context: Context) {
     private suspend fun claimScheduledSend(messageId: Long, sendNow: Boolean) {
         outgoingRecovery.await()
         val now = System.currentTimeMillis()
+        var blockedConvo: Long? = null
         val scheduled = db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction null
             if (m.status != MsgStatus.SCHEDULED || m.scheduledAt == null || (!sendNow && m.scheduledAt > now)) {
@@ -2513,8 +2209,15 @@ class Repo private constructor(private val context: Context) {
             if (NotesChat.isNotes(convo)) return@withTransaction null
             val addresses = m.address.split("|").filter { it.isNotBlank() }
             if (addresses.isEmpty()) return@withTransaction null
-            val mode = m.dispatchMode.takeIf { it >= 0 } ?: convo.groupMode
-            val asMms = m.isMms || textUsesMms(m.body, addresses, convo.copy(groupMode = mode))
+            if (chooseOutgoingLine(m.subId, explain = sendNow) == null) {
+                // A due alarm doesn't wait and surprise-send on another line or after role regain.
+                // Keep future schedules intact when only the user's early Send now was blocked.
+                if (m.scheduledAt <= now && db.messages().interruptDueSchedule(messageId, now) == 1)
+                    blockedConvo = m.convoId
+                return@withTransaction null
+            }
+            // Mode, recipients, line and SMS/MMS choice were frozen when accepted.
+            val asMms = m.isMms
             if (db.messages().claimScheduled(messageId, now, addresses.joinToString("|"), asMms, sendNow) == 0) {
                 return@withTransaction null
             }
@@ -2523,7 +2226,10 @@ class Repo private constructor(private val context: Context) {
                     addresses.joinToString(",") { "${PhoneUtils.normalize(it)}=${MsgStatus.SENDING}" })
             }
             Triple(m, addresses, asMms)
-        } ?: return
+        } ?: run {
+            blockedConvo?.let { cancelAlarm(messageId); refreshAndPing(it) }
+            return
+        }
         val (m, addresses, asMms) = scheduled
         cancelAlarm(messageId)
         if (asMms) Sender.sendMms(context, messageId, m.body, addresses, emptyList())
@@ -2572,31 +2278,38 @@ class Repo private constructor(private val context: Context) {
 
     // ============================== Recycle bin ==============================
 
-    /** Remove a message's backing row from the OS telephony provider. Without
-     *  this a soft-deleted message is re-imported the next time the content
-     *  observer fires or the user runs re-sync / reimport — the "deleted
-     *  messages came back" bug. Locked messages are exempt (a lock means keep). */
-    private fun deleteFromTelephony(m: MessageEntity) {
-        val tId = m.telephonyId ?: return
-        try {
-            val uri = if (m.telephonyIsMms)
-                android.net.Uri.parse("content://mms/$tId")
-            else android.net.Uri.parse("content://sms/$tId")
-            context.contentResolver.delete(uri, null, null)
-        } catch (_: Exception) {}
+    /** Delete only an exact native row owned by this message, with the same
+     * provider predicate in the delete to close the check/write race. */
+    private suspend fun deleteFromTelephony(m: MessageEntity): Boolean {
+        val id = m.telephonyId ?: return true
+        val snapshot = ProviderMessageIdentity.read(context, m.telephonyIsMms, id) ?: return false
+        if (!snapshot.matchesVerified(m.providerFingerprint, m.isMine)) {
+            // A legacy row that still matches can be hidden locally, but its
+            // inferred link is never allowed to delete native content.
+            if (m.providerFingerprint == null && linkedProviderRow(snapshot)?.id == m.id)
+                com.shomer.messages.util.BroadcastCopies.suppress(context, snapshot)
+            return false
+        }
+        val (where, args) = snapshot.guard()
+        val deleted = runCatching {
+            context.contentResolver.delete(ProviderMessageIdentity.uri(m.telephonyIsMms, id), where, args) == 1
+        }.getOrDefault(false)
+        if (!deleted) com.shomer.messages.util.BroadcastCopies.suppress(context, snapshot)
+        return deleted
     }
 
-    private suspend fun softDeleteWithAttachments(message: MessageEntity, now: Long, removeProvider: Boolean): Boolean =
+    private enum class LocalDelete { COMPLETE, PHONE_COPY_KEPT, ATTACHMENT_MISSING }
+
+    private suspend fun softDeleteWithAttachments(message: MessageEntity, now: Long, removeProvider: Boolean): LocalDelete =
         withContext(Dispatchers.IO) {
             attachmentStorageMutex.withLock {
-                val m = db.messages().byId(message.id) ?: return@withLock true
-                if (m.deletedAt != null) return@withLock true
+                val m = db.messages().byId(message.id) ?: return@withLock LocalDelete.COMPLETE
+                if (m.deletedAt != null) return@withLock LocalDelete.COMPLETE
                 if (!db.parts().byMessage(m.id).all { restoreAttachmentLocked(it) != null }) {
-                    return@withLock false
+                    return@withLock LocalDelete.ATTACHMENT_MISSING
                 }
                 db.messages().softDelete(m.id, now)
-                if (removeProvider) deleteFromTelephony(m)
-                true
+                if (removeProvider && !deleteFromTelephony(m)) LocalDelete.PHONE_COPY_KEPT else LocalDelete.COMPLETE
             }
         }
 
@@ -2608,9 +2321,13 @@ class Repo private constructor(private val context: Context) {
 
     suspend fun deleteMessage(messageId: Long): Boolean {
         val m = db.messages().byId(messageId) ?: return true
-        if (!softDeleteWithAttachments(m, System.currentTimeMillis(), removeProvider = !m.locked)) {
-            reportAttachmentOperationFailed(com.shomer.messages.R.string.delete_missing_attachment)
-            return false
+        when (softDeleteWithAttachments(m, System.currentTimeMillis(), removeProvider = !m.locked)) {
+            LocalDelete.ATTACHMENT_MISSING -> {
+                reportAttachmentOperationFailed(com.shomer.messages.R.string.delete_missing_attachment)
+                return false
+            }
+            LocalDelete.PHONE_COPY_KEPT -> reportAttachmentOperationFailed(com.shomer.messages.R.string.delete_phone_copy_kept)
+            LocalDelete.COMPLETE -> Unit
         }
         refreshAndPing(m.convoId)
         return true
@@ -2670,22 +2387,43 @@ class Repo private constructor(private val context: Context) {
     suspend fun deleteMessages(ids: Collection<Long>, includeLocked: Boolean): Boolean {
         val changed = LinkedHashSet<Long>()
         var complete = true
+        var phoneCopyKept = false
         val now = System.currentTimeMillis()
         for (id in ids) {
             val m = db.messages().byId(id) ?: continue
             if (m.locked && !includeLocked) continue
-            if (softDeleteWithAttachments(m, now, removeProvider = true)) changed.add(m.convoId)
-            else complete = false
+            when (softDeleteWithAttachments(m, now, removeProvider = true)) {
+                LocalDelete.COMPLETE -> changed.add(m.convoId)
+                LocalDelete.PHONE_COPY_KEPT -> {
+                    changed.add(m.convoId)
+                    phoneCopyKept = true
+                }
+                LocalDelete.ATTACHMENT_MISSING -> complete = false
+            }
         }
         for (id in changed) refreshAndPing(id)
         if (!complete) reportAttachmentOperationFailed(com.shomer.messages.R.string.delete_missing_attachment)
+        if (phoneCopyKept) reportAttachmentOperationFailed(com.shomer.messages.R.string.delete_phone_copy_kept)
         return complete
+    }
+
+    private val draftPreviewMutex = Mutex()
+
+    internal suspend fun refreshDraftPreview(convoId: Long) = draftPreviewMutex.withLock {
+        val latest = Prefs.get(context).storedDraft(convoId)
+        val preview = latest.text.ifBlank {
+            com.shomer.messages.ui.DraftPrompt.decode(latest.attachments).firstOrNull()?.third.orEmpty()
+        }
+        db.conversations().setDraft(convoId, preview)
     }
 
     suspend fun deleteThread(convoId: Long, includeLocked: Boolean): Boolean {
         val victims = db.messages().threadMessagesForDelete(convoId, if (includeLocked) 1 else 0)
         val complete = deleteMessages(victims.map { it.id }, includeLocked)
-        if (complete) db.conversations().setDraft(convoId, "")
+        if (complete) draftPreviewMutex.withLock {
+            Prefs.get(context).invalidateDraft(convoId)
+            db.conversations().setDraft(convoId, "")
+        }
         refreshAndPing(convoId)
         return complete
     }
@@ -2698,6 +2436,11 @@ class Repo private constructor(private val context: Context) {
                 return@withLock null
             }
             db.messages().restore(messageId)
+            m.telephonyId?.let { id ->
+                val row = ProviderMessageIdentity.read(context, m.telephonyIsMms, id)
+                if (row != null && linkedProviderRow(row)?.id == m.id)
+                    com.shomer.messages.util.BroadcastCopies.unsuppress(context, row)
+            }
             m.convoId
         } ?: return@withContext false
         refreshAndPing(changedConvo)
@@ -2778,14 +2521,14 @@ class Repo private constructor(private val context: Context) {
     suspend fun importFromTelephony(
         onProgress: (Int) -> Unit,
         onSteps: ((phase: Int, done: Int, total: Int) -> Unit)? = null
-    ) = try {
+    ) = syncMutex.withLock {
         bulkImporting = true
-        db.withTransaction { importFromTelephonyInner(onProgress, onSteps) }
-    } finally {
-        bulkImporting = false
-        // names + photos for every chat, one contacts read (also covers the
-        // chats made while bulkImporting skipped the per-chat lookups)
-        refreshContactNames(force = true)
+        try {
+            importFromTelephonyInner(onProgress, onSteps)
+        } finally {
+            bulkImporting = false
+            refreshContactNames(force = true)
+        }
     }
 
     /** True while the full import runs (per-chat contact lookups wait). */
@@ -2798,12 +2541,6 @@ class Repo private constructor(private val context: Context) {
         repairOnly: Boolean = false
     ) = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
-        // Import can run again any time (Settings > Import from phone). With
-        // messages already here, an SMS is also skipped when the same chat
-        // already holds the same text, same direction, within 5 seconds (a copy
-        // the app stored itself under another phone _id or none).
-        val dbWasEmpty = db.messages().count() == 0
-
         // learn this phone's own number(s) from sent MMS senders FIRST — without
         // this, sent and received group messages computed different conversation
         // keys and sent messages landed in a parallel copy of the group
@@ -2859,16 +2596,9 @@ class Repo private constructor(private val context: Context) {
         val mmsTotal = countRows(Telephony.Mms.CONTENT_URI, Telephony.Mms._ID)
         val total = (smsTotal + mmsTotal).coerceAtLeast(1)
         var done = 0
-        val convoCache = HashMap<String, ConversationEntity>()
-
-        // SMS
         try {
             val cursor = resolver.query(
-                Telephony.Sms.CONTENT_URI,
-                arrayOf(
-                    Telephony.Sms._ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY,
-                    Telephony.Sms.DATE, Telephony.Sms.TYPE, Telephony.Sms.READ
-                ),
+                Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID, Telephony.Sms.READ),
                 null, null, "${Telephony.Sms.DATE} ASC"
             )
             if (repairOnly && cursor == null) error("Phone SMS store is unavailable")
@@ -2876,42 +2606,11 @@ class Repo private constructor(private val context: Context) {
                 while (c.moveToNext()) {
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     done++
-                    if (done % 50 == 0) { onProgress(done * 100 / total); onSteps?.invoke(1, done, total) }
-                    val tId = c.getLong(0)
-                    val address = c.getString(1) ?: continue
-                    val body = c.getString(2) ?: ""
-                    val date = c.getLong(3)
-                    val type = c.getInt(4)
-                    val read = c.getInt(5) == 1
-                    val isMine = type != Telephony.Sms.MESSAGE_TYPE_INBOX
-                    if (type == Telephony.Sms.MESSAGE_TYPE_DRAFT ||
-                        (repairOnly && !RepairImportPolicy.isCompletedSms(type))) continue
-                    val status = when (type) {
-                        Telephony.Sms.MESSAGE_TYPE_INBOX -> MsgStatus.RECEIVED
-                        Telephony.Sms.MESSAGE_TYPE_FAILED -> MsgStatus.FAILED
-                        Telephony.Sms.MESSAGE_TYPE_OUTBOX, Telephony.Sms.MESSAGE_TYPE_QUEUED -> MsgStatus.FAILED
-                        else -> MsgStatus.SENT
+                    if (done % 50 == 0) {
+                        onProgress(done * 100 / total)
+                        onSteps?.invoke(1, done, total)
                     }
-                    val addIfMissing: suspend () -> Unit = add@{
-                        if (db.messages().existsByTelephonyId(tId, false) ||
-                            com.shomer.messages.util.BroadcastCopies.isSmsCopy(context, tId, date)
-                        ) return@add
-                        val addresses = address.split("|").filter { it.isNotBlank() }.ifEmpty { listOf(address) }
-                        val convo = convoCache.getOrPut(address) { getOrCreateConversation(addresses) }
-                        val mayAlreadyExist = if (repairOnly) {
-                            db.messages().unlinkedOrDeletedNear(convo.id, isMine, false, body, date - 5_000, date + 5_000)
-                        } else !dbWasEmpty &&
-                            db.messages().existsSimilar(convo.id, isMine, body, date - 5_000, date + 5_000)
-                        if (mayAlreadyExist) return@add
-                        db.messages().insert(
-                            MessageEntity(
-                                convoId = convo.id, address = address, body = body, date = date,
-                                isMine = isMine, status = status, read = read || isMine,
-                                telephonyId = tId, telephonyIsMms = false
-                            )
-                        )
-                    }
-                    if (repairOnly) smsInsertMutex.withLock { addIfMissing() } else addIfMissing()
+                    importProviderSms(c.getLong(0), c.getInt(1) == 1, repairOnly, liveSync = false)
                 }
             }
         } catch (e: Exception) {
@@ -2932,7 +2631,6 @@ class Repo private constructor(private val context: Context) {
                     done++
                     if (done % 20 == 0) { onProgress(done * 100 / total); onSteps?.invoke(1, done, total) }
                     val id = c.getLong(0)
-                    if (db.messages().existsByTelephonyId(id, true)) continue
                     ingestMms(id, c.getLong(1) * 1000L, c.getInt(2), bulk = true, repairOnly = repairOnly)
                 }
             }
@@ -2944,8 +2642,7 @@ class Repo private constructor(private val context: Context) {
         val all = db.conversations().all()
         all.forEachIndexed { i, convo ->
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            if (dbWasEmpty && !repairOnly) db.messages().markThreadRead(convo.id)
-            refreshConversation(convo.id, allowTrim = !repairOnly)
+            refreshConversation(convo.id, allowTrim = false)
             if (i % 5 == 0 || i == all.size - 1) onSteps?.invoke(2, i + 1, all.size)
         }
         onProgress(100)
@@ -2953,8 +2650,7 @@ class Repo private constructor(private val context: Context) {
         ChangeBus.ping()
     }
 
-    /** Safety net: pull anything another app wrote to telephony in the last 48h that we don't have.
-     *  Matching rule: timestamp window + address (+ body). */
+    /** Recover verified native rows the app missed; a timestamp is never a dedup key. */
     @SuppressLint("Range")
     /** Set while restore bulk-writes into telephony, so the content observer
      *  doesn't ingest half-written rows into a database we're about to wipe. */
@@ -2968,63 +2664,59 @@ class Repo private constructor(private val context: Context) {
         scope.launch { syncMutex.withLock { syncRecentPass() } }
     }
 
+    private suspend fun importProviderSms(id: Long, read: Boolean, repairOnly: Boolean, liveSync: Boolean): Long? =
+        smsInsertMutex.withLock {
+            val row = ProviderMessageIdentity.read(context, false, id) ?: return@withLock null
+            if (linkedProviderRow(row) != null ||
+                com.shomer.messages.util.BroadcastCopies.suppressed(context, row) ||
+                com.shomer.messages.util.BroadcastCopies.messageIdFor(context, row) != null) return@withLock null
+            val address = row.cells["address"]?.takeIf { it.isNotBlank() } ?: return@withLock null
+            val body = row.cells["body"].orEmpty()
+            val date = row.cells["date"]?.toLongOrNull() ?: return@withLock null
+            val type = row.cells["type"]?.toIntOrNull() ?: return@withLock null
+            if (type !in 1..6 || type == Telephony.Sms.MESSAGE_TYPE_DRAFT ||
+                (repairOnly && !RepairImportPolicy.isCompletedSms(type))) return@withLock null
+            val mine = !row.isIncoming
+            // Give an app-created provider row enough time to register its
+            // exact identity; foreign rows converge on the next reconciliation.
+            if (liveSync && mine && System.currentTimeMillis() - date < 15_000L) return@withLock null
+            if (!mine && isNumberBlocked(address)) return@withLock null
+            val status = when (type) {
+                Telephony.Sms.MESSAGE_TYPE_INBOX -> MsgStatus.RECEIVED
+                Telephony.Sms.MESSAGE_TYPE_FAILED -> MsgStatus.FAILED
+                Telephony.Sms.MESSAGE_TYPE_OUTBOX, Telephony.Sms.MESSAGE_TYPE_QUEUED ->
+                    if (liveSync && System.currentTimeMillis() - date < 10 * 60_000L) MsgStatus.SENDING
+                    else MsgStatus.FAILED
+                else -> MsgStatus.SENT
+            }
+            val convo = getOrCreateConversation(listOf(address))
+            val localId = db.messages().insert(MessageEntity(
+                convoId = convo.id, address = address, body = body, date = date, isMine = mine,
+                status = status, read = read || mine, blockedByKeyword = !mine && matchesKeyword(body, address),
+                subId = row.line, telephonyId = id, telephonyIsMms = false, providerFingerprint = row.fingerprint
+            ))
+            if (liveSync) extractElements(localId, body)
+            convo.id
+        }
+
     private suspend fun syncRecentPass() {
         run {
             val resolver = context.contentResolver
             val cutoff = System.currentTimeMillis() - 48 * 3600_000L
             try {
-                resolver.query(
-                    Telephony.Sms.CONTENT_URI,
-                    arrayOf(
-                        Telephony.Sms._ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY,
-                        Telephony.Sms.DATE, Telephony.Sms.TYPE, Telephony.Sms.READ
-                    ),
+                val changed = mutableSetOf<Long>()
+                resolver.query(Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID, Telephony.Sms.READ),
                     "${Telephony.Sms.DATE} > ?", arrayOf(cutoff.toString()), null
                 )?.use { c ->
                     while (c.moveToNext()) {
-                        val tId = c.getLong(0)
-                        if (db.messages().existsByTelephonyId(tId, false)) continue
-                        // wait for a receive in progress, then look again
-                        smsInsertMutex.withLock { }
-                        if (db.messages().existsByTelephonyId(tId, false)) continue
-                        val address = c.getString(1) ?: continue
-                        val body = c.getString(2) ?: ""
-                        val date = c.getLong(3)
-                        if (com.shomer.messages.util.BroadcastCopies
-                                .isSmsCopy(context, tId, date)) continue
-                        val type = c.getInt(4)
-                        val isMine = type != Telephony.Sms.MESSAGE_TYPE_INBOX
-                        // GROUP-SMS DUPLICATE RACE: Sender inserts the provider
-                        // row FIRST and registers/links it a moment later — but
-                        // this observer-driven pass can land in between, see an
-                        // unowned outgoing row, and ingest it as a duplicate
-                        // 1:1 message to that member. Fresh outgoing rows are
-                        // mid-fan-out: leave them for the next pass, by which
-                        // time they're linked or registered.
-                        if (isMine && System.currentTimeMillis() - date < 15_000L) continue
-                        val convo = getOrCreateConversation(listOf(address))
-                        if (db.messages().existsSimilar(convo.id, isMine, body, date - 5000, date + 5000)) continue
-                        if (type == Telephony.Sms.MESSAGE_TYPE_DRAFT) continue
-                        val status = when (type) {
-                            Telephony.Sms.MESSAGE_TYPE_INBOX -> MsgStatus.RECEIVED
-                            Telephony.Sms.MESSAGE_TYPE_FAILED -> MsgStatus.FAILED
-                            Telephony.Sms.MESSAGE_TYPE_OUTBOX, Telephony.Sms.MESSAGE_TYPE_QUEUED ->
-                                if (System.currentTimeMillis() - date < 10 * 60 * 1000) MsgStatus.SENDING
-                                else MsgStatus.FAILED
-                            else -> MsgStatus.SENT
-                        }
-                        val id = db.messages().insert(
-                            MessageEntity(
-                                convoId = convo.id, address = address, body = body, date = date,
-                                isMine = isMine, status = status, read = c.getInt(5) == 1 || isMine,
-                                telephonyId = tId, telephonyIsMms = false
-                            )
-                        )
-                        extractElements(id, body)
-                        refreshConversation(convo.id)
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        importProviderSms(c.getLong(0), c.getInt(1) == 1, repairOnly = false, liveSync = true)
+                            ?.let { changed += it }
                     }
                 }
-            } catch (_: Exception) {}
+                for (id in changed) refreshConversation(id)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) {}
             try {
                 resolver.query(
                     Telephony.Mms.CONTENT_URI,
@@ -3033,17 +2725,6 @@ class Repo private constructor(private val context: Context) {
                 )?.use { c ->
                     while (c.moveToNext()) {
                         val id = c.getLong(0)
-                        if (db.messages().existsByTelephonyId(id, true)) {
-                            // known row: still reflect box movement (this is the
-                            // path that used to skip, leaving twins frozen at
-                            // "Sending" forever)
-                            db.messages().byTelephonyMms(id)?.let { existing ->
-                                if (existing.isMine) applyBoxHeal(existing, c.getInt(2))
-                                // Provider notifications often precede addr/part writes.
-                                mmsIngestMutex.withLock { healExistingMms(existing, id) }
-                            }
-                            continue
-                        }
                         // BROADCAST-MMS FAN-OUT RACE (same as the SMS one): the
                         // engine inserts each copy's pdu row, and this pass can
                         // land before linkRow registers it — ingesting the copy

@@ -630,7 +630,13 @@ abstract class BaseActivity : AppCompatActivity() {
         } catch (_: Exception) {}
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) softkeys?.cancelKeyPresses()
+    }
+
     override fun onPause() {
+        softkeys?.cancelKeyPresses()
         // leaving a D-SMS screen (compose box, thread, the
         // app) clears text pasted here if the clipboard still holds it; we
         // usually still have focus now, so the clipboard can be read
@@ -828,11 +834,8 @@ class Softkeys(private val activity: BaseActivity, private val binding: ViewSoft
         binding.root.visibility = if (shouldShow()) View.VISIBLE else View.GONE
         // optional: let the D-pad land on the on-screen softkeys (off by default;
         // it inserts three extra focus stops into every screen's navigation)
+        updateFocusableSlots()
         val focusable = prefs.softkeysFocusable
-        listOf(binding.softLeft, binding.softCenter, binding.softRight).forEach { v ->
-            v.isFocusable = focusable
-            v.isClickable = focusable
-        }
         if (focusable && binding.softLeft.getTag(R.id.softkey_focus_wired) == null) {
             binding.softLeft.setTag(R.id.softkey_focus_wired, true)
             ThemeUtils.applyFocusHighlight(binding.softLeft, binding.softCenter, binding.softRight)
@@ -842,6 +845,7 @@ class Softkeys(private val activity: BaseActivity, private val binding: ViewSoft
     fun set(left: String?, center: String?, right: String?,
             onLeft: (() -> Unit)? = null, onCenter: (() -> Unit)? = null, onRight: (() -> Unit)? = null,
             onMenu: (() -> Unit)? = null) {
+        cancelKeyPresses()
         leftAction = onLeft
         centerAction = onCenter
         rightAction = onRight
@@ -852,6 +856,15 @@ class Softkeys(private val activity: BaseActivity, private val binding: ViewSoft
         setIfChanged(binding.softLeft, left ?: "")
         setIfChanged(binding.softCenter, center ?: "")
         setIfChanged(binding.softRight, right ?: "")
+        updateFocusableSlots()
+    }
+
+    private fun updateFocusableSlots() {
+        listOf(binding.softLeft to leftAction, binding.softCenter to centerAction, binding.softRight to rightAction).forEach { (slot, action) ->
+            val enabled = prefs.softkeysFocusable && action != null && slot.text.isNotBlank()
+            slot.isFocusable = enabled
+            slot.isClickable = enabled
+        }
     }
 
     /** True while the bar is on screen. */
@@ -884,11 +897,13 @@ class Softkeys(private val activity: BaseActivity, private val binding: ViewSoft
 
     fun pop() {
         val s = saved.removeLastOrNull() ?: return
+        cancelKeyPresses()
         leftAction = s.onLeft; centerAction = s.onCenter; rightAction = s.onRight; menuAction = s.onMenu
         binding.softLeft.text = s.left ?: ""
         binding.softCenter.text = s.center ?: ""
         binding.softRight.text = s.right ?: ""
         s.rightColors?.let { binding.softRight.setTextColor(it) }
+        updateFocusableSlots()
         if (saved.isEmpty()) binding.root.visibility = if (shouldShow()) View.VISIBLE else View.GONE
     }
 
@@ -913,58 +928,71 @@ class Softkeys(private val activity: BaseActivity, private val binding: ViewSoft
     // action together (field report: attach menu + conversation options
     // opened at once). A MENU arriving within this window of another softkey
     // action is the same press's echo and gets swallowed.
-    private var lastNonMenuActionAt = 0L
+    private data class KeyPress(val identity: KeypadPressIdentity, val focus: View?, val action: () -> Unit)
+    private var activePress: KeyPress? = null
+    private var menuPress: KeyPress? = null
+    private var lastNonMenuActionAt = -1000L
     private var pendingMenu: Runnable? = null
 
     private fun cancelPendingMenu() {
-        pendingMenu?.let { binding.root.removeCallbacks(it); pendingMenu = null }
+        pendingMenu?.let { binding.root.removeCallbacks(it) }
+        pendingMenu = null
+    }
+
+    fun cancelKeyPresses() {
+        activePress = null
+        menuPress = null
+        cancelPendingMenu()
     }
 
     fun handleKey(event: KeyEvent): Boolean {
-        // softkeys act ONLY while the bar is shown. With the bar off the
-        // physical keys used to keep firing their invisible actions (right
-        // softkey silently sent) — user-reported as wrong. The capture screen
-        // is unaffected: it reads raw key events in its own dispatch.
-        if (!shouldShow()) return false
-        if (event.keyCode == KeyEvent.KEYCODE_MENU &&
-            event.keyCode != prefs.softkeyLeftCode &&
-            event.keyCode != prefs.softkeyRightCode &&
-            System.currentTimeMillis() - lastNonMenuActionAt < 400
-        ) return true  // consume the echo, fire nothing
-        if (!codeMatches(event.keyCode)) return false
-        if (event.action != KeyEvent.ACTION_UP) return true
-        when (event.keyCode) {
-            prefs.softkeyLeftCode -> {
-                lastNonMenuActionAt = System.currentTimeMillis()
-                cancelPendingMenu()   // Sonim MENU-first order: swallow its pair
-                leftAction?.invoke()
-            }
-            prefs.softkeyRightCode -> {
-                lastNonMenuActionAt = System.currentTimeMillis()
+        if (!binding.root.isShown || !binding.root.hasWindowFocus() || !activity.hasWindowFocus()) {
+            cancelKeyPresses()
+            return false
+        }
+        val code = event.keyCode
+        val independentMenu = code == KeyEvent.KEYCODE_MENU && code != prefs.softkeyLeftCode && code != prefs.softkeyRightCode
+        val action = when (code) {
+            prefs.softkeyLeftCode -> leftAction
+            prefs.softkeyRightCode -> rightAction
+            KeyEvent.KEYCODE_MENU -> menuAction
+            else -> null
+        }
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && action == null) {
+            cancelKeyPresses()
+            return false
+        }
+        if (action == null) return false
+        if (independentMenu && android.os.SystemClock.uptimeMillis() - lastNonMenuActionAt < 400L) return true
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0 && !event.isCanceled) {
                 cancelPendingMenu()
-                rightAction?.invoke()
+                val press = KeyPress(KeypadPressIdentity(code, event.deviceId, event.downTime), activity.currentFocus, action)
+                if (independentMenu) menuPress = press else activePress = press
             }
-            KeyEvent.KEYCODE_MENU -> {
-                if (prefs.softkeyLeftCode == KeyEvent.KEYCODE_MENU ||
-                    prefs.softkeyRightCode == KeyEvent.KEYCODE_MENU
-                ) {
-                    menuAction?.invoke()  // MENU IS a mapped softkey: immediate
+            KeyEvent.ACTION_UP -> {
+                val press = (if (independentMenu) menuPress else activePress) ?: return true
+                if (!press.identity.acceptsRelease(code, event.deviceId, event.downTime, canceled = false)) return true
+                if (independentMenu) menuPress = null else activePress = null
+                if (event.isCanceled || activity.currentFocus !== press.focus || action !== press.action) return true
+                if (independentMenu) {
+                    cancelPendingMenu()
+                    val run = Runnable {
+                        pendingMenu = null
+                        if (binding.root.isShown && activity.hasWindowFocus() && activity.currentFocus === press.focus &&
+                            menuAction === press.action) press.action()
+                    }
+                    pendingMenu = run
+                    binding.root.postDelayed(run, 280L)
                 } else {
-                    // Sonim X320: one softkey press emits its code AND MENU,
-                    // in either order. MENU waits a beat; the softkey action
-                    // landing inside the window cancels it. Real MENU presses
-                    // just feel imperceptibly delayed.
-                    val r = Runnable { pendingMenu = null; menuAction?.invoke() }
-                    pendingMenu = r
-                    binding.root.postDelayed(r, 280)
+                    menuPress = null
+                    lastNonMenuActionAt = android.os.SystemClock.uptimeMillis()
+                    cancelPendingMenu()
+                    press.action()
                 }
             }
         }
         return true
     }
 
-    private fun codeMatches(code: Int): Boolean =
-        (code == prefs.softkeyLeftCode && leftAction != null) ||
-            (code == prefs.softkeyRightCode && rightAction != null) ||
-            (code == KeyEvent.KEYCODE_MENU && menuAction != null)
 }

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="confirm_recipient_before_sending">Choose or confirm the recipient before sending.</string>
+    <string name="messages_searching">Searching…</string>
+    <string name="messages_search_retry">Could not search messages. Try again.</string>
+</resources>

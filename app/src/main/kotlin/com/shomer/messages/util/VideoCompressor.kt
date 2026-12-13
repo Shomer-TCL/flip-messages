@@ -41,8 +41,8 @@ object VideoCompressor {
      *  enforcement cap (carrier max minus its header margin) minus room for
      *  text and MMS overhead. The 08-09 field failure was two DIFFERENT
      *  limits: the compressor hit its target and the sender refused anyway. */
-    fun targetBytes(context: Context): Long =
-        (CarrierMms.limits(context).maxBytes - 30 * 1024 - 20 * 1024).toLong()
+    fun targetBytes(context: Context, subscription: Int? = null): Long =
+        (CarrierMms.limits(context, subscription).maxBytes - 30 * 1024 - 20 * 1024).coerceAtLeast(0).toLong()
 
     /** Longest clip that can fit [target] at the minimum acceptable bitrate —
      *  the practical "carrier max video length" (user question): beyond this

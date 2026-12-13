@@ -17,6 +17,14 @@ internal object MmsDownloadPolicy {
         (s?.count ?: 0) >= MAX_AUTO || s?.let { it.token == null && it.until > now } == true -> Decision.SHOW_STUB
         else -> Decision.START
     }
+    /** Persisted lease/backoff timer remaining after process death. Never wait forever after a clock correction. */
+    fun recoveryWait(s: State?, now: Long, automatic: Boolean): Long? {
+        if (s == null) return null
+        if (s.token != null) return (s.until - now).coerceIn(0, TIMEOUT)
+        if (!automatic || s.count >= MAX_AUTO) return null
+        return (s.until - now).coerceIn(0, BACKOFF)
+    }
+
     fun claim(s: State?, now: Long, token: String, automatic: Boolean) =
         State((s?.count ?: 0) + if (automatic) 1 else 0, token, now + TIMEOUT)
     fun fail(s: State, now: Long) = State(s.count, null, now + BACKOFF)

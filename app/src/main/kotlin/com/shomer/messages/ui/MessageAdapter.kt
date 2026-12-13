@@ -84,7 +84,20 @@ class MessageAdapter(
 
     override fun getItemId(position: Int): Long = rows[position].msg.id
 
-    class VH(val b: ItemMessageBinding) : androidx.recyclerview.widget.RecyclerView.ViewHolder(b.root)
+    class VH(val b: ItemMessageBinding) : androidx.recyclerview.widget.RecyclerView.ViewHolder(b.root) {
+        var cancelPress: (() -> Unit)? = null
+    }
+
+    override fun onViewDetachedFromWindow(holder: VH) {
+        holder.cancelPress?.invoke()
+        super.onViewDetachedFromWindow(holder)
+    }
+
+    override fun onViewRecycled(holder: VH) {
+        holder.cancelPress?.invoke()
+        holder.cancelPress = null
+        super.onViewRecycled(holder)
+    }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
         val b = ItemMessageBinding.inflate(LayoutInflater.from(parent.context), parent, false)
@@ -121,6 +134,9 @@ class MessageAdapter(
     }
 
     override fun onBindViewHolder(holder: VH, position: Int) {
+        holder.cancelPress?.invoke()
+        holder.cancelPress = null
+        holder.itemView.onFocusChangeListener = null
         holder.itemView.isFocusable = !rows[position].isSystemLine
         holder.itemView.isClickable = !rows[position].isSystemLine
         val row = rows[position]
@@ -639,54 +655,61 @@ class MessageAdapter(
             holder.b.bubbleBox.foreground = null
         }
 
-        holder.itemView.setOnClickListener {
-            val pos = holder.bindingAdapterPosition
-            if (pos != androidx.recyclerview.widget.RecyclerView.NO_POSITION) onPress(rows[pos])
-        }
-        if (rows[position].msg.isMms) {
-            holder.itemView.setOnTouchListener(null)
-            holder.itemView.setOnKeyListener(null)
-            holder.itemView.setOnLongClickListener {
-                it.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                val pos = holder.bindingAdapterPosition
-                if (pos != androidx.recyclerview.widget.RecyclerView.NO_POSITION) onHold(rows[pos])
+        fun current() = rows.getOrNull(holder.bindingAdapterPosition)?.takeIf { it.msg.id == m.id && !it.isSystemLine }
+        holder.itemView.setOnClickListener { current()?.let(onPress) }
+        holder.itemView.setOnTouchListener(null)
+        holder.itemView.setOnLongClickListener { view ->
+            current()?.let {
+                view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                onHold(it)
                 true
-            }
-        } else {
-            // SMS options open at HALF the standard long-press time, for touch
-            // and D-pad-center alike; the runnable replaces the system timing
-            holder.itemView.setOnLongClickListener(null)
-            val half = android.view.ViewConfiguration.getLongPressTimeout().toLong() / 2
-            var fired = false
-            val fire = Runnable {
-                fired = true
-                holder.itemView.isPressed = false
-                val pos = holder.bindingAdapterPosition
-                if (pos != androidx.recyclerview.widget.RecyclerView.NO_POSITION) onHold(rows[pos])
-            }
-            holder.itemView.setOnTouchListener { v, ev ->
-                when (ev.actionMasked) {
-                    android.view.MotionEvent.ACTION_DOWN -> { fired = false; v.postDelayed(fire, half); false }
-                    android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
-                        v.removeCallbacks(fire)
-                        fired && ev.actionMasked == android.view.MotionEvent.ACTION_UP
-                    }
-                    else -> false
-                }
-            }
-            holder.itemView.setOnKeyListener { v, keyCode, ev ->
-                if (!com.shomer.messages.dpad.Dpad.isOk(keyCode)) return@setOnKeyListener false
-                when {
-                    ev.action == android.view.KeyEvent.ACTION_DOWN && ev.repeatCount == 0 -> {
-                        fired = false; v.postDelayed(fire, half); false
-                    }
-                    ev.action == android.view.KeyEvent.ACTION_UP -> {
-                        v.removeCallbacks(fire); fired
-                    }
-                    else -> fired
+            } ?: false
+        }
+        var press: KeypadPressIdentity? = null
+        var fired = false
+        val fire = Runnable {
+            val view = holder.itemView
+            if (press != null && view.hasFocus() && view.hasWindowFocus() && view.isAttachedToWindow) {
+                current()?.let {
+                    fired = true
+                    view.isPressed = false
+                    view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                    onHold(it)
                 }
             }
         }
+        fun cancel() {
+            press = null
+            holder.itemView.removeCallbacks(fire)
+            holder.itemView.isPressed = false
+        }
+        holder.cancelPress = ::cancel
+        holder.itemView.setOnFocusChangeListener { _, focus -> if (!focus) cancel() }
+        holder.itemView.setOnKeyListener { view, code, ev ->
+            if (!com.shomer.messages.dpad.Dpad.isOk(code)) {
+                if (ev.action == android.view.KeyEvent.ACTION_DOWN) cancel()
+                return@setOnKeyListener false
+            }
+            when (ev.action) {
+                android.view.KeyEvent.ACTION_DOWN -> if (ev.repeatCount == 0) {
+                    cancel()
+                    if (!ev.isCanceled && current() != null && view.hasFocus() && view.hasWindowFocus()) {
+                        press = KeypadPressIdentity(code, ev.deviceId, ev.downTime)
+                        fired = false
+                        view.isPressed = true
+                        val timeout = android.view.ViewConfiguration.getLongPressTimeout().toLong()
+                        view.postDelayed(fire, if (m.isMms) timeout else timeout / 2)
+                    }
+                }
+                android.view.KeyEvent.ACTION_UP -> if (press?.acceptsRelease(code, ev.deviceId, ev.downTime, canceled = false) == true) {
+                    val tap = !fired && !ev.isCanceled && view.hasFocus() && view.hasWindowFocus() && current() != null
+                    cancel()
+                    if (tap) view.performClick()
+                }
+            }
+            true
+        }
+
     }
 
 }

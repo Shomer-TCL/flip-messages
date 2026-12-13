@@ -100,26 +100,29 @@ object AutoReply {
         return pool[idx]
     }
 
-    /**
-     * Decide whether this incoming message earns an auto-reply and with which
-     * text. Returns null for silence. Bookkeeping (the once-per-conversation
-     * flag and the last-replied stamp) is written HERE, before any send, so
-     * two arrivals a second apart can't both pass the frequency window.
-     */
-    fun decide(p: Prefs, convo: ConversationEntity, msg: MessageEntity): String? {
-        if (!p.arEnabled) return null
-        val addr = convo.addressList().firstOrNull().orEmpty()
-        val k = key(addr)
-        if (k.isEmpty()) return null
-        if (isShortCode(addr)) return null
-        if (p.arSkipGroups && convo.isGroup) return null
-        // a per-conversation override outranks everything below
-        if (p.arOverrideOff(k)) return null
-        // who gets a reply
+    /** Validate the recorded sender and actual membership, not the first group participant. */
+    fun senderForReply(p: Prefs, convo: ConversationEntity, msg: MessageEntity): String? {
+        if (!p.arEnabled || msg.isMine || msg.deletedAt != null || msg.blockedByKeyword ||
+            (p.arSkipGroups && convo.isGroup)
+        ) return null
+        val sender = msg.address.trim()
+        if (!AutoReplyAddressPolicy.isOrdinaryPhone(sender) || isShortCode(sender)) return null
+        val senderKey = key(sender)
+        val members = convo.addressList()
+        if (senderKey.isBlank() || (if (convo.isGroup) members.none { key(it) == senderKey }
+            else members.singleOrNull()?.let(::key) != senderKey)
+        ) return null
+        if (p.arOverrideOff(senderKey)) return null
         when (p.arMode) {
-            "whitelist" -> if (k !in p.arWhitelist.map { key(it) }.toSet()) return null
-            "blacklist" -> if (k in p.arBlacklist.map { key(it) }.toSet()) return null
+            "whitelist" -> if (p.arWhitelist.none { key(it) == senderKey }) return null
+            "blacklist" -> if (p.arBlacklist.any { key(it) == senderKey }) return null
         }
+        return sender
+    }
+
+    /** The caller serializes decision + enqueue and re-evaluates after the delay. */
+    fun decide(p: Prefs, convo: ConversationEntity, msg: MessageEntity): String? {
+        val k = key(senderForReply(p, convo, msg) ?: return null)
         // what to send: an active scheduled window names the message; the
         // default message (with optional rotation) covers everything else
         val override = p.arOverrideMsg(k)

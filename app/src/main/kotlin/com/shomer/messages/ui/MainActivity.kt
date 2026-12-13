@@ -178,16 +178,15 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         // failed sends parked as "retry when service returns" also get a
         // chance whenever the user comes back to the app
         com.shomer.messages.util.AutoRetry.sweep(this)
-        // arriving at the conversation list dismisses everything by default;
-        // the other mode clears each thread's notification only when opened
-        if (prefs.notifClearMode == "app") {
-            try {
-                androidx.core.app.NotificationManagerCompat.from(this).cancelAll()
-            } catch (_: Exception) {}
+        val isDefault = isDefaultSmsApp()
+        // Respect app-open clearing without removing scheduled/import/other app notifications.
+        if (isDefault && prefs.notifClearMode == "app") lifecycleScope.launch {
+            if (isDefaultSmsApp() && prefs.notifClearMode == "app") {
+                runCatching { com.shomer.messages.notify.NotificationHelper.clearMessageAlerts(this@MainActivity) }
+            }
         }
         binding.searchRow.visibility = if (prefs.showSearchBar) View.VISIBLE else View.GONE
         applyListLook()
-        val isDefault = isDefaultSmsApp()
         binding.gateView.visibility = if (isDefault) View.GONE else View.VISIBLE
         binding.contentView.visibility = if (isDefault) View.VISIBLE else View.GONE
         if (isDefault) {
@@ -370,13 +369,16 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
                 restoreFocusedConversationId = RecyclerView.NO_ID
                 if (pos >= 0) scroller?.postFocusPosition(pos)
             } else if (followIdx >= 0 && !scrollTopOnNextLoad) {
+                followConvoId = null // returning from a thread gets one restoration, not a repeated focus steal
                 val f = currentFocus
                 val listHasCursor = f == null || binding.convoList.hasFocus() || f === binding.convoList
                 if (followIdx == 0) {
                     // it is (now) the top chat: top of the list, cursor on it
                     binding.convoList.scrollToPosition(0)
                     if (listHasCursor) scroller?.postFocusPosition(0)
-                } else if (listHasCursor && focusedPos != followIdx) {
+                } else if (listHasCursor && binding.convoList.focusedChild?.let {
+                        binding.convoList.getChildViewHolder(it).itemId
+                    } != follow) {
                     // same place as before: nothing scrolls; only if the
                     // cursor drifted does it go back onto that chat
                     scroller?.postFocusPosition(followIdx)
@@ -972,7 +974,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     private fun deleteSelectedConvos() {
         if (selectedConvoIds.isEmpty()) return
         val ids = selectedConvoIds.toList()
-        DsmsAlertBuilder(this)
+        DsmsAlertBuilder(this).destructive()
             .setTitle(getString(R.string.delete_n, ids.size))
             .setMessage(R.string.delete_convos_confirm)
             .setPositiveButton(R.string.delete) { _, _ ->
@@ -989,7 +991,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         lifecycleScope.launch {
             val locked = repo.db.messages().lockedCount(c.id)
             if (locked > 0) {
-                DsmsAlertBuilder(this@MainActivity)
+                DsmsAlertBuilder(this@MainActivity).destructive()
                     .setTitle(R.string.delete_thread)
                     .setMessage(getString(R.string.delete_thread_locked, locked))
                     .setPositiveButton(R.string.delete_all) { _, _ ->
@@ -1001,7 +1003,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
                     .setNegativeButton(android.R.string.cancel, null)
                     .show()
             } else {
-                DsmsAlertBuilder(this@MainActivity)
+                DsmsAlertBuilder(this@MainActivity).destructive()
                     .setMessage(getString(R.string.delete_thread_confirm, c.displayTitle()))
                     .setPositiveButton(R.string.delete) { _, _ ->
                         lifecycleScope.launch { repo.deleteThread(c.id, includeLocked = true) }
@@ -1015,7 +1017,12 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     // ============================== keys ==============================
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_BACK) scroller?.cancelPendingFocus()
+        if (event.action == KeyEvent.ACTION_DOWN && (event.keyCode == KeyEvent.KEYCODE_BACK ||
+                event.keyCode in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT)) {
+            followConvoId = null
+            scrollTopOnNextLoad = false
+            scroller?.cancelPendingFocus()
+        }
         if (softkeys?.handleKey(event) == true) return true
         // the filter banner sits between the list and the header in the focus
         // chain: list-at-top + UP lands here first, UP again reaches the
@@ -1096,12 +1103,12 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
             }
         }
         if (binding.contentView.visibility == View.VISIBLE && scroller?.onKey(event) == true) return true
-        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_CALL) {
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_CALL && event.repeatCount == 0) {
             (binding.convoList.focusedChild)?.let { v ->
                 val pos = binding.convoList.getChildAdapterPosition(v)
                 if (pos >= 0) {
                     val c = adapter.items.getOrNull(pos)
-                    if (c != null && !c.isGroup) {
+                    if (c != null && !c.isGroup && !com.shomer.messages.data.NotesChat.isNotes(c)) {
                         try {
                             startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + c.addressList().first())))
                         } catch (_: Exception) {}

@@ -364,6 +364,20 @@ object NotificationHelper {
         if (convoId > 0) NotificationManagerCompat.from(context).cancel(convoId.toInt())
     }
 
+    /** Dismiss only Messages' incoming alerts; leave import progress, reminders, and role notices alone. */
+    internal suspend fun clearMessageAlerts(context: Context) = visibilityLock.withLock {
+        val system = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val compat = NotificationManagerCompat.from(context)
+        runCatching {
+            system.activeNotifications.filter { posted ->
+                posted.tag == null && (posted.notification.category == NotificationCompat.CATEGORY_MESSAGE ||
+                    (posted.id == SUMMARY && (Build.VERSION.SDK_INT < 26 ||
+                        posted.notification.channelId?.let { it.startsWith(DEFAULT_PREFIX) || it.startsWith(CONVO_PREFIX) } == true)))
+            }.forEach { compat.cancel(it.id) }
+        }
+        Unit
+    }
+
     internal suspend fun afterShadeRead(context: Context, convoId: Long) {
         visibilityLock.withLock {
             if (Repo.get(context).db.messages().unreadCount(convoId) == 0) cancel(context, convoId)
@@ -398,6 +412,7 @@ object NotificationHelper {
             .addAction(0, context.getString(R.string.action_mark_all_read),
                 PendingIntent.getBroadcast(context, 998, markAll, flags))
             .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
         if (quiet || alertingConvo?.muted == true) {
             builder.setSilent(true).setOnlyAlertOnce(true).setPriority(NotificationCompat.PRIORITY_LOW)

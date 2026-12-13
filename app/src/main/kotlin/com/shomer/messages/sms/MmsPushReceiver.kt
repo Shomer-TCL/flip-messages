@@ -61,6 +61,7 @@ class MmsPushReceiver : BroadcastReceiver() {
         val um = context.getSystemService(android.os.UserManager::class.java)
         if (um != null && !um.isUserUnlocked) return
         if (intent.action != Telephony.Sms.Intents.WAP_PUSH_DELIVER_ACTION) return
+        if (!ownsSmsRole(context)) return
         val data = intent.getByteArrayExtra("data") ?: return
         val subId = intent.getIntExtra(SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX, intent.getIntExtra("subscription", -1))
         DiagLog.log(
@@ -244,7 +245,7 @@ class MmsPushReceiver : BroadcastReceiver() {
         context: Context, sm: SmsManager, location: String,
         transactionId: String, source: MmsDownloadPolicy.Source, token: String
     ) {
-        val fileName = "download." + UUID.randomUUID() + ".dat"
+        val fileName = "download.$token.dat"
         val downloadFile = File(context.cacheDir, fileName)
         val contentUri = Uri.Builder()
             .authority(context.packageName + ".MmsFileProvider")
@@ -302,15 +303,15 @@ class MmsPushReceiver : BroadcastReceiver() {
             if (intent.action?.startsWith(ACTION_PREFIX) != true) return
             val unlocked = Build.VERSION.SDK_INT < 24 ||
                 context.getSystemService(android.os.UserManager::class.java)?.isUserUnlocked != false
-            if (!unlocked) return
+            if (!unlocked || !ownsSmsRole(context)) return
             val transaction = intent.getStringExtra(MmsReceivedReceiver.EXTRA_TRANSACTION_ID) ?: return
             val path = intent.getStringExtra(MmsReceivedReceiver.EXTRA_FILE_PATH) ?: return
             val file = runCatching { File(path).canonicalFile }.getOrNull() ?: return
-            if (!file.name.matches(Regex("download\\.[0-9a-f-]{36}\\.dat")) ||
-                file.parentFile != context.cacheDir.canonicalFile) return
+            if (file.parentFile != context.cacheDir.canonicalFile) return
             val location = intent.getStringExtra(MmsReceivedReceiver.EXTRA_LOCATION_URL) ?: return
             val subId = intent.getIntExtra(MmsReceivedReceiver.SUBSCRIPTION_ID, -1)
-            val token = intent.action?.removePrefix(ACTION_PREFIX) ?: return
+            val token = intent.action?.removePrefix(ACTION_PREFIX)?.takeIf(::isToken) ?: return
+            if (file.name != "download.$token.dat") return
             val id = intent.getParcelableExtra<Uri>(MmsReceivedReceiver.EXTRA_URI)
                 ?.takeIf { it.scheme == "content" && it.authority == "mms" }
                 ?.lastPathSegment?.toLongOrNull()?.takeIf { it > 0 } ?: return
@@ -387,6 +388,8 @@ class MmsPushReceiver : BroadcastReceiver() {
         }
 
         private fun sendRetrievedNotifyResp(context: Context, trId: String, subId: Int) {
+            if (!ownsSmsRole(context) || !hasExactLine(context, subId) ||
+                !com.shomer.messages.util.Prefs.get(context).respondToDeliveryRequests) return
             try {
                 val ind = com.google.android.mms.pdu_alt.NotifyRespInd(
                     18, /* MMS 1.2 */
@@ -425,6 +428,21 @@ class MmsPushReceiver : BroadcastReceiver() {
         private val pushLock = Any()
         private val leaseLock = Any()
         private val completing = HashSet<String>()
+        private val scheduledRecovery = HashSet<String>()
+        private const val RECOVERY_WINDOW_SECONDS = 48 * 60 * 60L
+        private const val MAX_RECOVERY_ROWS = 64
+
+        private fun ownsSmsRole(c: Context): Boolean = runCatching {
+            Telephony.Sms.getDefaultSmsPackage(c) == c.packageName
+        }.getOrDefault(false)
+
+        private fun hasExactLine(c: Context, sim: Int): Boolean = sim >= 0 && runCatching {
+            c.getSystemService(SubscriptionManager::class.java)
+                ?.getActiveSubscriptionInfo(sim)?.subscriptionId == sim
+        }.getOrDefault(false)
+
+        private val tokenPattern = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+        private fun isToken(value: String): Boolean = tokenPattern.matches(value)
         internal data class Copy(val id: Long, val type: Int)
 
         private fun rowUri(id: Long) = ContentUris.withAppendedId(Telephony.Mms.CONTENT_URI, id)
@@ -472,12 +490,14 @@ class MmsPushReceiver : BroadcastReceiver() {
         private fun read(c: Context, s: MmsDownloadPolicy.Source): MmsDownloadPolicy.State? {
             val fields = prefs(c).getString(key(s), null)?.split('|') ?: return null
             if (fields.size != 3) return null
-            return MmsDownloadPolicy.State(fields[0].toIntOrNull() ?: return null,
-                fields[1].ifBlank { null }, fields[2].toLongOrNull() ?: return null)
+            val count = fields[0].toIntOrNull()?.takeIf { it in 0..MmsDownloadPolicy.MAX_AUTO } ?: return null
+            val token = fields[1].ifBlank { null }
+            if (token != null && !isToken(token)) return null
+            return MmsDownloadPolicy.State(count, token, fields[2].toLongOrNull() ?: return null)
         }
 
         private fun write(c: Context, s: MmsDownloadPolicy.Source, state: MmsDownloadPolicy.State) =
-            prefs(c).edit().putString(key(s), "${state.count}|${state.token.orEmpty()}|${state.until}").apply()
+            prefs(c).edit().putString(key(s), "${state.count}|${state.token.orEmpty()}|${state.until}").commit()
 
         private fun beginCompletion(c: Context, s: MmsDownloadPolicy.Source, token: String): Boolean =
             synchronized(leaseLock) { read(c, s)?.token == token && completing.add(token) }
@@ -507,7 +527,7 @@ class MmsPushReceiver : BroadcastReceiver() {
         }
 
         private fun start(c: Context, s: MmsDownloadPolicy.Source, automatic: Boolean): Boolean {
-            if (notification(c, s.id) != s) return false
+            if (!ownsSmsRole(c) || !hasExactLine(c, s.sim) || notification(c, s.id) != s) return false
             if (copies(c, s.sim, s.location, s.transaction).any { it.type == 132 }) return true
             val token = synchronized(leaseLock) {
                 val previous = read(c, s)
@@ -518,7 +538,9 @@ class MmsPushReceiver : BroadcastReceiver() {
                     MmsDownloadPolicy.Decision.SHOW_STUB -> return false
                     MmsDownloadPolicy.Decision.START -> Unit
                 }
-                UUID.randomUUID().toString().also { write(c, s, MmsDownloadPolicy.claim(previous, now, it, automatic)) }
+                val next = UUID.randomUUID().toString()
+                if (!write(c, s, MmsDownloadPolicy.claim(previous, now, next, automatic))) return false
+                next
             }
             val sm = runCatching { Sender.managerForOutgoing(c, s.sim) }.getOrNull() ?: run {
                 failed(c, s, token); return false
@@ -527,10 +549,104 @@ class MmsPushReceiver : BroadcastReceiver() {
             return true
         }
 
+        /**
+         * Re-arm recent provider stubs when the process comes back. The provider is the durable queue;
+         * only exact stored rows can resume, and all retries share the regular two-attempt lease.
+         * This is a startup pass, not an always-running background service.
+         */
+        internal fun recoverInterruptedDownloads(context: Context) {
+            val c = context.applicationContext
+            val repo = Repo.get(c)
+            repo.scope.launch {
+                runCatching { MmsReadReceipts.pruneFiles(c) }
+                if (!ownsSmsRole(c)) return@launch
+                val after = System.currentTimeMillis() / 1000 - RECOVERY_WINDOW_SECONDS
+                val rows = runCatching {
+                    c.contentResolver.query(Telephony.Mms.CONTENT_URI, arrayOf("_id"),
+                        "msg_box = 1 AND m_type = 130 AND date >= ?", arrayOf(after.toString()), "date DESC, _id DESC")
+                        ?.use { cursor ->
+                            buildList { while (size < MAX_RECOVERY_ROWS && cursor.moveToNext()) add(cursor.getLong(0)) }
+                        }.orEmpty()
+                }.getOrDefault(emptyList())
+                for (id in rows) {
+                    if (!ownsSmsRole(c)) break
+                    try {
+                        recoverRow(c, id)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // One bad provider row should not postpone the rest of the bounded pass.
+                    }
+                }
+            }
+        }
+
+        private suspend fun recoverRow(c: Context, id: Long) {
+            if (!ownsSmsRole(c)) return
+            val repo = Repo.get(c)
+            val source = notification(c, id)
+            if (source == null || !hasExactLine(c, source.sim)) {
+                repo.ingestNotificationStub(id)
+                return
+            }
+            val completed = copies(c, source.sim, source.location, source.transaction).firstOrNull { it.type == 132 }
+            if (completed != null) {
+                // Match a payload that was already persisted after process death. Do not re-fetch it.
+                // Keep the normal idempotent ingestion/notification claim.
+                repo.notePersistedIncomingMms(rowUri(completed.id))
+                return
+            }
+            val state = synchronized(leaseLock) { read(c, source) }
+            if (state == null) {
+                // No durable carrier handoff was established. Show a manual download instead of
+                // treating every inbox row after a restart as permission to start a new download.
+                repo.ingestNotificationStub(id)
+                return
+            }
+            val auto = com.shomer.messages.util.Prefs.get(c).autoDownloadMms
+            val wait = MmsDownloadPolicy.recoveryWait(state, System.currentTimeMillis(), auto)
+            val activeToken = state.token
+            if (wait == null || (!auto && activeToken == null)) {
+                repo.ingestNotificationStub(id)
+                return
+            }
+            if (wait == 0L) {
+                if (activeToken != null) {
+                    // Preserve a racing live callback. Otherwise retire only this exact expired attempt.
+                    if (failed(c, source, activeToken, timeout = true)) {
+                        File(c.cacheDir, "download.$activeToken.dat").delete()
+                    }
+                } else if (!startAutomatic(c, id)) {
+                    repo.ingestNotificationStub(id)
+                }
+                return
+            }
+            val recoveryKey = key(source)
+            if (!synchronized(leaseLock) { scheduledRecovery.add(recoveryKey) }) return
+            Handler(Looper.getMainLooper()).postDelayed({
+                synchronized(leaseLock) { scheduledRecovery.remove(recoveryKey) }
+                repo.scope.launch {
+                    if (!ownsSmsRole(c) || notification(c, id) != source) return@launch
+                    // A backwards wall-clock jump cannot perpetually re-arm an obsolete token.
+                    if (activeToken != null && synchronized(leaseLock) { read(c, source) == state }) {
+                        if (failed(c, source, activeToken, timeout = true)) {
+                            File(c.cacheDir, "download.$activeToken.dat").delete()
+                        }
+                    } else if (activeToken == null && synchronized(leaseLock) { read(c, source) == state } &&
+                        com.shomer.messages.util.Prefs.get(c).autoDownloadMms) {
+                        if (!startAutomatic(c, id)) repo.ingestNotificationStub(id)
+                    } else if (!com.shomer.messages.util.Prefs.get(c).autoDownloadMms) {
+                        repo.ingestNotificationStub(id)
+                    }
+                }
+            }, wait + 25)
+        }
+
         internal fun startAutomatic(c: Context, row: Long) =
             notification(c, row)?.let { start(c.applicationContext, it, true) } ?: false
 
         fun fetch(c: Context, row: Long?, stub: com.shomer.messages.data.MmsStub.Info): Boolean {
+            if (!ownsSmsRole(c) || !hasExactLine(c, stub.subId)) return false
             val s = row?.let { notification(c, it) }?.takeIf {
                 it.sim == stub.subId && it.location == stub.location && it.transaction == stub.transactionId
             } ?: return false

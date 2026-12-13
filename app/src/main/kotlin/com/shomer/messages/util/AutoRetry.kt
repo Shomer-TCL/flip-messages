@@ -6,6 +6,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import android.telephony.ServiceState
 import android.telephony.TelephonyManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import com.shomer.messages.data.MsgStatus
+import com.shomer.messages.sms.Sender
 
 /**
  * "Retry when service is available" for failed sends.
@@ -17,8 +22,9 @@ import android.telephony.TelephonyManager
  */
 object AutoRetry {
 
-    private var listening = false
-    private var listener: PhoneStateListener? = null
+    private val main = Handler(Looper.getMainLooper())
+    private val listeners = mutableMapOf<Int, Pair<TelephonyManager, PhoneStateListener>>()
+    private val sweeping = kotlinx.coroutines.sync.Mutex()
 
     fun pending(context: Context): Set<Long> =
         Prefs.get(context).autoRetryIds.mapNotNull { it.toLongOrNull() }.toSet()
@@ -30,9 +36,19 @@ object AutoRetry {
         repo.scope.launch(Dispatchers.IO) {
             if (!repo.armAutomaticRetry(messageId)) {
                 val m = repo.db.messages().byId(messageId)
-                if (m?.status != com.shomer.messages.data.MsgStatus.RETRYING) remove(context, messageId)
+                if (m?.status != MsgStatus.RETRYING) {
+                    remove(context, messageId)
+                    val reason = if (Sender.hasOutgoingRole(context))
+                        com.shomer.messages.R.string.send_original_sms_sim_unavailable
+                    else com.shomer.messages.R.string.send_requires_sms_role
+                    main.post {
+                        com.shomer.messages.ui.DsmsToast.makeText(
+                            context, reason, android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             }
-            register(context.applicationContext)
+            sweep(context.applicationContext)
         }
     }
 
@@ -42,69 +58,65 @@ object AutoRetry {
         p.autoRetryIds = p.autoRetryIds - messageId.toString()
     }
 
-    /** Try every parked message that is still FAILED. Safe to call often. */
+    /** Sweep uses the parked message's own line; another SIM's service is irrelevant. */
     fun sweep(context: Context) {
-        val ids = pending(context)
-        if (ids.isEmpty()) { unregister(context); return }
-        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
-        // Not being able to inspect service is not evidence it is in service.
-        // A known IN_SERVICE listener event can still trigger the sweep.
-        val inService = android.os.Build.VERSION.SDK_INT >= 26 && runCatching {
-            tm.serviceState?.state == ServiceState.STATE_IN_SERVICE
-        }.getOrDefault(false)
-        if (inService) sweepInService(context, ids)
-    }
-
-    private fun sweepInService(context: Context, ids: Set<Long>) {
-        val repo = com.shomer.messages.data.Repo.get(context)
+        val app = context.applicationContext
+        register(app)
+        if (!Sender.hasOutgoingRole(app)) return
+        val repo = com.shomer.messages.data.Repo.get(app)
         repo.scope.launch(Dispatchers.IO) {
-            for (id in ids) {
-                val m = repo.db.messages().byId(id)
-                val st = m?.status
-                if (m == null ||
-                    (st != com.shomer.messages.data.MsgStatus.FAILED &&
-                     st != com.shomer.messages.data.MsgStatus.RETRYING)
-                ) {
-                    remove(context, id); continue
+            if (!sweeping.tryLock()) return@launch
+            try {
+                for (id in pending(app)) {
+                    val m = repo.db.messages().byId(id)
+                    val st = m?.status
+                    if (m == null || (st != MsgStatus.FAILED && st != MsgStatus.RETRYING)) {
+                        remove(app, id)
+                        continue
+                    }
+                    try {
+                        if (repo.retry(id, automatic = true)) {
+                            DiagLog.log(app, "sms-send", "auto-retry claimed msg=$id")
+                            remove(app, id)
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                      catch (_: Exception) {}
                 }
-                DiagLog.log(context, "sms-send", "auto-retry firing for msg=$id")
-                remove(context, id)
-                try { repo.retry(id) } catch (_: Exception) {}
+            } finally {
+                sweeping.unlock()
+                if (pending(app).isEmpty()) register(app)
             }
-            if (pending(context).isEmpty()) unregister(context)
         }
     }
 
-    /** Start watching for service coming back. No-op when nothing is parked
-     *  or the listener is already up; permission problems degrade to the
-     *  resume-sweep path silently. */
-    @Synchronized
+    /** Android callbacks require a Looper on the registering thread. Watch each
+     * active subscription so a non-default line can recover without restarting. */
     fun register(context: Context) {
-        if (listening || pending(context).isEmpty()) return
-        try {
-            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
-            val l = object : PhoneStateListener() {
-                @Deprecated("Deprecated in Java")
-                override fun onServiceStateChanged(state: ServiceState?) {
-                    if (state?.state == ServiceState.STATE_IN_SERVICE) sweepInService(context, pending(context))
+        val app = context.applicationContext
+        main.post {
+            val wanted = if (pending(app).isEmpty() || !Sender.hasOutgoingRole(app)) emptySet()
+                         else Sender.watchableSubscriptions(app)
+            for (old in listeners.keys.toList()) if (old !in wanted) {
+                listeners.remove(old)?.let { (manager, listener) ->
+                    @Suppress("DEPRECATION")
+                    runCatching { manager.listen(listener, PhoneStateListener.LISTEN_NONE) }
                 }
             }
-            @Suppress("DEPRECATION")
-            tm.listen(l, PhoneStateListener.LISTEN_SERVICE_STATE)
-            listener = l
-            listening = true
-        } catch (_: Exception) { /* resume sweep still covers us */ }
-    }
-
-    @Synchronized
-    private fun unregister(context: Context) {
-        if (!listening) return
-        try {
-            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
-            @Suppress("DEPRECATION")
-            tm.listen(listener, PhoneStateListener.LISTEN_NONE)
-        } catch (_: Exception) {}
-        listener = null
-        listening = false
+            val base = app.getSystemService(TelephonyManager::class.java) ?: return@post
+            for (id in wanted - listeners.keys) {
+                runCatching {
+                    val manager = if (Build.VERSION.SDK_INT >= 24 && id >= 0) base.createForSubscriptionId(id) else base
+                    val listener = object : PhoneStateListener() {
+                        @Deprecated("Deprecated in Java")
+                        override fun onServiceStateChanged(state: ServiceState?) {
+                            if (state?.state == ServiceState.STATE_IN_SERVICE) sweep(app)
+                        }
+                    }
+                    @Suppress("DEPRECATION")
+                    manager.listen(listener, PhoneStateListener.LISTEN_SERVICE_STATE)
+                    listeners[id] = manager to listener
+                }
+            }
+        }
     }
 }

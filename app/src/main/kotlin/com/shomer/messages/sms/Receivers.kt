@@ -34,13 +34,19 @@ class SmsDeliverReceiver : BroadcastReceiver() {
         val date = System.currentTimeMillis()
         // the service centre's time stamp in the SMS itself
         val sentAt = try { messages[0].timestampMillis } catch (_: Exception) { 0L }
-        val subId = intent.getIntExtra("subscription", -1)
+        val subId = intent.getIntExtra(android.telephony.SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX,
+            intent.getIntExtra("subscription", -1))
+        @Suppress("DEPRECATION")
+        val pdus = intent.extras?.get("pdus") as? Array<*>
+        val pduDigest = com.shomer.messages.data.ProviderMessageIdentity.incomingSmsDigest(
+            subId, intent.getStringExtra("format"), pdus
+        )
 
         val pending = goAsync()
         val repo = Repo.get(context)
         repo.scope.launch {
             try {
-                val result = repo.receiveSms(address, body, date, subId, sentAt)
+                val result = repo.receiveSms(address, body, date, subId, sentAt, pduDigest)
                 if (result != null) {
                     val (msg, convo) = result
                     if (!msg.blockedByKeyword) {
@@ -118,10 +124,13 @@ class MmsSentReceiverImpl : BroadcastReceiver() {
         repo.scope.launch {
             try {
                 val attempt = repo.lookupDispatch(messageId, target, token) ?: return@launch
-                if (!attempt.isMms || attempt.sent != ".") return@launch
-                val provider = attempt.providerId?.let {
-                    android.content.ContentUris.withAppendedId(Telephony.Mms.CONTENT_URI, it)
-                }
+                if (!attempt.isMms || attempt.sent != "." ||
+                    attempt.handoffState == com.shomer.messages.data.DispatchPolicy.PREPARED
+                ) return@launch
+                val native = attempt.providerId?.let {
+                    com.shomer.messages.data.ProviderMessageIdentity.read(context, true, it)
+                }?.takeIf { it.matchesVerified(attempt.providerFingerprint, expectedMine = true) }
+                val provider = native?.let { com.shomer.messages.data.ProviderMessageIdentity.uri(true, it.id) }
                 val confirmation = if (ok) runCatching {
                     intent.getByteArrayExtra(android.telephony.SmsManager.EXTRA_MMS_DATA)
                         ?.takeIf { it.size <= 65_536 }
@@ -129,20 +138,18 @@ class MmsSentReceiverImpl : BroadcastReceiver() {
                         as? com.google.android.mms.pdu_alt.SendConf
                 }.getOrNull() else null
                 val verdict = confirmation?.responseStatus
-                val alreadySent = if (!ok && provider != null) runCatching {
-                    context.contentResolver.query(provider, arrayOf(Telephony.Mms.MESSAGE_BOX),
-                        null, null, null)?.use { it.moveToFirst() && it.getInt(0) == Telephony.Mms.MESSAGE_BOX_SENT } == true
-                }.getOrDefault(false) else false
+                val alreadySent = !ok && native?.cells?.get("msg_box") == Telephony.Mms.MESSAGE_BOX_SENT.toString()
                 val sent = (ok || alreadySent) && (verdict == null || verdict == 128)
 
-                if (provider != null) runCatching {
+                if (provider != null && native != null) runCatching {
                     val values = ContentValues().apply {
                         put(Telephony.Mms.MESSAGE_BOX, if (sent) Telephony.Mms.MESSAGE_BOX_SENT else 5)
                         if (verdict != null) put(Telephony.Mms.RESPONSE_STATUS, verdict)
                         if (sent) confirmation?.messageId?.let { String(it) }
                             ?.takeIf { it.isNotBlank() }?.let { put(Telephony.Mms.MESSAGE_ID, it) }
                     }
-                    context.contentResolver.update(provider, values, null, null)
+                    val (guard, args) = native.guard()
+                    context.contentResolver.update(provider, values, guard, args)
                 }
                 attempt.stagedFile?.takeIf { it.matches(Regex("send\\.[0-9a-f-]{36}\\.dat")) }
                     ?.let { name ->

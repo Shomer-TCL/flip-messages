@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="send_requires_sms_role">Set Messages as your default SMS app and allow SMS before sending.</string>
+    <string name="send_select_sms_sim">Choose an active SIM for text messages in Android settings.</string>
+    <string name="send_original_sms_sim_unavailable">The original SIM is unavailable or could not be verified. This attempt was not sent. If the original line is gone, start a new message.</string>
+</resources>

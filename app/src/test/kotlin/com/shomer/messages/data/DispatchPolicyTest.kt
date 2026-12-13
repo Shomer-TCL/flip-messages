@@ -28,7 +28,7 @@ class DispatchPolicyTest {
         assertEquals(MsgStatus.SENDING, DispatchPolicy.dispatchStatus(thirdOnly, "..."))
         val failedFirst = DispatchPolicy.part(thirdOnly, 0, false)
         val complete = DispatchPolicy.part(failedFirst, 1, true)
-        assertEquals(MsgStatus.FAILED, DispatchPolicy.dispatchStatus(complete, "..."))
+        assertEquals(MsgStatus.SEND_UNCONFIRMED, DispatchPolicy.dispatchStatus(complete, "..."))
         assertEquals(complete, DispatchPolicy.part(complete, 0, true))
         assertEquals(complete, DispatchPolicy.part(complete, 300, true))
     }
@@ -45,6 +45,18 @@ class DispatchPolicyTest {
         assertEquals(MsgStatus.SENDING, DispatchPolicy.aggregate(listOf(MsgStatus.FAILED, MsgStatus.SENDING)))
         assertEquals(MsgStatus.FAILED, DispatchPolicy.aggregate(listOf(MsgStatus.DELIVERED, MsgStatus.FAILED)))
         assertEquals(MsgStatus.DELIVERED, DispatchPolicy.aggregate(listOf(MsgStatus.DELIVERED, MsgStatus.READ_BY_RECIPIENT)))
+    }
+
+    @Test fun aMissingCallbackTimesOutOnlyAnAlreadyHandedOffActiveAttempt() {
+        val started = DispatchPolicy.HANDOFF_STARTED
+        val prepared = DispatchPolicy.PREPARED
+        val timedOut = DispatchPolicy.afterCallbackTimeout("Y.", started)
+        assertEquals(DispatchPolicy.CONFIRMATION_UNKNOWN, timedOut)
+        assertEquals(MsgStatus.SEND_UNCONFIRMED, DispatchPolicy.dispatchStatus("Y.", "..", timedOut))
+        assertEquals(started, DispatchPolicy.afterCallbackTimeout("YY", started))
+        assertEquals(prepared, DispatchPolicy.afterCallbackTimeout("..", prepared))
+        assertEquals(MsgStatus.SENT, DispatchPolicy.dispatchStatus(
+            DispatchPolicy.part("Y.", 1, true), "..", timedOut))
     }
 
     @Test fun transportRulesCoverEmailLongSmsAndGroups() {

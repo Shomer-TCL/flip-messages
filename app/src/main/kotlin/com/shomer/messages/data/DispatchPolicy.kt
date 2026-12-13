@@ -29,9 +29,13 @@ internal object DispatchPolicy {
         else -> sent to CONFIRMATION_UNKNOWN
     }
 
+    fun afterCallbackTimeout(sent: String, handoffState: Int): Int =
+        if (handoffState == HANDOFF_STARTED && PENDING in sent) CONFIRMATION_UNKNOWN else handoffState
+
     fun dispatchStatus(sent: String, delivered: String, handoffState: Int = PREPARED): Int = when {
         PENDING in sent && handoffState == CONFIRMATION_UNKNOWN -> MsgStatus.SEND_UNCONFIRMED
         PENDING in sent -> MsgStatus.SENDING
+        FAILED in sent && OK in sent -> MsgStatus.SEND_UNCONFIRMED // whole-message resend could duplicate sent parts
         FAILED in sent -> MsgStatus.FAILED
         delivered.isNotEmpty() && delivered.all { it == OK } -> MsgStatus.DELIVERED
         else -> MsgStatus.SENT

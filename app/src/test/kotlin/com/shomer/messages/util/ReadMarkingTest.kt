@@ -1,19 +1,24 @@
 package com.shomer.messages.util
 
-import org.junit.Assert.assertEquals
+import org.junit.Assert.*
 import org.junit.Test
 
 class ReadMarkingTest {
-    @Test fun reactionDoesNotAdvanceOrdinaryUnreadCutoff() {
-        val dates = mapOf(1L to 10L, 2L to 20L, 3L to 30L, 4L to 31L)
-        val hidden = mapOf(3L to 1L, 4L to 2L)
-        assertEquals(listOf(3L), ReadMarking.hiddenIdsForAnchor(hidden, dates, 10L, 1L))
-        assertEquals(setOf(3L, 4L), ReadMarking.hiddenIdsForAnchor(hidden, dates, 20L, 2L).toSet())
+    @Test fun partialSliversAndOffscreenRowsStayUnread() {
+        assertFalse(ReadMarking.isMeaningfullyVisible(90, 140, 0, 100))
+        assertFalse(ReadMarking.isMeaningfullyVisible(-80, -1, 0, 100))
+        assertFalse(ReadMarking.isMeaningfullyVisible(0, 20, 0, 0))
+        assertTrue(ReadMarking.isMeaningfullyVisible(75, 125, 0, 100))
+        assertTrue(ReadMarking.isMeaningfullyVisible(-500, 500, 0, 100))
     }
 
-    @Test fun equalDatesUseIdAndUnknownTargetsStayUnread() {
-        val dates = mapOf(1L to 17L, 2L to 17L)
-        assertEquals(listOf(3L), ReadMarking.hiddenIdsForAnchor(
-            mapOf(3L to 1L, 4L to 2L, 5L to 99L), dates, 17L, 1L))
+    @Test fun jumpingToAResultNeverMarksTheUnseenPrefixOrLaterUnrelatedRows() {
+        assertEquals(setOf(5L, 7L), ReadMarking.exactIncoming(
+            setOf(5L), setOf(5L), mapOf(7L to 5L, 8L to 3L, 9L to 5L), setOf(1L, 2L, 3L, 5L, 7L, 8L)))
+    }
+
+    @Test fun reactionToVisibleOutgoingMessageCanBeReadWithoutTreatingItsParentAsIncoming() {
+        assertEquals(setOf(20L), ReadMarking.exactIncoming(
+            emptySet(), setOf(10L), mapOf(20L to 10L, 21L to 11L), setOf(20L, 21L)))
     }
 }
