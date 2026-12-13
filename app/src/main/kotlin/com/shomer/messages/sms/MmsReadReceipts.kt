@@ -44,10 +44,17 @@ internal object MmsReadReceipts {
     private fun enabled(context: Context): Boolean = Prefs.get(context).respondReadReports &&
         Telephony.Sms.getDefaultSmsPackage(context) == context.packageName
 
-    private fun exactLine(context: Context, subId: Int): Boolean = subId >= 0 && runCatching {
-        context.getSystemService(SubscriptionManager::class.java)
-            ?.getActiveSubscriptionInfo(subId)?.subscriptionId == subId
-    }.getOrDefault(false)
+    private fun exactLine(context: Context, subId: Int): Boolean {
+        if (subId < 0) return false
+        return try {
+            context.getSystemService(SubscriptionManager::class.java)
+                ?.getActiveSubscriptionInfo(subId)?.subscriptionId == subId
+        } catch (_: SecurityException) {
+            false
+        } catch (_: RuntimeException) {
+            false
+        }
+    }
 
     private fun carrierSender(context: Context, providerId: Long): String? {
         val addr = ContentUris.withAppendedId(Telephony.Mms.CONTENT_URI, providerId)

@@ -436,10 +436,17 @@ class MmsPushReceiver : BroadcastReceiver() {
             Telephony.Sms.getDefaultSmsPackage(c) == c.packageName
         }.getOrDefault(false)
 
-        private fun hasExactLine(c: Context, sim: Int): Boolean = sim >= 0 && runCatching {
-            c.getSystemService(SubscriptionManager::class.java)
-                ?.getActiveSubscriptionInfo(sim)?.subscriptionId == sim
-        }.getOrDefault(false)
+        private fun hasExactLine(c: Context, sim: Int): Boolean {
+            if (sim < 0) return false
+            return try {
+                c.getSystemService(SubscriptionManager::class.java)
+                    ?.getActiveSubscriptionInfo(sim)?.subscriptionId == sim
+            } catch (_: SecurityException) {
+                false
+            } catch (_: RuntimeException) {
+                false
+            }
+        }
 
         private val tokenPattern = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
         private fun isToken(value: String): Boolean = tokenPattern.matches(value)
