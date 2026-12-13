@@ -14,8 +14,13 @@ import androidx.appcompat.app.AlertDialog
 import coil.dispose
 import coil.load
 import coil.request.videoFrameMillis
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.room.invalidationTrackerFlow
+import androidx.room.withTransaction
 import com.shomer.messages.R
 import com.shomer.messages.data.ChangeBus
 import com.shomer.messages.data.ConversationEntity
@@ -61,6 +66,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         // pages only cost scrolling interruptions.
         const val PAGE = 60
         const val PAGE_MORE = 60
+        private const val MAX_WINDOW = PAGE * 3
         var visibleConvoId: Long = -1L
     }
 
@@ -74,6 +80,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private var rows = ArrayList<MessageRow>()
     /** Unfiltered loaded window, including reaction fallback texts hidden in [rows]. */
     private var loadedRows = ArrayList<MessageRow>()
+    /** SQL boundaries before presentation deduplication and reaction hiding. */
+    private var windowMessages = emptyList<MessageEntity>()
     /** Hidden reaction message id -> the message it was attached to. */
     private var hiddenTargets = emptyMap<Long, Long>()
     private var hiddenIds = emptySet<Long>()
@@ -82,6 +90,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private var loading = false
     private var refreshingTail = false
     private var tailDirty = false
+    private var observingChanges = false
     private var windowRevision = 0L
     private var viewportNavigation = 0L
     private var composeMode = true
@@ -106,7 +115,6 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private var draftRunnable: Runnable? = null
     private val bubbleHandler = Handler(Looper.getMainLooper())
     private val hideBubble = Runnable { binding.dateBubble.visibility = View.GONE }
-    private val changeListener: () -> Unit = { onDataChanged() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -115,6 +123,14 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         repo = Repo.get(this)
         convoId = intent.getLongExtra(EXTRA_CONVO_ID, -1L)
         if (convoId <= 0) { finish(); return }
+        observeForwardQueue()
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                // Covers status/part/deletion changes even when no caller pings ChangeBus.
+                repo.db.invalidationTrackerFlow("messages", "parts", "elements").collect { onDataChanged() }
+            }
+        }
+
 
         val lineStep = { (prefs.msgTextSp * resources.displayMetrics.scaledDensity * 3).toInt() }
         binding.msgList.layoutManager =
@@ -129,9 +145,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             override fun onScrolled(
                 rv: androidx.recyclerview.widget.RecyclerView, dx: Int, dy: Int
             ) {
-                if (dy >= 0) return
+                if (dy == 0) return
                 val lm = rv.layoutManager as? LinearLayoutManager ?: return
-                if (lm.findFirstVisibleItemPosition() <= 1) loadOlder()
+                if (dy < 0 && lm.findFirstVisibleItemPosition() in 0..1) loadOlder()
+                if (dy > 0 && lm.findLastVisibleItemPosition() >= rows.lastIndex - 1) loadNewer()
             }
         })
         scroller = DpadScroller(
@@ -140,7 +157,11 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             lineStepPx = lineStep,
             onEdge = { down ->
                 if (down) {
-                    if (selecting && binding.threadSelectionBar.isShown) {
+                    if (hasMoreNewer) {
+                        loadNewer()
+                    } else if (loading) {
+                        // Don't enter the composer while a page is still arriving.
+                    } else if (selecting && binding.threadSelectionBar.isShown) {
                         binding.btnSelCancelThread.requestFocus()
                     } else if (!selecting) {
                         enterComposeMode()
@@ -296,7 +317,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             adapter.newDividerMessageId = firstUnread
             val target = intent.getLongExtra(EXTRA_TARGET_MESSAGE_ID, -1L)
             when {
-                target > 0 -> loadAround(target)
+                target > 0 -> loadAround(target, explicit = true)
                 // unread waiting: land on the first one (top of the screen),
                 // loading the page around it even in a very long thread
                 firstUnread > 0 && !hadShared -> loadAround(firstUnread)
@@ -307,16 +328,13 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     override fun onStart() {
+        observingChanges = true
         super.onStart()
-        ChangeBus.register(changeListener)
-        // messages that arrived while stopped (flip closed / screen off) were
-        // never loaded — the listener was off. Catch up now.
-        onDataChanged()
     }
 
     override fun onStop() {
         super.onStop()
-        ChangeBus.unregister(changeListener)
+        observingChanges = false
     }
 
     /** Bell-off / mute / vibrate-only badge on the thread bar. Priority:
@@ -458,33 +476,52 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             .show()
     }
 
-    /** Selected rows, oldest first (the order they were sent/received). */
-    private fun selectedRowsInOrder(): List<MessageRow> =
-        rows.filter { it.msg.id in selectedIds && !it.isSystemLine }
-            .sortedWith(compareBy({ it.msg.date }, { it.msg.id }))
+    private var selectionAction: kotlinx.coroutines.Job? = null
 
-    /** Copy the text of all selected messages, oldest first, one per paragraph. */
-    private fun copySelected() {
-        val text = selectedRowsInOrder().map { it.msg.body.trim() }
-            .filter { it.isNotEmpty() }.joinToString("\n\n")
-        if (text.isEmpty()) {
-            com.shomer.messages.ui.DsmsToast.makeText(this, R.string.nothing_to_copy, Toast.LENGTH_SHORT).show()
-            return
+    /** Selection belongs to stable IDs, including rows outside the paged window. */
+    private fun withCurrentSelection(withParts: Boolean, use: (List<MessageRow>) -> Unit) {
+        if (selectionAction?.isActive == true || !selecting || selectedIds.isEmpty()) return
+        val ids = selectedIds.toSet()
+        selectionAction = lifecycleScope.launch {
+            val selected = repo.db.withTransaction {
+                val records = ids.toList().chunked(200).flatMap {
+                    repo.db.messages().visibleByIds(convoId, it)
+                }.filter { it.address != MessageRow.SYSTEM_ADDRESS }
+                    .sortedWith(compareBy({ it.date }, { it.id }))
+                if (withParts) records.chunked(200).flatMap { buildRows(it, deduplicate = false) }
+                else records.map { MessageRow(it, emptyList(), emptyList(), it.address) }
+            }
+            if (isFinishing || !selecting || selectedIds != ids ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
+            if (selected.size != ids.size) {
+                selectedIds.retainAll(selected.map { it.msg.id }.toSet())
+                if (selectedIds.isEmpty()) exitSelection() else updateSelectionUi()
+                DsmsToast.makeText(this@ThreadActivity, R.string.thread_message_unavailable, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            use(selected)
         }
-        ElementActions.copy(this, text)
-        exitSelection()
     }
 
-    /** Forward all selected messages (text + attachments), oldest first.
-     *  Each message goes out on its own, 1 second apart (also between chats). */
-    private fun forwardSelected() {
-        val picked = selectedRowsInOrder()
-        if (picked.isEmpty()) { exitSelection(); return }
+    /** Copy the text of all selected messages, oldest first, one per paragraph. */
+    private fun copySelected() = withCurrentSelection(withParts = false) { selected ->
+        val text = selected.map { it.msg.body.trim() }
+            .filter { it.isNotEmpty() }.joinToString("\n\n")
+        if (text.isEmpty()) {
+            DsmsToast.makeText(this, R.string.nothing_to_copy, Toast.LENGTH_SHORT).show()
+        } else {
+            ElementActions.copy(this, text)
+            exitSelection()
+        }
+    }
+
+    /** Forward all selected messages (text + attachments), oldest first. */
+    private fun forwardSelected() = withCurrentSelection(withParts = true) { picked ->
         ChatTargetPicker.show(
             this, getString(R.string.forward_n, picked.size),
             onNew = { forwardManyToNew(picked) },
-            onPickMany = { chats -> forwardToChats(picked, chats.map { it.id }, exit = true) },
-        ) { chat -> forwardToChats(picked, listOf(chat.id), exit = true) }
+            onPickMany = { chats -> forwardToChats(picked, chats, exit = true) },
+        ) { chat -> forwardToChats(picked, listOf(chat), exit = true) }
     }
 
     private class ForwardTooLarge : java.io.IOException()
@@ -531,61 +568,92 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         com.shomer.messages.ui.DsmsToast.makeText(this, res, Toast.LENGTH_LONG).show()
     }
 
-    private suspend fun currentForwardParts(row: MessageRow): List<com.shomer.messages.data.PartEntity> {
+    private suspend fun currentForwardSource(row: MessageRow): MessageRow {
         val current = repo.db.messages().byId(row.msg.id)
             ?: throw com.shomer.messages.data.MissingMessageAttachment()
-        if (current.deletedAt != null) throw com.shomer.messages.data.MissingMessageAttachment()
+        if (current.deletedAt != null || current.blockedByKeyword || current.convoId != row.msg.convoId ||
+            current.body != row.msg.body
+        ) throw com.shomer.messages.data.MissingMessageAttachment()
         val parts = repo.db.parts().byMessage(current.id)
         // If the visible row had an attachment that is no longer registered,
         // don't fall back to a body-only send or misrepresent an MMS stub.
         if (row.parts.any { expected -> parts.none { it.id == expected.id } } ||
             (parts.isEmpty() && com.shomer.messages.data.MmsStub.isStub(current.body))
         ) throw com.shomer.messages.data.MissingMessageAttachment()
-        return parts
+        return row.copy(msg = current, parts = parts)
     }
 
-    private fun forwardToChats(picked: List<MessageRow>, destinations: List<Long>, exit: Boolean) {
-        if (picked.isEmpty() || destinations.isEmpty()) return
+    private val forwardQueue by lazy { ViewModelProvider(this)[ForwardQueueModel::class.java] }
+
+    private fun forwardToChats(picked: List<MessageRow>, destinations: List<ConversationEntity>, exit: Boolean) {
+        if (picked.size.toLong() * destinations.size > 2_000) {
+            com.shomer.messages.ui.DsmsToast.makeText(this, R.string.forward_batch_limit, Toast.LENGTH_LONG).show()
+            return
+        }
+        forwardQueue.start(applicationContext, repo, picked, destinations, fromSelection = exit)
+    }
+
+    private fun observeForwardQueue() {
         lifecycleScope.launch {
-            try {
-                repo.scope.async {
-                    val sources = picked.map { row -> row to currentForwardParts(row) }
-                    val allParts = sources.flatMap { it.second }
-                    if (!repo.haveCompleteAttachments(allParts)) {
-                        throw com.shomer.messages.data.MissingMessageAttachment()
-                    }
-                    var first = true
-                    for (dest in destinations) for ((row, sourceParts) in sources) {
-                        if (!first) kotlinx.coroutines.delay(FORWARD_GAP_MS)
-                        first = false
-                        val copies = copyParts(sourceParts, enforceOneMessageLimits = true)
-                        var ownedByQueue = false
-                        try {
-                            ownedByQueue = if (copies.isNotEmpty()) {
-                                repo.sendAttachment(dest, row.msg.body, copies) != null
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                var dialog: AlertDialog? = null
+                try {
+                    forwardQueue.state.collect { state ->
+                        dialog?.dismiss()
+                        if (state != null) {
+                            val results = state.results
+                            dialog = if (results == null) {
+                                DsmsAlertBuilder(this@ThreadActivity)
+                                    .setTitle(R.string.forward_queueing_title)
+                                    .setCancelable(false).show()
                             } else {
-                                row.msg.body.isNotBlank() && repo.sendText(dest, row.msg.body) != null
+                                if (state.fromSelection && selecting) exitSelection()
+                                val builder = DsmsAlertBuilder(this@ThreadActivity)
+                                    .setTitle(R.string.forward_results_title)
+                                    .setMessage(forwardResultText(state, results))
+                                    .setPositiveButton(android.R.string.ok) { _, _ -> forwardQueue.finish() }
+                                    .setOnCancelListener { forwardQueue.finish() }
+                                if (results.any { it.mayRetry }) {
+                                    builder.setNeutralButton(R.string.forward_result_retry) { _, _ ->
+                                        forwardQueue.retryRejected()
+                                    }
+                                }
+                                builder.show()
                             }
-                            if (!ownedByQueue) throw java.io.IOException("Not queued")
-                        } finally {
-                            if (!ownedByQueue) copies.forEach { File(it.first).delete() }
                         }
                     }
-                }.await()
-                val message = when {
-                    destinations.size > 1 -> resources.getQuantityString(
-                        R.plurals.forwarded_to_chats, destinations.size, destinations.size
-                    )
-                    picked.size > 1 -> getString(R.string.forwarded_n, picked.size)
-                    else -> getString(R.string.forwarded)
+                } finally {
+                    dialog?.dismiss()
                 }
-                com.shomer.messages.ui.DsmsToast.makeText(this@ThreadActivity,
-                    message, Toast.LENGTH_SHORT).show()
-                if (exit) exitSelection()
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                reportForwardFailure(e)
+            }
+        }
+    }
+
+    private fun forwardResultText(state: ForwardQueueModel.Snapshot, results: List<ForwardResult>): String {
+        val accepted = results.count { it.queuedId != null }
+        val byChat = results.groupBy { it.job.chatId }
+        val position = state.rows.mapIndexed { index, row -> row.msg.id to index + 1 }.toMap()
+        return buildString {
+            append(getString(R.string.forward_result_summary, accepted, results.size))
+            for (chat in state.chats) {
+                val items = byChat[chat.id].orEmpty()
+                append("\n\n")
+                append(getString(R.string.forward_result_chat, chat.displayTitle(),
+                    items.count { it.queuedId != null }, items.size))
+                if (items.size > 1 || items.any { it.queuedId == null }) {
+                    for (item in items) {
+                        val detail = when (item.rejection) {
+                            null -> R.string.forward_result_accepted
+                            ForwardRejection.UNAVAILABLE -> R.string.forward_result_unavailable
+                            ForwardRejection.ATTACHMENT_LIMIT -> R.string.forward_attachments_too_large
+                            ForwardRejection.NOT_QUEUED -> R.string.forward_result_not_queued
+                            ForwardRejection.QUEUE_UNKNOWN -> R.string.forward_result_queue_unknown
+                        }
+                        append("\n")
+                        append(getString(R.string.forward_result_item, position.getValue(item.job.messageId),
+                            getString(detail)))
+                    }
+                }
             }
         }
     }
@@ -594,9 +662,9 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private fun forwardManyToNew(picked: List<MessageRow>, exit: Boolean = true) {
         lifecycleScope.launch {
             try {
-                val parts = picked.flatMap { currentForwardParts(it) }
-                val atts = copyParts(parts, enforceOneMessageLimits = true)
-                val text = picked.map { it.msg.body.trim() }.filter { it.isNotEmpty() }.joinToString("\n\n")
+                val sources = picked.map { currentForwardSource(it) }
+                val atts = copyParts(sources.flatMap { it.parts }, enforceOneMessageLimits = true)
+                val text = sources.map { it.msg.body.trim() }.filter { it.isNotEmpty() }.joinToString("\n\n")
                 try {
                     startActivity(Intent(this@ThreadActivity, ComposeActivity::class.java)
                         .putExtra("prefill_body", text)
@@ -655,34 +723,31 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         )
     }
 
-    private fun deleteSelected() {
-        if (selectedIds.isEmpty()) { exitSelection(); return }
-        lifecycleScope.launch {
-            val lockedCount = selectedIds.count { id -> rows.firstOrNull { it.msg.id == id }?.msg?.locked == true }
-            val ids = selectedIds.toList()
-            if (lockedCount > 0) {
-                DsmsAlertBuilder(this@ThreadActivity).destructive()
-                    .setMessage(getString(R.string.delete_selected_locked, ids.size, lockedCount))
-                    .setPositiveButton(R.string.delete_all) { _, _ ->
-                        lifecycleScope.launch { if (repo.deleteMessages(ids, includeLocked = true)) exitSelection() }
-                    }
-                    .setNeutralButton(R.string.keep_locked) { _, _ ->
-                        lifecycleScope.launch { if (repo.deleteMessages(ids, includeLocked = false)) exitSelection() }
-                    }
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .show()
-            } else {
-                DsmsAlertBuilder(this@ThreadActivity).destructive()
-                    .setMessage(getString(R.string.delete_selected_confirm, ids.size))
-                    .setPositiveButton(R.string.delete) { _, _ ->
-                        lifecycleScope.launch { if (repo.deleteMessages(ids, includeLocked = true)) exitSelection() }
-                    }
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .show()
-            }
+    private fun deleteSelected() = withCurrentSelection(withParts = false) { selected ->
+        val lockedCount = selected.count { it.msg.locked }
+        val ids = selected.map { it.msg.id }
+        if (lockedCount > 0) {
+            DsmsAlertBuilder(this@ThreadActivity).destructive()
+                .setMessage(getString(R.string.delete_selected_locked, ids.size, lockedCount))
+                .setPositiveButton(R.string.delete_all) { _, _ ->
+                    lifecycleScope.launch { if (repo.deleteMessages(ids, includeLocked = true)) exitSelection() }
+                }
+                .setNeutralButton(R.string.keep_locked) { _, _ ->
+                    lifecycleScope.launch { if (repo.deleteMessages(ids, includeLocked = false)) exitSelection() }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        } else {
+            DsmsAlertBuilder(this@ThreadActivity).destructive()
+                .setMessage(getString(R.string.delete_selected_confirm, ids.size))
+                .setPositiveButton(R.string.delete) { _, _ ->
+                    // A lock added since the confirmation appeared must not be bypassed.
+                    lifecycleScope.launch { if (repo.deleteMessages(ids, includeLocked = false)) exitSelection() }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
         }
     }
-
 
     private var readRefreshRunning = false
     private var readRefreshAgain = false
@@ -805,12 +870,12 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     // ============================== loading ==============================
 
-    private suspend fun buildRows(messages0: List<MessageEntity>): List<MessageRow> {
+    private suspend fun buildRows(messages0: List<MessageEntity>, deduplicate: Boolean = true): List<MessageRow> {
         val c = convo ?: return emptyList()
         // a copy already stored twice for the same provider
         // row (made by the old ingest race) shows once
         val seenT = HashSet<String>()
-        val messages = messages0.filter { m ->
+        val messages = if (!deduplicate) messages0 else messages0.filter { m ->
             val t = m.telephonyId ?: return@filter true
             val fingerprint = m.providerFingerprint ?: return@filter true
             seenT.add((if (m.telephonyIsMms) "m" else "s") + "$t:$fingerprint")
@@ -886,20 +951,37 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         goBack()
     }
 
-    private suspend fun updateScrollExtent() {
-        val lm = binding.msgList.layoutManager as? BoundedLinearLayoutManager ?: return
-        val extent = if (loadedRows.isNotEmpty()) loadedRows else rows
-        if (extent.isEmpty()) { lm.totalBefore = 0; lm.totalAfter = 0; return }
-        val first = extent.first().msg
-        val last = extent.last().msg
-        val revision = windowRevision
-        val before = repo.db.messages().countOlderThan(convoId, first.date, first.id)
-        val after = repo.db.messages().countNewerThan(convoId, last.date, last.id)
-        if (windowRevision == revision && binding.msgList.layoutManager === lm) {
-            lm.totalBefore = before
-            lm.totalAfter = after
-            binding.msgList.invalidate()
+    private data class PreparedWindow(
+        val messages: List<MessageEntity>,
+        val rows: List<MessageRow>,
+        val before: Int,
+        val after: Int
+    )
+
+    /** Called in a Room transaction: membership, content and extent reflect one snapshot. */
+    private suspend fun prepareWindow(messages: List<MessageEntity>): PreparedWindow {
+        check(messages.size <= MAX_WINDOW)
+        val first = messages.firstOrNull()
+        val last = messages.lastOrNull()
+        val dao = repo.db.messages()
+        return PreparedWindow(
+            messages, buildRows(messages),
+            if (first == null) 0 else dao.countOlderThan(convoId, first.date, first.id),
+            if (last == null) 0 else dao.countNewerThan(convoId, last.date, last.id)
+        )
+    }
+
+    private fun applyWindow(window: PreparedWindow, useSubmit: Boolean) {
+        windowMessages = window.messages
+        hasMoreOlder = window.before > 0
+        hasMoreNewer = window.after > 0
+        publishWindow(window.rows, useSubmit)
+        (binding.msgList.layoutManager as? BoundedLinearLayoutManager)?.let {
+            it.totalBefore = window.before
+            it.totalAfter = window.after
         }
+        binding.msgList.invalidate()
+        binding.emptyLabel.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
     }
 
     private fun loadLatest(
@@ -910,35 +992,24 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         if (loading) return
         loading = true
         lifecycleScope.launch {
-            val t0 = System.currentTimeMillis()
-            val latest = repo.db.messages().latest(convoId, PAGE).reversed()
-            val tQuery = System.currentTimeMillis() - t0
-            val t1 = System.currentTimeMillis()
-            val prepared = buildRows(latest)
-            if (navigationRequest != null &&
-                (!hasWindowFocus() || !navigationRequest.mayMoveViewport(currentViewport()))) {
+            try {
+                val t0 = System.currentTimeMillis()
+                val prepared = repo.db.withTransaction {
+                    prepareWindow(repo.db.messages().latest(convoId, PAGE).reversed())
+                }
+                if (navigationRequest != null &&
+                    (!hasWindowFocus() || !navigationRequest.mayMoveViewport(currentViewport()))) return@launch
+                applyWindow(prepared, useSubmit = false)
+                Perf.logLoad(this@ThreadActivity, rows, System.currentTimeMillis() - t0, 0, 0, t0)
+                if (focusBottom) {
+                    binding.msgList.scrollToPosition(rows.lastIndex.coerceAtLeast(0))
+                    enterComposeMode()
+                }
+                scheduleMarkRead()
+                then?.invoke()
+            } finally {
                 finishWindowLoad()
-                return@launch
             }
-            publishWindow(prepared, useSubmit = false)
-            val tBuild = System.currentTimeMillis() - t1
-            hasMoreOlder = latest.size >= PAGE
-            hasMoreNewer = false
-            val t2 = System.currentTimeMillis()
-            val tNotify = System.currentTimeMillis() - t2
-            Perf.logLoad(this@ThreadActivity, rows, tQuery, tBuild, tNotify, t0)
-            binding.emptyLabel.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
-            updateScrollExtent()
-            if (focusBottom) {
-                binding.msgList.scrollToPosition((rows.size - 1).coerceAtLeast(0))
-                enterComposeMode()
-            }
-            // mark what's on screen once the initial layout settles — the
-            // programmatic scroll above fires no scroll events, so without this
-            // a thread opened into compose focus never marked anything read
-            scheduleMarkRead()
-            finishWindowLoad()
-            then?.invoke()
         }
     }
 
@@ -958,7 +1029,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         val first = layout?.let { it.findViewByPosition(it.findFirstVisibleItemPosition()) }
         val anchor = focusedRow ?: first
         return ThreadViewport(
-            viewportNavigation, focus, rowId(anchor), (anchor?.top ?: list.paddingTop) - list.paddingTop,
+            viewportNavigation, focus, rowId(anchor), (anchor?.let { layout?.getDecoratedTop(it) } ?: list.paddingTop) - list.paddingTop,
             (layout?.findLastVisibleItemPosition() ?: -1) >= rows.lastIndex
         )
     }
@@ -986,97 +1057,106 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         if (tailDirty && !refreshingTail) onDataChanged()
     }
 
-    private fun loadOlder() {
-        if (loading || !hasMoreOlder || loadedRows.isEmpty()) return
-        // Capture the stable row and any view offset before DB or row building can suspend.
-        val request = currentViewport()
-        val baseRevision = windowRevision
-        val first = loadedRows.first().msg
-        val baseRows = loadedRows
+    private fun loadOlder() = loadAdjacent(older = true)
+    private fun loadNewer() = loadAdjacent(older = false)
+
+    private fun loadAdjacent(older: Boolean) {
+        if (loading || refreshingTail || windowMessages.isEmpty() ||
+            (if (older) !hasMoreOlder else !hasMoreNewer)) return
+        val base = windowMessages
+        val edge = if (older) base.first() else base.last()
+        val anchorId = currentViewport().viewportId
         loading = true
-        binding.loadingBanner.visibility = View.VISIBLE
+        if (older) binding.loadingBanner.visibility = View.VISIBLE
         lifecycleScope.launch {
             try {
-                val t0 = System.currentTimeMillis()
-                val older = repo.db.messages()
-                    .olderThan(convoId, first.date, first.id, PAGE_MORE).reversed()
-                val tQuery = System.currentTimeMillis() - t0
-                val combined = if (older.isEmpty()) emptyList() else buildRows(older) + baseRows
-                if (baseRevision != windowRevision) return@launch
-                hasMoreOlder = older.size >= PAGE_MORE
-                if (combined.isNotEmpty()) {
-                    // RecyclerView still applies the new rows after navigation, but it must not
-                    // jump back to the original Up press or take focus from the reply field.
-                    val preserve = request.mayMoveViewport(currentViewport()) && hasWindowFocus()
-                    publishWindow(combined, useSubmit = true)
-                    if (preserve) {
-                        val position = rows.indexOfFirst { it.msg.id == request.viewportId }
-                        if (position >= 0) {
-                            (binding.msgList.layoutManager as? LinearLayoutManager)
-                                ?.scrollToPositionWithOffset(position, request.offset)
-                        }
-                        recoverMessageFocus(request)
-                    }
-                    updateScrollExtent()
-                    Perf.log(
-                        this@ThreadActivity, "loadOlder",
-                        "rows=${older.size} total=${loadedRows.size} query=${tQuery}ms total=${System.currentTimeMillis() - t0}ms"
+                val dao = repo.db.messages()
+                val (prepared, included) = repo.db.withTransaction {
+                    val adjacent = if (older)
+                        dao.olderThan(convoId, edge.date, edge.id, PAGE_MORE).reversed()
+                    else dao.newerThan(convoId, edge.date, edge.id, PAGE_MORE)
+                    // Re-read the current slice as well: appending to cached rows could
+                    // keep a just-deleted message visible until the next refresh.
+                    val current = dao.visibleBetween(
+                        convoId, base.first().date, base.first().id, base.last().date, base.last().id,
+                        MAX_WINDOW + 1
                     )
+                    val candidates = if (older) adjacent + current else current + adjacent
+                    val range = ThreadWindowPolicy.boundedRange(candidates.size, MAX_WINDOW,
+                        candidates.indexOfFirst { it.id == anchorId }, towardOlder = older)
+                    prepareWindow(candidates.slice(range)) to candidates.mapTo(HashSet()) { it.id }
                 }
+                if (windowMessages !== base) return@launch
+                val now = currentViewport()
+                // The reader can move while the DB works. If trimming would evict
+                // a still-valid new anchor, leave the window alone and let the next
+                // direction key request a page from their new position.
+                if (now.viewportId != null && now.viewportId in included &&
+                    prepared.messages.none { it.id == now.viewportId }) {
+                    return@launch
+                }
+                updateKeepingViewport(prepared)
             } finally {
-                binding.loadingBanner.visibility = View.GONE
+                if (older) binding.loadingBanner.visibility = View.GONE
                 finishWindowLoad()
             }
         }
     }
 
-    private fun loadNewer() {
-        if (loading || !hasMoreNewer || loadedRows.isEmpty()) return
-        loading = true
-        lifecycleScope.launch {
-            val last = loadedRows.last().msg
-            val newer = repo.db.messages().newerThan(convoId, last.date, last.id, PAGE)
-            hasMoreNewer = newer.size >= PAGE
-            if (newer.isNotEmpty()) {
-                val combined = ArrayList<MessageRow>(loadedRows.size + newer.size)
-                combined.addAll(loadedRows)
-                combined.addAll(buildRows(newer))
-                publishWindow(combined, useSubmit = true)
-                updateScrollExtent()
+    private fun updateKeepingViewport(window: PreparedWindow, followTail: Boolean = false) {
+        val now = currentViewport()
+        applyWindow(window, useSubmit = true)
+        if (hasWindowFocus()) {
+            if (followTail && now.focus == ThreadViewport.Focus.Reply && now.atTail && rows.isNotEmpty()) {
+                binding.msgList.scrollToPosition(rows.lastIndex)
+            } else {
+                val position = rows.indexOfFirst { it.msg.id == now.viewportId }
+                if (position >= 0) {
+                    (binding.msgList.layoutManager as? LinearLayoutManager)
+                        ?.scrollToPositionWithOffset(position, now.offset)
+                }
+                recoverMessageFocus(now)
             }
-            finishWindowLoad()
         }
+        scheduleMarkRead()
     }
 
-    private fun loadAround(targetId: Long) {
+    private fun loadAround(targetId: Long, explicit: Boolean = false) {
         if (loading) return
         loading = true
         lifecycleScope.launch {
-            val target = repo.db.messages().byId(targetId)
-            if (target == null || target.convoId != convoId) {
-                loading = false
-                loadLatest(focusBottom = true)
-                return@launch
+            var useLatest = false
+            try {
+                val prepared = repo.db.withTransaction {
+                    val dao = repo.db.messages()
+                    val target = dao.visibleById(convoId, targetId) ?: return@withTransaction null
+                    val older = dao.olderThan(convoId, target.date, target.id, PAGE / 2).reversed()
+                    val newer = dao.newerThan(convoId, target.date, target.id, PAGE / 2)
+                    prepareWindow(older + target + newer)
+                }
+                if (prepared == null) {
+                    if (explicit) DsmsToast.makeText(this@ThreadActivity,
+                        R.string.thread_message_unavailable, Toast.LENGTH_SHORT).show()
+                    useLatest = true
+                } else {
+                    applyWindow(prepared, useSubmit = false)
+                    val focusId = hiddenTargets[targetId] ?: targetId
+                    val pos = rows.indexOfFirst { it.msg.id == focusId }
+                    if (pos >= 0) enterScrollMode(focusPos = pos)
+                    else enterComposeMode()
+                    scheduleMarkRead()
+                }
+            } finally {
+                if (useLatest) {
+                    loading = false
+                    loadLatest(focusBottom = true)
+                } else finishWindowLoad()
             }
-            val older = repo.db.messages().olderThan(convoId, target.date, target.id, PAGE / 2).reversed()
-            val newer = repo.db.messages().newerThan(convoId, target.date, target.id, PAGE / 2)
-            hasMoreOlder = older.size >= PAGE / 2
-            hasMoreNewer = newer.size >= PAGE / 2
-            publishWindow(buildRows(older + target + newer), useSubmit = false)
-            binding.emptyLabel.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
-            val focusId = hiddenTargets[targetId] ?: targetId
-            val pos = rows.indexOfFirst { it.msg.id == focusId }.coerceAtLeast(0)
-            updateScrollExtent()
-            enterScrollMode(focusPos = pos)
-            // only what is actually on screen gets marked
-            scheduleMarkRead()
-            finishWindowLoad()
         }
     }
 
     private fun onDataChanged() {
-        if (!::adapter.isInitialized) return
-        if (hasMoreNewer) { tailDirty = false; return }
+        if (!observingChanges || !::adapter.isInitialized) return
         if (loading || refreshingTail) {
             tailDirty = true
             return
@@ -1084,74 +1164,53 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         tailDirty = false
         refreshingTail = true
         val request = currentViewport()
-        val baseRevision = windowRevision
+        val base = windowMessages
+        val followTail = !hasMoreNewer && request.mayFollowTail(request)
         lifecycleScope.launch {
             try {
-                val t0 = System.currentTimeMillis()
-                val requested = maxOf(PAGE, loadedRows.size)
-                val tailRows = refreshTailOnly()
-                val tQuery = System.currentTimeMillis() - t0
-                val t1 = System.currentTimeMillis()
-                val latest = if (tailRows == null) repo.db.messages().latest(convoId, requested).reversed() else null
-                val updated = tailRows ?: buildRows(latest.orEmpty())
-                // A page request or a resume-driven rebind takes priority over this older snapshot.
-                if (loading || baseRevision != windowRevision) {
+                val window = repo.db.withTransaction {
+                    val dao = repo.db.messages()
+                    val requested = maxOf(PAGE, base.size)
+                    val messages = if (base.isEmpty() || followTail) {
+                        dao.latest(convoId, requested).reversed()
+                    } else {
+                        val first = base.first()
+                        val last = base.last()
+                        val slice = dao.visibleBetween(
+                            convoId, first.date, first.id, last.date, last.id, MAX_WINDOW + 1
+                        )
+                        if (slice.isNotEmpty()) {
+                            val anchorIndex = slice.indexOfFirst { it.id == request.viewportId }
+                            slice.slice(ThreadWindowPolicy.boundedRange(
+                                slice.size, MAX_WINDOW, anchorIndex, towardOlder = true
+                            ))
+                        } else {
+                            // If every row in this historical window disappeared, reload
+                            // around the same key, not from an unrelated latest slice.
+                            val older = dao.olderThan(convoId, first.date, first.id, PAGE / 2).reversed()
+                            val newer = dao.newerThan(convoId, first.date, first.id, PAGE / 2)
+                            older + newer
+                        }
+                    }
+                    prepareWindow(messages)
+                }
+                if (loading || windowMessages !== base) {
                     tailDirty = true
                     return@launch
                 }
                 val now = currentViewport()
-                val follow = request.mayFollowTail(now) && hasWindowFocus()
-                val recover = request.mayMoveViewport(now) && hasWindowFocus()
-                publishWindow(updated, useSubmit = true)
-                if (latest != null) hasMoreOlder = latest.size >= requested
-                val tBuild = System.currentTimeMillis() - t1
-                if (follow && rows.isNotEmpty()) {
-                    binding.msgList.scrollToPosition(rows.lastIndex)
-                } else if (recover) {
-                    recoverMessageFocus(request)
+                if (followTail && !request.mayFollowTail(now)) {
+                    tailDirty = true
+                    return@launch
                 }
-                Perf.logRefresh(this@ThreadActivity, rows.size, requested, tQuery, tBuild, 0L, t0)
-                binding.emptyLabel.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
-                updateScrollExtent()
-                scheduleMarkRead()
+                // Refresh even when reading an old page. Stable RecyclerView IDs keep
+                // an existing focused row; any explicit correction targets that same ID.
+                updateKeepingViewport(window, followTail)
             } finally {
                 refreshingTail = false
                 if (tailDirty && !loading) onDataChanged()
             }
         }
-    }
-
-    /** Live-tail refresh for big windows: returns the new row list, or null
-     *  when the caller should fall back to the full reload. */
-    private suspend fun refreshTailOnly(): ArrayList<MessageRow>? {
-        val snapshot = loadedRows
-        val keep = snapshot.size - PAGE
-        if (keep <= 0) return null                     // small window: full reload is cheap
-        val first = snapshot.first().msg
-        val cut = snapshot[keep - 1].msg
-        // 1) is the kept (older) part unchanged? fingerprints only, no bodies
-        val stamps = try {
-            repo.db.messages().stampsBetween(convoId, first.date, first.id, cut.date, cut.id)
-        } catch (_: Exception) { return null }
-        if (stamps.size != keep) return null
-        for (i in 0 until keep) {
-            val r = snapshot[i]
-            val st = stamps[i]
-            val m = r.msg
-            if (st.id != m.id || st.status != m.status || st.locked != m.locked ||
-                st.date != m.date || st.sched != (m.scheduledAt ?: 0L) ||
-                st.partCount != r.parts.size ||
-                st.bodyBytes != m.body.toByteArray(Charsets.UTF_8).size.toLong()
-            ) return null
-        }
-        // 2) re-load only the rows after the cut (the old tail + new messages)
-        val limit = PAGE * 4
-        val tail = repo.db.messages().newerThan(convoId, cut.date, cut.id, limit)
-        if (tail.size >= limit) return null            // flood of new rows: full reload
-        val out = ArrayList<MessageRow>(keep + tail.size)
-        out.addAll(snapshot.subList(0, keep))
-        out.addAll(buildRows(tail))
-        return out
     }
 
     // ============================== compose <-> scroll boundary ==============================
@@ -1434,17 +1493,18 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         val request = currentViewport()
         loading = true
         lifecycleScope.launch {
-            val oldest = repo.db.messages().newerThan(convoId, Long.MIN_VALUE, Long.MIN_VALUE, PAGE)
-            val prepared = buildRows(oldest)
-            if (hasWindowFocus() && request.mayMoveViewport(currentViewport())) {
-                publishWindow(prepared, useSubmit = false)
-                hasMoreOlder = false
-                hasMoreNewer = oldest.size >= PAGE
-                binding.msgList.scrollToPosition(0)
-                scroller?.postFocusPosition(0, false)
-                updateScrollExtent()
+            try {
+                val prepared = repo.db.withTransaction {
+                    prepareWindow(repo.db.messages().newerThan(convoId, Long.MIN_VALUE, Long.MIN_VALUE, PAGE))
+                }
+                if (hasWindowFocus() && request.mayMoveViewport(currentViewport())) {
+                    applyWindow(prepared, useSubmit = false)
+                    binding.msgList.scrollToPosition(0)
+                    scroller?.postFocusPosition(0, false)
+                }
+            } finally {
+                finishWindowLoad()
             }
-            finishWindowLoad()
         }
     }
 
@@ -1707,6 +1767,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                         }
                         updateAttachmentChip()
                         saveDraft()
+                        if (ready.isNotEmpty()) repo.requestCompressionCleanup()
                     }
                     id != null
                 }
@@ -2144,7 +2205,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     /** Long text, or a row taller than the visible list (cut off). */
     private fun isLongRow(row: MessageRow): Boolean {
-        val pos = rows.indexOf(row)
+        val pos = rows.indexOfFirst { it.msg.id == row.msg.id }
         val h = binding.msgList.findViewHolderForAdapterPosition(pos)?.itemView?.height ?: 0
         val listH = binding.msgList.height - binding.msgList.paddingTop - binding.msgList.paddingBottom
         return LongTextReader.isLong(row.msg.body, h, listH)
@@ -2153,23 +2214,33 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private fun pressMessage(row: MessageRow) {
         if (row.isSystemLine) return
         if (selecting) { toggleSelected(row); return }
+        val navigation = viewportNavigation
+        lifecycleScope.launch {
+            val live = repo.db.messages().visibleById(convoId, row.msg.id)
+            if (navigation != viewportNavigation || !hasWindowFocus()) return@launch
+            if (live == null) {
+                DsmsToast.makeText(this@ThreadActivity, R.string.thread_message_unavailable, Toast.LENGTH_SHORT).show()
+            } else pressVisibleMessage(row.copy(msg = live))
+        }
+    }
+
+    private fun pressVisibleMessage(row: MessageRow) {
         val m = row.msg
         when (m.status) {
             MsgStatus.FAILED, MsgStatus.RETRYING -> {
-                // both retry paths, same as the long-press menu (user request)
+                val waiting = m.status == MsgStatus.RETRYING
+                val unavailable = com.shomer.messages.util.AutoRetry.unavailableReason(this, m.subId)
+                val automaticLabel = if (waiting) R.string.auto_retry_cancel
+                    else R.string.retry_on_service
                 DsmsAlertBuilder(this)
+                    .apply { if (waiting && unavailable != null) setTitle(unavailable) }
                     .setItems(arrayOf(
-                        getString(R.string.retry),
-                        getString(R.string.retry_on_service),
-                        getString(R.string.delete)
+                        getString(R.string.retry), getString(automaticLabel), getString(R.string.delete)
                     )) { _, w ->
                         when (w) {
                             0 -> lifecycleScope.launch { repo.retry(m.id) }
-                            1 -> {
-                                com.shomer.messages.util.AutoRetry.add(this, m.id)
-                                com.shomer.messages.ui.DsmsToast.makeText(this, R.string.retry_on_service_armed,
-                                    Toast.LENGTH_SHORT).show()
-                            }
+                            1 -> if (waiting) cancelWaitingRetry(m.id)
+                                else com.shomer.messages.util.AutoRetry.add(this, m.id)
                             2 -> deleteMessage(m)
                         }
                     }
@@ -2251,13 +2322,33 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
     }
 
-    private fun openPartExternally(part: com.shomer.messages.data.PartEntity) {
+    private suspend fun visibleAttachment(candidate: com.shomer.messages.data.PartEntity):
+        com.shomer.messages.data.PartEntity? {
+        val live = repo.db.parts().visiblePart(convoId, candidate.id)
+            ?.takeIf { it.messageId == candidate.messageId }
+        if (live == null) {
+            DsmsToast.makeText(this, R.string.thread_attachment_unavailable, Toast.LENGTH_SHORT).show()
+        }
+        return live
+    }
+
+    private fun openPartExternally(
+        candidate: com.shomer.messages.data.PartEntity,
+        mimeOverride: String? = null
+    ) {
+        lifecycleScope.launch {
+            val part = visibleAttachment(candidate) ?: return@launch
+            openVisiblePartExternally(part, mimeOverride ?: part.mimeType)
+        }
+    }
+
+    private fun openVisiblePartExternally(part: com.shomer.messages.data.PartEntity, mime: String) {
         try {
             val uri = androidx.core.content.FileProvider.getUriForFile(
                 this, "$packageName.fileprovider", File(part.filePath)
             )
             val view = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, part.mimeType)
+                setDataAndType(uri, mime)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             if (part.isAudio()) {
@@ -2393,8 +2484,14 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             .setAdapter(adapter) { _, which ->
                 val e = entries[which]
                 if (e < 0) {
-                    LongTextReader.show(
-                        this, row.senderName.ifBlank { convo?.displayTitle() ?: "" }, row.msg.body)
+                    lifecycleScope.launch {
+                        val live = repo.db.messages().visibleById(convoId, row.msg.id)
+                        if (live == null) DsmsToast.makeText(this@ThreadActivity,
+                            R.string.thread_message_unavailable, Toast.LENGTH_SHORT).show()
+                        else LongTextReader.show(
+                            this@ThreadActivity, row.senderName.ifBlank { convo?.displayTitle() ?: "" }, live.body
+                        )
+                    }
                 } else openAttachment(row, e)
             }
             .setNegativeButton(android.R.string.cancel, null)
@@ -2411,7 +2508,15 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         } catch (_: Exception) { getString(R.string.attach_contact) }
 
     private fun openAttachment(row: MessageRow, index: Int) {
-        val part = row.parts.getOrNull(index) ?: return
+        val candidate = row.parts.getOrNull(index) ?: return
+        val navigation = viewportNavigation
+        lifecycleScope.launch {
+            val part = visibleAttachment(candidate) ?: return@launch
+            if (navigation == viewportNavigation && !isFinishing) openVisibleAttachment(part)
+        }
+    }
+
+    private fun openVisibleAttachment(part: com.shomer.messages.data.PartEntity) {
         if (part.isImage() || part.isVideo()) {
             startActivity(Intent(this, MediaViewerActivity::class.java).apply {
                 putExtra(MediaViewerActivity.EXTRA_CONVO_ID, convoId)
@@ -2424,20 +2529,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             com.shomer.messages.ui.AudioPlayerDialog.show(
                 this, part.filePath, part.fileName,
                 onOpenExternal = { openPartExternally(part) },
-                onSave = {
-                    lifecycleScope.launch {
-                        // D-SMS/Voice notes or D-SMS/Audio (see Saver)
-                        val loc = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.shomer.messages.ui.Saver.save(
-                            this@ThreadActivity, File(part.filePath),
-                            part.fileName, part.mimeType
-                        ) }
-                        com.shomer.messages.ui.DsmsToast.makeText(
-                            this@ThreadActivity,
-                            if (loc != null) getString(R.string.saved_to, loc) else getString(R.string.save_failed),
-                            android.widget.Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                }
+                onSave = { savePart(part) }
             )
             return
         }
@@ -2452,21 +2544,20 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             .setTitle(part.fileName)
             .setItems(arrayOf(openLabel, getString(R.string.save))) { _, which ->
                 when (which) {
-                    0 -> try {
-                        val uri = androidx.core.content.FileProvider.getUriForFile(
-                            this, "$packageName.fileprovider", File(part.filePath)
-                        )
-                        startActivity(Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(uri, mime)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        })
-                    } catch (_: Exception) {
-                        com.shomer.messages.ui.DsmsToast.makeText(this, R.string.no_app_for_file,
-                            android.widget.Toast.LENGTH_SHORT).show()
-                    }
+                    0 -> openPartExternally(part, mime)
                     1 -> savePart(part)
                 }
             }.show()
+    }
+
+    private fun cancelWaitingRetry(id: Long) {
+        lifecycleScope.launch {
+            if (!repo.cancelAutomaticRetry(id)) {
+                DsmsToast.makeText(this@ThreadActivity, R.string.auto_retry_no_longer_waiting,
+                    Toast.LENGTH_SHORT).show()
+            }
+            com.shomer.messages.util.AutoRetry.sweep(this@ThreadActivity)
+        }
     }
 
     private fun holdMessage(row: MessageRow) {
@@ -2479,9 +2570,12 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         when (m.status) {
             MsgStatus.FAILED, MsgStatus.RETRYING -> {
                 items += getString(R.string.retry) to { lifecycleScope.launch { repo.retry(m.id) } }
-                items += getString(R.string.retry_on_service) to {
-                    com.shomer.messages.util.AutoRetry.add(this, m.id)
-                    com.shomer.messages.ui.DsmsToast.makeText(this, R.string.retry_on_service_armed, Toast.LENGTH_SHORT).show()
+                if (m.status == MsgStatus.RETRYING) {
+                    items += getString(R.string.auto_retry_cancel) to { cancelWaitingRetry(m.id) }
+                } else {
+                    items += getString(R.string.retry_on_service) to {
+                        com.shomer.messages.util.AutoRetry.add(this, m.id)
+                    }
                 }
             }
             MsgStatus.SENDING, MsgStatus.COMPRESSING -> if (m.dispatchToken.isEmpty()) {
@@ -2538,18 +2632,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             .show()
     }
 
-    /** "Remind me" on one message: the notification shows its text and sender. */
     private fun remindAbout(row: MessageRow) {
-        val m = row.msg
-        val c = convo ?: return
-        val body = when {
-            com.shomer.messages.data.MmsStub.isStub(m.body) ->
-                getString(R.string.snippet_mms_pending)
-            m.body.isNotBlank() -> m.body
-            else -> getString(R.string.snippet_attachment)
-        }
-        val text = if (c.isGroup && !m.isMine) "${row.senderName.ifBlank { m.address }}: $body" else body
-        RemindMe.pick(this, convoId, m.id, c.displayTitle(), text)
+        RemindMe.pick(this, convoId, row.msg.id)
     }
 
     private fun deleteMessage(m: MessageEntity) {
@@ -2661,8 +2745,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         ChatTargetPicker.show(
             this, getString(R.string.forward_to),
             onNew = { forwardManyToNew(listOf(row), exit = false) },
-            onPickMany = { chats -> forwardToChats(listOf(row), chats.map { it.id }, exit = false) },
-        ) { chat -> forwardToChats(listOf(row), listOf(chat.id), exit = false) }
+            onPickMany = { chats -> forwardToChats(listOf(row), chats, exit = false) },
+        ) { chat -> forwardToChats(listOf(row), listOf(chat), exit = false) }
     }
 
     // ---------------- chat background ----------------
@@ -2758,8 +2842,9 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
     }
 
-    private fun savePart(part: com.shomer.messages.data.PartEntity) {
+    private fun savePart(candidate: com.shomer.messages.data.PartEntity) {
         lifecycleScope.launch {
+            val part = visibleAttachment(candidate) ?: return@launch
             val loc = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Saver.save(this@ThreadActivity, File(part.filePath), part.fileName, part.mimeType) }
             com.shomer.messages.ui.DsmsToast.makeText(
                 this@ThreadActivity,
@@ -2833,7 +2918,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
         if (!isNotes) items += getString(R.string.schedule_send) to { scheduleSend() }
         items += getString(R.string.remind_me) to {
-            RemindMe.pick(this, convoId, -1L, c.displayTitle(), "")
+            RemindMe.pick(this, convoId, -1L)
         }
         if (!isNotes) items += getString(R.string.mark_unread) to {
             lifecycleScope.launch {

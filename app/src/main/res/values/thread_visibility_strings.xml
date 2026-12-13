@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="thread_message_unavailable">This message is no longer available.</string>
+    <string name="thread_attachment_unavailable">This attachment is no longer available.</string>
+</resources>

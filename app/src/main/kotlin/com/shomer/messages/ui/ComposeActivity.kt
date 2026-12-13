@@ -49,6 +49,7 @@ class ComposeActivity : BaseActivity() {
     private var submitting = false
     private var choosingNumber = false
     private var usesNewDraft = false
+    private var newDraftGeneration: Long? = null
     private val supportedExternalActions = setOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE, Intent.ACTION_SENDTO, Intent.ACTION_VIEW)
     private val newDraftState by lazy { getSharedPreferences("new_message_draft", MODE_PRIVATE) }
     /** HOLD OK/center in the message box: record a voice note; release attaches it. */
@@ -69,8 +70,7 @@ class ComposeActivity : BaseActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val user = getSystemService(android.os.UserManager::class.java)
-        if ((android.os.Build.VERSION.SDK_INT >= 24 && user?.isUserUnlocked == false) ||
+        if (!com.shomer.messages.util.UserStorage.isUnlocked(this) ||
             (externalEntry && intent.action !in supportedExternalActions)) {
             finish()
             return
@@ -167,11 +167,16 @@ class ComposeActivity : BaseActivity() {
         usesNewDraft = savedInstanceState?.getBoolean("uses_new_draft")
             ?: (!externalEntry && intent.action == null && !intent.hasExtra("prefill_body") &&
                 !intent.hasExtra(ThreadActivity.EXTRA_SHARED_PATHS))
+        if (usesNewDraft) {
+            newDraftGeneration = savedInstanceState?.takeIf { it.containsKey("new_draft_generation") }
+                ?.getLong("new_draft_generation") ?: prefs.storedDraft(NEW_DRAFT_ID).generation
+        }
         if (savedInstanceState == null) {
             handleIncomingIntent()
             if (usesNewDraft && recipients.isEmpty() && binding.bodyInput.text.isNullOrBlank() && pendingAttachments.isEmpty()) {
                 val p = Prefs.get(this)
                 val draft = p.storedDraft(NEW_DRAFT_ID)
+                newDraftGeneration = draft.generation
                 binding.bodyInput.setText(draft.text)
                 binding.bodyInput.setSelection(draft.start, draft.end)
                 pendingAttachments.addAll(DraftPrompt.decode(draft.attachments))
@@ -1297,14 +1302,17 @@ class ComposeActivity : BaseActivity() {
         if (!usesNewDraft && !hasUnsent()) return
         val body = binding.bodyInput.text?.toString().orEmpty()
         val atts = pendingAttachments.toList()
-        if (!usesNewDraft && (Prefs.get(this).draft(NEW_DRAFT_ID).isNotBlank() ||
-                DraftPrompt.decode(Prefs.get(this).draftAttachments(NEW_DRAFT_ID)).isNotEmpty())) return
-        usesNewDraft = true
         val prefs = Prefs.get(this)
         val snapshot = prefs.storedDraft(NEW_DRAFT_ID)
+        if (!usesNewDraft) {
+            if (snapshot.hasContent) return
+            newDraftGeneration = snapshot.generation
+            usesNewDraft = true
+        }
+        val generation = newDraftGeneration ?: return
         val keep = body.isNotBlank() || atts.isNotEmpty()
         // A query belongs in the query box after restore; only explicitly committed chips are recipients.
-        if (!prefs.saveDraftSnapshot(NEW_DRAFT_ID, snapshot.generation, body, DraftPrompt.encode(atts),
+        if (!prefs.saveDraftSnapshot(NEW_DRAFT_ID, generation, body, DraftPrompt.encode(atts),
                 binding.bodyInput.selectionStart, binding.bodyInput.selectionEnd,
                 recipients = if (keep) recipients.distinct().joinToString("|") else "",
                 recipientQuery = if (keep) binding.recipientInput.text?.toString()?.trim().orEmpty() else "",
@@ -1316,7 +1324,8 @@ class ComposeActivity : BaseActivity() {
     private fun clearNewDraft() {
         if (!usesNewDraft) return
         val prefs = Prefs.get(this)
-        prefs.invalidateDraft(NEW_DRAFT_ID)
+        val generation = newDraftGeneration ?: return
+        if (!prefs.invalidateDraft(NEW_DRAFT_ID, generation)) return
         newDraftState.edit().clear().apply()
     }
 
@@ -1345,6 +1354,7 @@ class ComposeActivity : BaseActivity() {
         outState.putInt("group_mode", groupMode)
         outState.putBoolean("share_finished", externalShareFinished)
         outState.putBoolean("uses_new_draft", usesNewDraft)
+        newDraftGeneration?.let { outState.putLong("new_draft_generation", it) }
         super.onSaveInstanceState(outState)
     }
 
@@ -1439,6 +1449,7 @@ class ComposeActivity : BaseActivity() {
                         // Do not touch the conversation's own existing draft.
                         draftDone = true
                         clearNewDraft()
+                        if (attachments.isNotEmpty()) repo.requestCompressionCleanup()
                         com.shomer.messages.util.ClipboardGuard.clearIfStillPasted(applicationContext)
                     }
                     convo.takeIf { accepted }
@@ -1557,7 +1568,7 @@ private fun highlightNumber(number: String, digits: String): CharSequence {
 }
 
 /** prefs key id of the New message draft that has no recipient yet */
-private const val NEW_DRAFT_ID = -77L
+internal const val NEW_DRAFT_ID = -77L
 
 internal const val EXTRA_PUBLIC_ENTRY = "public_compose_entry"
 
@@ -1565,9 +1576,7 @@ internal const val EXTRA_PUBLIC_ENTRY = "public_compose_entry"
 class ExternalComposeActivity : android.app.Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val unlocked = android.os.Build.VERSION.SDK_INT < 24 ||
-            getSystemService(android.os.UserManager::class.java)?.isUserUnlocked != false
-        if (unlocked && savedInstanceState == null) runCatching {
+        if (com.shomer.messages.util.UserStorage.isUnlocked(this) && savedInstanceState == null) runCatching {
             val incoming = intent
             val next = Intent(this, ComposeActivity::class.java).putExtra(EXTRA_PUBLIC_ENTRY, true)
             when (val action = incoming.action) {

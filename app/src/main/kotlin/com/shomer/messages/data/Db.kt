@@ -37,8 +37,15 @@ object MsgStatus {
     const val SEND_INTERRUPTED = 12
 }
 
-private const val RETENTION_HISTORY = "deletedAt IS NULL AND locked = 0 AND (isMine = 0 OR status IN (" +
-    MsgStatus.SENT + ", " + MsgStatus.DELIVERED + ", " + MsgStatus.READ_BY_RECIPIENT + "))"
+// Canonical eligibility for opening a message or one of its attachments in a conversation.
+private const val VISIBLE_THREAD_MESSAGE = "deletedAt IS NULL AND blockedByKeyword = 0"
+private const val VISIBLE_PARTS = "SELECT p.* FROM parts p JOIN messages m ON p.messageId = m.id " +
+    "WHERE m.convoId = :convoId AND m.deletedAt IS NULL AND m.blockedByKeyword = 0"
+private const val VISIBLE_MEDIA = VISIBLE_PARTS +
+    " AND (p.mimeType LIKE 'image/%' OR p.mimeType LIKE 'video/%')" +
+    " ORDER BY m.date DESC, p.id DESC"
+private const val RETENTION_HISTORY = "deletedAt IS NULL AND locked = 0 AND ((isMine = 0 AND read = 1) OR (isMine = 1 AND status IN (" +
+    MsgStatus.SENT + ", " + MsgStatus.DELIVERED + ", " + MsgStatus.READ_BY_RECIPIENT + ")))"
 
 object GroupMode {
     const val BROADCAST = 0
@@ -233,13 +240,6 @@ data class BinRow(
     val deletedAt: Long, val isMine: Boolean, val isMms: Boolean, val address: String
 )
 
-/** Cheap per-row fingerprint (no body text, no parts) so the open thread can
- *  tell whether its already-loaded older rows changed without re-loading them. */
-data class RowStamp(
-    val id: Long, val status: Int, val locked: Boolean, val date: Long,
-    val bodyBytes: Long, val sched: Long, val partCount: Int
-)
-
 data class NotificationUnread(val conversations: Int, val total: Int)
 
 data class SearchRow(
@@ -354,41 +354,36 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE id = :id")
     suspend fun byId(id: Long): MessageEntity?
 
-    // Newest page: DESC then reversed by caller
+    @Query("SELECT * FROM messages WHERE convoId = :convoId AND id = :id AND " + VISIBLE_THREAD_MESSAGE)
+    suspend fun visibleById(convoId: Long, id: Long): MessageEntity?
+
+    @Query("SELECT * FROM messages WHERE convoId = :convoId AND id IN (:ids) AND " + VISIBLE_THREAD_MESSAGE)
+    suspend fun visibleByIds(convoId: Long, ids: List<Long>): List<MessageEntity>
+
     @Query(
-        """SELECT * FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND blockedByKeyword = 0
-           ORDER BY date DESC, id DESC LIMIT :limit"""
+        "SELECT * FROM messages WHERE convoId = :convoId AND " + VISIBLE_THREAD_MESSAGE +
+            " AND (date > :fromDate OR (date = :fromDate AND id >= :fromId))" +
+            " AND (date < :toDate OR (date = :toDate AND id <= :toId))" +
+            " ORDER BY date ASC, id ASC LIMIT :limit"
     )
+    suspend fun visibleBetween(
+        convoId: Long, fromDate: Long, fromId: Long, toDate: Long, toId: Long, limit: Int
+    ): List<MessageEntity>
+
+    // Newest page: DESC then reversed by caller
+    @Query("SELECT * FROM messages WHERE convoId = :convoId AND " + VISIBLE_THREAD_MESSAGE +
+        " ORDER BY date DESC, id DESC LIMIT :limit")
     suspend fun latest(convoId: Long, limit: Int): List<MessageEntity>
 
-    @Query(
-        """SELECT * FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND blockedByKeyword = 0
-           AND (date < :beforeDate OR (date = :beforeDate AND id < :beforeId))
-           ORDER BY date DESC, id DESC LIMIT :limit"""
-    )
+    @Query("SELECT * FROM messages WHERE convoId = :convoId AND " + VISIBLE_THREAD_MESSAGE +
+        " AND (date < :beforeDate OR (date = :beforeDate AND id < :beforeId))" +
+        " ORDER BY date DESC, id DESC LIMIT :limit")
     suspend fun olderThan(convoId: Long, beforeDate: Long, beforeId: Long, limit: Int): List<MessageEntity>
 
-    @Query(
-        """SELECT * FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND blockedByKeyword = 0
-           AND (date > :afterDate OR (date = :afterDate AND id > :afterId))
-           ORDER BY date ASC, id ASC LIMIT :limit"""
-    )
+    @Query("SELECT * FROM messages WHERE convoId = :convoId AND " + VISIBLE_THREAD_MESSAGE +
+        " AND (date > :afterDate OR (date = :afterDate AND id > :afterId))" +
+        " ORDER BY date ASC, id ASC LIMIT :limit")
     suspend fun newerThan(convoId: Long, afterDate: Long, afterId: Long, limit: Int): List<MessageEntity>
-
-    /** Fingerprints of the visible rows from (fromDate,fromId) to (toDate,toId),
-     *  both ends inclusive, oldest first. */
-    @Query(
-        """SELECT id, status, locked, date, length(CAST(body AS BLOB)) AS bodyBytes,
-           COALESCE(scheduledAt, 0) AS sched,
-           (SELECT COUNT(*) FROM parts WHERE parts.messageId = messages.id) AS partCount
-           FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND blockedByKeyword = 0
-           AND (date > :fromDate OR (date = :fromDate AND id >= :fromId))
-           AND (date < :toDate OR (date = :toDate AND id <= :toId))
-           ORDER BY date ASC, id ASC"""
-    )
-    suspend fun stampsBetween(
-        convoId: Long, fromDate: Long, fromId: Long, toDate: Long, toId: Long
-    ): List<RowStamp>
 
     // ---- backup paging (keyset on id: never loads a whole table) ----
     @Query("SELECT * FROM messages WHERE id > :afterId ORDER BY id ASC LIMIT :limit")
@@ -668,6 +663,14 @@ interface MessageDao {
         WHERE id = :id AND isMine = 1 AND deletedAt IS NULL AND status = :expectedStatus""")
     suspend fun claimRetry(id: Long, expectedStatus: Int, date: Long): Int
 
+    @Query("""SELECT id FROM messages WHERE status = 8 AND isMine = 1
+        AND deletedAt IS NULL ORDER BY id""")
+    suspend fun pendingAutomaticRetryIds(): List<Long>
+
+    @Query("""UPDATE messages SET status = 4 WHERE id = :id AND status = 8
+        AND isMine = 1 AND deletedAt IS NULL""")
+    suspend fun cancelAutomaticRetry(id: Long): Int
+
     @Query("UPDATE messages SET status = 1 WHERE id = :id AND status = 9 AND dispatchToken = ''")
     suspend fun finishCompression(id: Long): Int
 
@@ -719,6 +722,12 @@ interface PartDao {
     @Query("UPDATE parts SET filePath = :path, mimeType = :mime, fileName = :name, size = :size WHERE id = :id")
     suspend fun updateFile(id: Long, path: String, mime: String, name: String, size: Long)
 
+    @Query("""UPDATE parts SET filePath = :path, mimeType = :mime, fileName = :name, size = :size
+        WHERE id = :id AND filePath = :original AND messageId IN
+        (SELECT id FROM messages WHERE id = :messageId AND status = :compressing AND deletedAt IS NULL)""")
+    suspend fun replaceCompressedFile(id: Long, messageId: Long, original: String, path: String,
+        mime: String, name: String, size: Long, compressing: Int = MsgStatus.COMPRESSING): Int
+
     @Insert
     suspend fun insert(p: PartEntity): Long
 
@@ -741,14 +750,12 @@ interface PartDao {
     @Query("SELECT * FROM parts WHERE width = 0 AND mimeType LIKE 'image/%' AND id > :after ORDER BY id LIMIT 64")
     suspend fun needingDimsPage(after: Long): List<PartEntity>
 
-    // visual media only, newest first (viewer: right = older, left = newer)
-    @Query(
-        """SELECT p.* FROM parts p JOIN messages m ON p.messageId = m.id
-           WHERE m.convoId = :convoId AND m.deletedAt IS NULL
-           AND (p.mimeType LIKE 'image/%' OR p.mimeType LIKE 'video/%')
-           ORDER BY m.date DESC, p.id DESC"""
-    )
-    suspend fun mediaForConvo(convoId: Long): List<PartEntity>
+    // Visual media only, newest first (viewer: right = older, left = newer).
+    @Query(VISIBLE_MEDIA)
+    fun mediaForConvo(convoId: Long): kotlinx.coroutines.flow.Flow<List<PartEntity>>
+
+    @Query(VISIBLE_PARTS + " AND p.id = :partId")
+    suspend fun visiblePart(convoId: Long, partId: Long): PartEntity?
 
     @Query("DELETE FROM parts WHERE messageId = :messageId")
     suspend fun deleteByMessage(messageId: Long)

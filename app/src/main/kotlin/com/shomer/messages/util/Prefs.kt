@@ -157,9 +157,6 @@ class Prefs(context: Context) {
     val saveToSd: Boolean get() = sp.getBoolean("save_to_sd", false)
     /** Chats with unread messages sit at the top (under pinned) until read. */
     val unreadOnTop: Boolean get() = sp.getBoolean("unread_on_top", true)
-    var autoRetryIds: Set<String>
-        get() = sp.getStringSet("auto_retry_ids", emptySet()) ?: emptySet()
-        set(v) = sp.edit().putStringSet("auto_retry_ids", v).apply()
     var learnedNumbersReset: Boolean
         get() = sp.getBoolean("learned_numbers_reset_v99", false)
         set(v) = sp.edit().putBoolean("learned_numbers_reset_v99", v).apply()
@@ -174,7 +171,10 @@ class Prefs(context: Context) {
         val recipients: String?,
         val recipientQuery: String,
         val groupMode: Int?
-    )
+    ) {
+        val hasContent: Boolean get() = text.isNotEmpty() || attachments.isNotEmpty() ||
+            !recipients.isNullOrEmpty() || recipientQuery.isNotEmpty()
+    }
 
     internal fun storedDraft(convoId: Long): StoredDraft = synchronized(draftGuard) {
         val text = sp.getString("draft_$convoId", "").orEmpty()
@@ -186,6 +186,16 @@ class Prefs(context: Context) {
             sp.getString("draft_recipient_query_$convoId", "").orEmpty(),
             sp.getInt("draft_group_mode_$convoId", -1).takeIf { it >= 0 })
     }
+
+    /** The compression cleanup may act only while no stored draft names the exact file. */
+    internal fun ifNoDraftPartReference(path: String, action: () -> Boolean): Boolean =
+        synchronized(draftGuard) {
+            val referenced = sp.all.any { (key, value) ->
+                key.startsWith("draft_att_") && value is String &&
+                    value.lineSequence().any { it.substringBefore('\u0001') == path }
+            }
+            !referenced && action()
+        }
 
     fun draft(convoId: Long): String = storedDraft(convoId).text
     fun draftAttachments(convoId: Long): String = storedDraft(convoId).attachments
@@ -208,14 +218,35 @@ class Prefs(context: Context) {
         true
     }
 
-    /** Invalidate open composers only after an explicitly confirmed whole-thread deletion. */
-    internal fun invalidateDraft(convoId: Long) = synchronized(draftGuard) {
-        val next = storedDraft(convoId).generation + 1L
+    /** Import can only occupy an empty slot. Bump its generation so a composer
+     * that opened before the restore cannot overwrite the newly restored draft. */
+    internal fun installDraftIfEmpty(
+        convoId: Long, text: String, attachments: String, start: Int, end: Int,
+        recipients: String?, recipientQuery: String, groupMode: Int?
+    ): Boolean = synchronized(draftGuard) {
+        val current = storedDraft(convoId)
+        if (current.hasContent) return@synchronized false
+        sp.edit().putLong("draft_generation_$convoId", current.generation + 1L)
+            .putString("draft_$convoId", text).putString("draft_att_$convoId", attachments)
+            .putInt("draft_start_$convoId", start.coerceIn(0, text.length))
+            .putInt("draft_end_$convoId", end.coerceIn(0, text.length))
+            .putString("draft_recipients_$convoId", recipients)
+            .putString("draft_recipient_query_$convoId", recipientQuery)
+            .putInt("draft_group_mode_$convoId", groupMode ?: -1).apply()
+        true
+    }
+
+    /** Invalidate open composers after an explicit deletion or successful send. */
+    internal fun invalidateDraft(convoId: Long, expectedGeneration: Long? = null): Boolean = synchronized(draftGuard) {
+        val current = storedDraft(convoId)
+        if (expectedGeneration != null && current.generation != expectedGeneration) return@synchronized false
+        val next = current.generation + 1L
         sp.edit().remove("draft_$convoId").remove("draft_att_$convoId")
             .remove("draft_start_$convoId").remove("draft_end_$convoId")
             .remove("draft_recipients_$convoId").remove("draft_recipient_query_$convoId")
             .remove("draft_group_mode_$convoId")
             .putLong("draft_generation_$convoId", next).apply()
+        true
     }
 
     fun setDraft(convoId: Long, value: String) = synchronized(draftGuard) {

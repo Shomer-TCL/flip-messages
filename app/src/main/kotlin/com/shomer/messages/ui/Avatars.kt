@@ -23,7 +23,12 @@ object Avatars {
         0xFF0277BD.toInt(), 0xFF6A1B9A.toInt()
     )
 
-    fun colorFor(key: String) = palette[Math.floorMod(key.hashCode(), palette.size)]
+    private fun paletteIndex(key: String, size: Int): Int {
+        val remainder = key.hashCode() % size
+        return if (remainder < 0) remainder + size else remainder
+    }
+
+    fun colorFor(key: String) = palette[paletteIndex(key, palette.size)]
 
     private val cache = HashMap<Long, Drawable.ConstantState>()
 
@@ -52,6 +57,6 @@ object Avatars {
         get(colorFor(key), false, ThemeUtils.dp(ctx, 1).coerceAtLeast(1))
 
     fun group(ctx: android.content.Context, key: String): Drawable =
-        get(groupPalette[Math.floorMod(key.hashCode(), groupPalette.size)], true,
+        get(groupPalette[paletteIndex(key, groupPalette.size)], true,
             ThemeUtils.dp(ctx, 2).coerceAtLeast(1))
 }

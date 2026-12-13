@@ -1,6 +1,7 @@
 package com.shomer.messages.data
 
 import android.content.Context
+import androidx.room.withTransaction
 import com.shomer.messages.R
 import com.shomer.messages.util.Prefs
 
@@ -68,9 +69,11 @@ object NotesChat {
     /** Move [src] into the notes folder when it is a loose file of ours (a
      *  fresh pick / recording / restore temp file that nothing else uses),
      *  otherwise copy it. Returns null when it can't be read. */
-    private suspend fun adopt(context: Context, db: AppDb, src: java.io.File, name: String, mayMove: Boolean): java.io.File? {
+    private suspend fun adopt(context: Context, db: AppDb, src: java.io.File, name: String,
+                              mayMove: Boolean, unique: Boolean = false): java.io.File? {
         if (!src.isFile || !src.canRead()) return null
-        val dest = newNoteFile(context, name)
+        val dest = if (unique) java.io.File.createTempFile("note-", ".part", notesDir(context))
+            else newNoteFile(context, name)
         if (mayMove && src.renameTo(dest)) return dest
         return try {
             src.inputStream().use { i -> dest.outputStream().use { o -> i.copyTo(o, 64 * 1024) } }
@@ -89,22 +92,49 @@ object NotesChat {
 
     /** Store one note (text and/or attachments) locally. Nothing is sent.
      *  Returns the message id, or null when there was nothing to keep. */
-    suspend fun save(
+    internal suspend fun save(
         context: Context, db: AppDb, convoId: Long, text: String,
         attachments: List<Triple<String, String, String>> = emptyList(),
-        date: Long = System.currentTimeMillis()
+        date: Long = System.currentTimeMillis(), forwardEvidence: ForwardWriteEvidence? = null
     ): Long? {
+        val requireAllAttachments = forwardEvidence != null
         val kept = ArrayList<NotePart>()
-        for ((path, mime, name) in attachments) {
-            val src = java.io.File(path)
-            val f = adopt(context, db, src, name, ownLooseFile(context, db, src)) ?: continue
-            kept.add(NotePart(mime, name, f, inPlace = true))
+        var committed = false
+        var uncertain = false
+        try {
+            for ((path, mime, name) in attachments) {
+                val src = java.io.File(path)
+                // A forward's incoming staging files remain owned by the caller until
+                // commit; copy instead of moving them so rollback is unambiguous.
+                val f = adopt(context, db, src, name, !requireAllAttachments && ownLooseFile(context, db, src),
+                    unique = requireAllAttachments)
+                if (f == null) {
+                    if (requireAllAttachments) return null
+                    continue
+                }
+                kept.add(NotePart(mime, name, f, inPlace = true))
+            }
+            if (text.isBlank() && kept.isEmpty()) return null
+            val msg = MessageEntity(convoId = convoId, address = "", body = text, date = date,
+                isMine = true, status = MsgStatus.NOTE, read = true)
+            val id = if (forwardEvidence != null) {
+                if (kept.any { !it.file.isFile }) return null
+                forwardEvidence.started = true
+                db.withTransaction { insertNote(context, db, convoId, msg, kept) }
+            } else insertNote(context, db, convoId, msg, kept)
+            committed = id != null
+            forwardEvidence?.acceptedId = id
+            if (committed && requireAllAttachments) {
+                // Strict mode is only used for forward-owned temporary copies.
+                attachments.forEach { (path, _, _) -> runCatching { java.io.File(path).delete() } }
+            }
+            return id
+        } catch (e: Exception) {
+            uncertain = forwardEvidence?.started == true && forwardEvidence.acceptedId == null
+            throw e
+        } finally {
+            if (requireAllAttachments && !committed && !uncertain) kept.forEach { runCatching { it.file.delete() } }
         }
-        if (text.isBlank() && kept.isEmpty()) return null
-        return insertNote(context, db, convoId, MessageEntity(
-            convoId = convoId, address = "", body = text, date = date,
-            isMine = true, status = MsgStatus.NOTE, read = true
-        ), kept)
     }
 
     private suspend fun insertNote(

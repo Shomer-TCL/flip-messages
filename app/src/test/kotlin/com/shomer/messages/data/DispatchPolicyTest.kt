@@ -65,4 +65,28 @@ class DispatchPolicyTest {
         assertTrue(DispatchPolicy.wantsMms(listOf("123", "456"), 1, 4, true))
         assertFalse(DispatchPolicy.wantsMms(listOf("123", "456"), 4, 4, false))
     }
+    @Test fun oldDeliveryEvidenceDoesNotOverwriteClaimBeforeBeginDispatch() {
+        assertFalse(DispatchPolicy.canProjectCallback("", MsgStatus.SENDING))
+        assertFalse(DispatchPolicy.canProjectCallback("older", MsgStatus.CANCELED))
+        assertFalse(DispatchPolicy.canProjectCallback("", MsgStatus.SEND_INTERRUPTED))
+        assertTrue(DispatchPolicy.canProjectCallback("newer", MsgStatus.SENDING))
+        assertEquals(MsgStatus.RETRYING, DispatchPolicy.nextQueueStatus(MsgStatus.RETRYING, MsgStatus.FAILED))
+        assertEquals(MsgStatus.DELIVERED, DispatchPolicy.nextQueueStatus(MsgStatus.RETRYING, MsgStatus.DELIVERED))
+    }
+
+    @Test fun successfulRecipientFromPreviousRetryIsNotSelectedAgain() {
+        val oldFailure = DispatchPolicy.TargetState("a", "old", MsgStatus.FAILED)
+        val priorDelivery = DispatchPolicy.TargetState("a", "prior", MsgStatus.DELIVERED)
+        val activeSending = DispatchPolicy.TargetState("b", "current", MsgStatus.SENDING)
+        val oldBSend = DispatchPolicy.TargetState("b", "prior", MsgStatus.SENT)
+        val rows = listOf(oldFailure, priorDelivery, activeSending, oldBSend)
+        val expected = mapOf("a" to MsgStatus.DELIVERED, "b" to MsgStatus.SENDING)
+        assertEquals(expected, DispatchPolicy.targetStates("current", rows))
+        assertEquals(expected, DispatchPolicy.targetStates("current", rows.reversed()))
+        assertEquals(MsgStatus.SENDING, DispatchPolicy.aggregate(expected.values))
+        val settled = DispatchPolicy.targetStates("current",
+            rows - activeSending + activeSending.copy(status = MsgStatus.FAILED))
+        assertEquals(mapOf("a" to MsgStatus.DELIVERED, "b" to MsgStatus.SENT), settled)
+    }
+
 }

@@ -364,7 +364,7 @@ object Sender {
     }
 
     fun statusLabel(context: Context, status: Int): String = when (status) {
-        MsgStatus.RETRYING -> context.getString(R.string.status_retrying)
+        MsgStatus.RETRYING -> context.getString(R.string.auto_retry_waiting)
         MsgStatus.COMPRESSING -> context.getString(R.string.status_compressing)
         MsgStatus.SEND_UNCONFIRMED -> context.getString(R.string.send_unconfirmed)
         MsgStatus.SEND_INTERRUPTED -> context.getString(R.string.send_interrupted)

@@ -135,3 +135,13 @@ feature, require a real contact, or establish hardware behavior from host tests.
   a chat, clear the shade, and change the SMS role. Distinguish the generic cover
   notification count from the dedicated stock envelope. A stock-system package
   check is not a reason for Messages to spoof a package or broadcast content.
+
+## Follow-up regression checks
+
+Use a spare device and known test conversations; do not test outbound flows with real contacts.
+
+- **Restore:** Archive two otherwise identical texts and unread SMS/MMS. Restore onto an empty test profile and restore the same archive again. The two texts must remain two, and unread originals must stay unread. Round-trip a cursor in a thread draft, an attachment-only draft, and a New Message draft. Confirm an existing unrelated draft is not lost.
+- **History and media:** Use a long chat and jump well into older history. Add/read/delete in another surface, return, and keep the same visible focused message when it still exists. Repeat a held arrow across page boundaries in both directions. A deleted or keyword-blocked exact message/part must be unavailable, not replaced by a different attachment. Exercise media with a canceled press and flip-close/reopen between DOWN and UP.
+- **Forward and retry:** Use a batch with one unqueueable destination and one controlled accepted destination. Confirm the report distinguishes accepted from delivered; retry only pairs explicitly not queued. Reboot with a user-armed retry and no service, then restore the original SIM service. Also test cancel-before-claim and a missing SIM without falling back to another line.
+- **Date and reminders:** At a late wall-clock time, make sure Today stays today and the preview matches the selected date. Exercise DST gap/overlap if practical. Disable reminder notifications, let a reminder go overdue, then re-enable and reopen; the reminder must remain recoverable. Delete or hide a target before tapping a previously posted notification.
+- **Storage and notifications:** With automatic history trimming enabled, retain an old unread incoming message even above the configured history count. Compress a staged video, then confirm the durable compressed copy remains playable and the unreferenced source is removed only after the draft releases it. Disabling one notification family's entries must not dismiss another family's posts.

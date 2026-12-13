@@ -32,7 +32,9 @@ object BackupHelper {
     // + manifest.json and settings.json zip entries. Old readers only look at
     // data.json and parts/ and skip unknown names, so they still restore v3
     // (an SMS-only or MMS-only backup simply has fewer messages in it).
-    const val VERSION = 3
+    // v4: preserve draft snapshots/files and independent READ/SEEN flags.
+    // Older readers still see plain draft text and ignore new fields and entries.
+    const val VERSION = 4
 
     /** What to put in a backup. */
     enum class Content(val id: String) {
@@ -90,6 +92,7 @@ object BackupHelper {
         val msg = (t.message ?: "") + " " + (t.cause?.message ?: "")
         val res = when {
             t is MissingMessageAttachment -> com.shomer.messages.R.string.backup_missing_attachment
+            t is DraftBackup.Incomplete -> com.shomer.messages.R.string.backup_missing_draft_attachment
             t is RestoreTooLarge -> com.shomer.messages.R.string.restore_archive_too_large
             t is OutOfMemoryError -> com.shomer.messages.R.string.err_out_of_memory
             msg.contains("ENOSPC") || msg.contains("No space", true) ->
@@ -284,6 +287,30 @@ object BackupHelper {
         progress.report(-1, null)
         val convos = repo.db.conversations().all()           // small: one row per chat
         val keywords = repo.db.keywords().all()
+        val prefs = com.shomer.messages.util.Prefs.get(context)
+        val archivedDrafts = HashMap<Long, DraftBackup.Export>()
+        var draftBytes = 0L
+        fun captureDraft(id: Long): DraftBackup.Snapshot {
+            if (content != Content.ALL) return DraftBackup.Snapshot()
+            val stored = prefs.storedDraft(id).let { state ->
+                if (id != com.shomer.messages.ui.NEW_DRAFT_ID || !state.hasContent ||
+                    state.recipients != null || state.generation != 0L) state
+                else {
+                    // Legacy New Message drafts kept the committed recipients
+                    // and group mode in their own prefs file.
+                    val legacy = context.getSharedPreferences("new_message_draft", Context.MODE_PRIVATE)
+                    state.copy(recipients = legacy.getString("recipients", "").orEmpty(),
+                        groupMode = legacy.getInt("group_mode", GroupMode.BROADCAST))
+                }
+            }
+            val export = DraftBackup.capture(context, stored)
+            if (export.draft.hasContent) {
+                draftBytes += export.draft.attachments.sumOf { it.size }
+                if (draftBytes > 256L * 1024 * 1024) throw RestoreTooLarge()
+                archivedDrafts[id] = export
+            }
+            return export.draft
+        }
         val msgCount = when (content) {
             Content.ALL -> repo.db.messages().count()
             Content.SMS -> repo.db.messages().countOfKind(false)
@@ -346,7 +373,12 @@ object BackupHelper {
             w.name("muted").value(c.muted)
             w.name("notifBlocked").value(c.notifBlocked)
             w.name("hidden").value(c.hidden)
-            w.name("draft").value(c.draft)
+            val draft = captureDraft(c.id)
+            w.name("draft").value(draft.text)
+            // An explicit empty snapshot prevents an inbox-preview placeholder
+            // from being treated as a draft by a current reader.
+            w.name("draftSnapshot")
+            DraftBackup.write(w, draft)
             w.name("customTone").value(c.customTone)
             w.name("vibrateMode").value(c.vibrateMode.toLong())
             w.endObject()
@@ -354,6 +386,11 @@ object BackupHelper {
         }
         w.endArray()
 
+        val newDraft = captureDraft(com.shomer.messages.ui.NEW_DRAFT_ID)
+        if (newDraft.hasContent) {
+            w.name("newDraft")
+            DraftBackup.write(w, newDraft)
+        }
         w.name("messages").beginArray()
         var lastId = 0L
         while (true) {
@@ -363,6 +400,7 @@ object BackupHelper {
                 Content.MMS -> repo.db.messages().pageAfterOfKind(lastId, true, PAGE)
             }
             if (page.isEmpty()) break
+            val pageSeen = ProviderMessageIdentity.backupSeen(context, page)
             for (m in page) {
                 w.beginObject()
                 w.name("id").value(m.id)
@@ -373,6 +411,7 @@ object BackupHelper {
                 w.name("isMine").value(m.isMine)
                 w.name("status").value(m.status.toLong())
                 w.name("read").value(m.read)
+                pageSeen[m.id]?.let { w.name("seen").value(it) }
                 w.name("locked").value(m.locked)
                 if (m.deletedAt != null) w.name("deletedAt").value(m.deletedAt)
                 w.name("isMms").value(m.isMms)
@@ -498,6 +537,16 @@ object BackupHelper {
             }
         }
         if (!declaredParts.digest().contentEquals(writtenParts.digest())) throw MissingMessageAttachment()
+        for (export in archivedDrafts.values) {
+            for ((part, source) in export.draft.attachments.zip(export.sources)) {
+                progress.report((done * 100L / total).toInt().coerceAtMost(100), part.name)
+                zip.putNextEntry(ZipEntry(DraftBackup.ENTRY_PREFIX + part.entry))
+                val owned = com.shomer.messages.ui.ComposeAttachments.ownedPart(context, source.path)
+                    ?: throw DraftBackup.Incomplete()
+                DraftBackup.writeFile(owned, zip, part.size)
+                zip.closeEntry()
+            }
+        }
         zip.finish()
         zip.flush()
     }
@@ -553,8 +602,13 @@ object BackupHelper {
         var content = Content.ALL
         return try {
             progress.report(-1, null)
-            data class RConvo(val oldId: Long, val entity: ConversationEntity)
-            data class RMsg(val oldId: Long, val oldConvoId: Long, val entity: MessageEntity)
+            data class RConvo(val oldId: Long, val entity: ConversationEntity, val draft: DraftBackup.Snapshot,
+                              val hasTypedDraft: Boolean)
+            data class RMsg(val oldId: Long, val oldConvoId: Long, val entity: MessageEntity, val flags: RestoreReadFlags)
+            var newDraft: DraftBackup.Snapshot? = null
+            var draftsRestored = 0
+            var existingDraftsKept = 0
+            var draftsNotRestored = 0
 
             val convos = ArrayList<RConvo>()
             val messages = ArrayList<RMsg>()
@@ -572,6 +626,8 @@ object BackupHelper {
             val stage = File(context.cacheDir, "restore_parts_" + java.util.UUID.randomUUID())
             if (!stage.mkdir()) throw java.io.IOException("cannot stage restore")
             tempDir = stage
+            val draftStage = File(stage, "drafts")
+            if (!draftStage.mkdir()) throw java.io.IOException("cannot stage drafts")
             val budget = RestoreBudget(checkCancelled = { if (cancelled()) throw Cancelled() })
             var sawData = false
 
@@ -584,6 +640,7 @@ object BackupHelper {
                         val limit = when {
                             name == "data.json" -> RESTORE_JSON_BYTES
                             name.startsWith("parts/") -> RESTORE_PART_BYTES
+                            name.startsWith(DraftBackup.ENTRY_PREFIX) -> DraftBackup.MAX_FILE_BYTES
                             else -> RESTORE_SMALL_ENTRY_BYTES
                         }
                         val expanded = budget.entry(zip, limit)
@@ -604,6 +661,7 @@ object BackupHelper {
                                             var pinned = false; var archived = false; var muted = false
                                             var nBlocked = false; var hidden = false; var draft = ""
                                             var tone = ""; var vibMode = 0; var customName = ""
+                                            var snapshot: DraftBackup.Snapshot? = null
                                             r.beginObject()
                                             while (r.hasNext()) when (r.nextName()) {
                                                 "id" -> id = r.nextLong()
@@ -623,6 +681,10 @@ object BackupHelper {
                                                 "notifBlocked" -> nBlocked = r.nextBoolean()
                                                 "hidden" -> hidden = r.nextBoolean()
                                                 "draft" -> draft = r.nextString()
+                                                "draftSnapshot" -> {
+                                                    if (snapshot != null) throw java.util.zip.ZipException("duplicate draft snapshot")
+                                                    snapshot = DraftBackup.read(r, budget)
+                                                }
                                                 "customTone" -> tone = r.nextString()
                                                 "vibrateMode" -> vibMode = r.nextInt()
                                                 "customName" -> customName = r.nextString()
@@ -637,9 +699,13 @@ object BackupHelper {
                                                 unreadCount = unread, pinned = pinned, archived = archived,
                                                 muted = muted, notifBlocked = nBlocked, hidden = hidden, draft = draft,
                                                 customTone = tone, vibrateMode = vibMode
-                                            )))
+                                            ), snapshot ?: DraftBackup.Snapshot(text = draft), snapshot != null))
                                         }
                                         r.endArray()
+                                    }
+                                    "newDraft" -> {
+                                        if (newDraft != null) throw java.util.zip.ZipException("duplicate new message draft")
+                                        newDraft = DraftBackup.read(r, budget)
                                     }
                                     "messages" -> {
                                         r.beginArray()
@@ -651,6 +717,7 @@ object BackupHelper {
                                             var subId = -1; var scheduledAt: Long? = null; var blocked = false
                                             var rStatuses = ""; var extracted = true
                                             var dDebug = ""
+                                            var seen: Boolean? = null
                                             r.beginObject()
                                             while (r.hasNext()) when (r.nextName()) {
                                                 "id" -> id = r.nextLong()
@@ -661,6 +728,7 @@ object BackupHelper {
                                                 "isMine" -> isMine = r.nextBoolean()
                                                 "status" -> status = r.nextInt()
                                                 "read" -> read = r.nextBoolean()
+                                                "seen" -> seen = r.nextBoolean()
                                                 "locked" -> locked = r.nextBoolean()
                                                 "deletedAt" -> deletedAt = r.nextLong()
                                                 "isMms" -> isMms = r.nextBoolean()
@@ -680,7 +748,7 @@ object BackupHelper {
                                                 scheduledAt = scheduledAt, blockedByKeyword = blocked,
                                                 recipientStatuses = rStatuses, deliveryDebug = dDebug,
                                                 elementsExtracted = extracted
-                                            )))
+                                            ), RestoreReadFlags.archived(read, seen)))
                                         }
                                         r.endArray()
                                     }
@@ -753,12 +821,17 @@ object BackupHelper {
                             } catch (e: RestoreTooLarge) { throw e }
                             catch (e: Cancelled) { throw e }
                             catch (_: Exception) {}
-                        } else if (name.startsWith("parts/") && !entry.isDirectory) {
+                        } else if ((name.startsWith("parts/") || name.startsWith(DraftBackup.ENTRY_PREFIX)) &&
+                            !entry.isDirectory
+                        ) {
+                            val isDraft = name.startsWith(DraftBackup.ENTRY_PREFIX)
                             val safe = File(name).name
-                            if (safe.isBlank() || safe == "." || safe == ".." || safe != name.removePrefix("parts/")) {
+                            val prefix = if (isDraft) DraftBackup.ENTRY_PREFIX else "parts/"
+                            if (safe.isBlank() || safe == "." || safe == ".." || safe != name.removePrefix(prefix) ||
+                                (isDraft && !DraftBackup.validKey(safe))) {
                                 throw java.util.zip.ZipException("invalid part name")
                             }
-                            val output = File(stage, safe)
+                            val output = File(if (isDraft) draftStage else stage, safe)
                             if (!output.createNewFile()) throw java.util.zip.ZipException("duplicate part")
                             val free = stage.usableSpace
                             val available = if (free > 0L) (free - RESTORE_FREE_RESERVE).coerceAtLeast(0) else Long.MAX_VALUE
@@ -791,8 +864,18 @@ object BackupHelper {
             }
             if (!sawData) return Outcome(false, context.getString(
                 com.shomer.messages.R.string.err_bad_file))
-            if (convos.isEmpty() && messages.isEmpty()) return Outcome(false, context.getString(
-                com.shomer.messages.R.string.err_empty_backup))
+            if (convos.isEmpty() && messages.isEmpty() && newDraft?.hasContent != true) {
+                return Outcome(false, context.getString(com.shomer.messages.R.string.err_empty_backup))
+            }
+            // Validate every declared file before any native or Room write.
+            // Malformed draft data is not an excuse to silently restore text only.
+            val draftEntries = HashSet<String>()
+            for (draft in convos.asSequence().map { it.draft } + listOfNotNull(newDraft).asSequence()) {
+                if (draft.attachments.any { !draftEntries.add(it.entry) } ||
+                    !DraftBackup.stagedFilesPresent(draft, draftStage)) {
+                    throw java.util.zip.ZipException("missing, duplicate, or incomplete draft attachment")
+                }
+            }
 
             val resolver = context.contentResolver
             val convoById = convos.associateBy { it.oldId }
@@ -828,28 +911,35 @@ object BackupHelper {
                 if (!canRestoreMessages(context)) throw RestoreRoleLost()
             }
 
-            fun readSmsKeys(candidates: Set<RestoreSmsKey>): HashSet<RestoreSmsKey> {
-                if (candidates.isEmpty()) return hashSetOf()
+            data class NativeSms(val id: Long, val key: RestoreSmsKey, val flags: RestoreReadFlags)
+            fun forEachNativeSms(
+                candidates: Set<RestoreSmsKey>, afterId: Long? = null, visit: (NativeSms) -> Unit
+            ) {
+                if (candidates.isEmpty()) return
                 val from = candidates.minOf { it.date }
                 val to = candidates.maxOf { it.date }
+                val where = "${Telephony.Sms.DATE} >= ? AND ${Telephony.Sms.DATE} <= ?"
+                val dates = arrayOf(from.toString(), to.toString())
                 val cursor = resolver.query(
                     Telephony.Sms.CONTENT_URI,
-                    arrayOf(Telephony.Sms.DATE, Telephony.Sms.ADDRESS, Telephony.Sms.BODY,
-                        Telephony.Sms.TYPE),
-                    "${Telephony.Sms.DATE} >= ? AND ${Telephony.Sms.DATE} <= ?",
-                    arrayOf(from.toString(), to.toString()),
-                    null
+                    arrayOf(Telephony.Sms._ID, Telephony.Sms.DATE, Telephony.Sms.ADDRESS,
+                        Telephony.Sms.BODY, Telephony.Sms.TYPE, Telephony.Sms.READ, Telephony.Sms.SEEN),
+                    if (afterId == null) where else "$where AND ${Telephony.Sms._ID} > ?",
+                    if (afterId == null) dates else dates + afterId.toString(),
+                    "${Telephony.Sms._ID} ASC"
                 ) ?: throw RestoreStoreUnavailable()
-                return cursor.use { c ->
-                    val keys = HashSet<RestoreSmsKey>()
+                cursor.use { c ->
                     while (c.moveToNext()) {
-                        val type = c.getInt(3)
-                        if (type == Telephony.Sms.MESSAGE_TYPE_DRAFT) continue
-                        val key = RestoreSmsKey(c.getLong(0), c.getString(1).orEmpty().trim(),
-                            c.getString(2).orEmpty(), type != Telephony.Sms.MESSAGE_TYPE_INBOX)
-                        if (key in candidates) keys.add(key)
+                        if (afterId == null && cancelled()) throw Cancelled()
+                        val type = c.getInt(4)
+                        if (type != Telephony.Sms.MESSAGE_TYPE_INBOX &&
+                            type != Telephony.Sms.MESSAGE_TYPE_SENT && type != Telephony.Sms.MESSAGE_TYPE_FAILED
+                        ) continue
+                        val key = RestoreSmsKey(c.getLong(1), c.getString(2).orEmpty().trim(),
+                            c.getString(3).orEmpty(), type != Telephony.Sms.MESSAGE_TYPE_INBOX)
+                        if (key in candidates) visit(NativeSms(c.getLong(0), key,
+                            RestoreReadFlags(c.getInt(5) != 0, c.getInt(6) != 0)))
                     }
-                    keys
                 }
             }
 
@@ -863,20 +953,26 @@ object BackupHelper {
                     .ifEmpty { convoById[m.oldConvoId]?.entity?.addresses?.split("|", limit = 129)
                         ?.filter { it.isNotBlank() }.orEmpty() }
             }
-            val candidates = HashSet<RestoreSmsKey>()
+            val expectedSms = HashMap<RestoreSmsKey, IntArray>()
+            val archiveSmsIds = HashSet<Long>()
+            var smsOccurrences = 0
             for (m in messages) {
                 val e = m.entity
                 if (e.isMms || e.deletedAt != null || m.oldConvoId in notesOldIds ||
-                    RestoreSchedulePolicy.keepsLocal(e.status, e.scheduledAt)) continue
+                    RestoreSchedulePolicy.keepsLocal(e.status, e.scheduledAt) ||
+                    (m.oldId > 0 && !archiveSmsIds.add(m.oldId))) continue
                 val targets = smsTargets(m)
                 if (targets.size > 128) throw RestoreTooLarge()
                 for (address in targets) {
-                    if (candidates.add(RestoreSmsKey(e.date, address.trim(), e.body, e.isMine)) &&
-                        candidates.size > 120_000) throw RestoreTooLarge()
+                    if (++smsOccurrences > 120_000) throw RestoreTooLarge()
+                    val key = RestoreSmsKey(e.date, address.trim(), e.body, e.isMine)
+                    RestoreSmsInventory.count(expectedSms.getOrPut(key) { IntArray(4) }, m.flags)
                 }
             }
-            val smsSeen = readSmsKeys(candidates)
-            candidates.clear()
+            archiveSmsIds.clear()
+            val smsInventory = RestoreSmsInventory(expectedSms)
+            forEachNativeSms(expectedSms.keys) { smsInventory.addNative(it.key, it.flags) }
+            expectedSms.clear()
             // Date and direction only narrow the candidates. Unreadable or
             // incomplete phone rows never count as copies of a backup message.
             val mmsSlots = messages.asSequence().map { it.entity }.filter {
@@ -931,8 +1027,6 @@ object BackupHelper {
                 val status: Int, val rStatuses: String, val dDebug: String
             )
             val flagged = ArrayList<RFlag>()
-            data class PendingFlag(val key: RestoreSmsKey, val flag: RFlag)
-            val pendingFlags = ArrayList<PendingFlag>()
             fun needsTracking(e: MessageEntity): Boolean =
                 e.locked || e.recipientStatuses.isNotBlank() || e.deliveryDebug.isNotBlank() ||
                     e.status == MsgStatus.DELIVERED || e.status == MsgStatus.READ_BY_RECIPIENT ||
@@ -940,41 +1034,68 @@ object BackupHelper {
             val scheduledLater = ArrayList<RMsg>()
             val total = messages.size.coerceAtLeast(1)
             var done = 0
-            data class PendingSms(val key: RestoreSmsKey, val values: android.content.ContentValues)
+            data class PendingSms(
+                val key: RestoreSmsKey, val flags: RestoreReadFlags,
+                val values: android.content.ContentValues, val appFlags: RFlag?
+            )
             val smsBatch = ArrayList<PendingSms>(512)
             fun flushSmsBatch() {
                 if (smsBatch.isEmpty()) return
                 requireDefaultSmsRole()
-                val inserted = try {
-                    resolver.bulkInsert(Telephony.Sms.CONTENT_URI,
-                        smsBatch.map { it.values }.toTypedArray())
+                val before = resolver.query(Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID),
+                    null, null, "${Telephony.Sms._ID} DESC")?.use { if (it.moveToFirst()) it.getLong(0) else 0L }
+                    ?: throw RestoreStoreUnavailable()
+                val reported = try {
+                    resolver.bulkInsert(Telephony.Sms.CONTENT_URI, smsBatch.map { it.values }.toTypedArray())
                 } catch (_: Exception) {
+                    // A provider can commit part of a batch and then throw.
                     -1
                 }
-                if (inserted == smsBatch.size) insertedSms += inserted
-                if (inserted != smsBatch.size) {
+                requireDefaultSmsRole()
+                val keys = smsBatch.mapTo(HashSet()) { it.key }
+                val newRows = HashMap<RestoreSmsKey, MutableList<NativeSms>>()
+                forEachNativeSms(keys, afterId = before) { row ->
+                    newRows.getOrPut(row.key) { ArrayList() }.add(row)
+                }
+                if (reported > newRows.values.sumOf { it.size }) {
+                    // A provider transformed more rows than we can identify.
+                    // Retrying their inserts could duplicate them.
+                    throw RestoreStoreUnavailable()
+                }
+                // Resolve exact READ/SEEN matches across the entire batch before
+                // considering mismatched provider defaults or individual retries.
+                val linked = smsBatch.map { pending ->
+                    val rows = newRows[pending.key]
+                    val matching = rows?.indexOfFirst { it.flags == pending.flags } ?: -1
+                    if (matching < 0) null else rows?.removeAt(matching)
+                }
+                for ((i, pending) in smsBatch.withIndex()) {
                     requireDefaultSmsRole()
-                    // Some providers partially commit before reporting failure.
-                    // Re-read the affected date range before inserting any fallback.
-                    val present = readSmsKeys(smsBatch.mapTo(HashSet()) { it.key })
-                    for (pending in smsBatch) {
-                        requireDefaultSmsRole()
-                        if (present.add(pending.key) &&
-                            resolver.insert(Telephony.Sms.CONTENT_URI, pending.values) == null
-                        ) throw RestoreStoreUnavailable()
-                        // All these keys were absent immediately before staging this batch.
-                        insertedSms++
+                    val row = linked[i] ?: newRows[pending.key]?.let { if (it.isEmpty()) null else it.removeAt(0) }
+                    val id = if (row != null) {
+                        if (row.flags != pending.flags) {
+                            // A vendor provider discarded one of the requested flags.
+                            // Do not overwrite provider flags that may have changed
+                            // concurrently (or insert this message a second time).
+                            notRestored++
+                        }
+                        row.id
+                    } else {
+                        resolver.insert(Telephony.Sms.CONTENT_URI, pending.values)?.lastPathSegment?.toLongOrNull()
+                            ?: throw RestoreStoreUnavailable()
                     }
+                    insertedSms++
+                    pending.appFlags?.let { flagged.add(it.copy(sysId = id)) }
                 }
                 smsBatch.clear()
             }
-            fun smsValues(t: String, e: MessageEntity) = android.content.ContentValues().apply {
+            fun smsValues(t: String, e: MessageEntity, flags: RestoreReadFlags) = android.content.ContentValues().apply {
                 put(Telephony.Sms.ADDRESS, t)
                 put(Telephony.Sms.BODY, e.body)
                 put(Telephony.Sms.DATE, e.date)
                 put(Telephony.Sms.DATE_SENT, e.date)
-                put(Telephony.Sms.READ, 1)
-                put(Telephony.Sms.SEEN, 1)
+                put(Telephony.Sms.READ, if (flags.read) 1 else 0)
+                put(Telephony.Sms.SEEN, if (flags.seen) 1 else 0)
                 put(Telephony.Sms.STATUS, Telephony.Sms.STATUS_NONE)
                 put(Telephony.Sms.TYPE,
                     if (e.isMine) Telephony.Sms.MESSAGE_TYPE_SENT
@@ -1010,30 +1131,19 @@ object BackupHelper {
 
                 try {
                     if (!e.isMms) {
+                        if (m.oldId > 0 && !archiveSmsIds.add(m.oldId)) continue
                         val targets = smsTargets(m).filter { it.isNotBlank() }
                         if (targets.isEmpty()) { notRestored++; continue }
-                        var firstRow = true
-                        for (t in targets) {
+                        for ((i, t) in targets.withIndex()) {
                             val dupKey = RestoreSmsKey(e.date, t.trim(), e.body, e.isMine)
-                            if (!smsSeen.add(dupKey)) continue
-                            // restore speed: rows with app-only state
-                            // (locked, per-recipient statuses, delivery
-                            // trail, Delivered/Read/Failed) used to be
-                            // inserted ONE BY ONE to learn their id. Now they
-                            // go in the batch too; their ids are looked up
-                            // in one query after Phase 1 (date+address+body).
-                            if (firstRow && needsTracking(e)) {
-                                pendingFlags.add(PendingFlag(dupKey, RFlag(
-                                    0L, false, e.locked, e.status,
-                                    e.recipientStatuses, e.deliveryDebug)))
-                            } else if (e.locked) {
-                                // additional fan-out copies of a locked send:
-                                // each row's re-imported message keeps the lock
-                                pendingFlags.add(PendingFlag(dupKey,
-                                    RFlag(0L, false, true, 0, "", "")))
+                            if (smsInventory.take(dupKey, m.flags)) continue
+                            val appFlags = when {
+                                i == 0 && needsTracking(e) -> RFlag(
+                                    0L, false, e.locked, e.status, e.recipientStatuses, e.deliveryDebug)
+                                e.locked -> RFlag(0L, false, true, 0, "", "")
+                                else -> null
                             }
-                            smsBatch.add(PendingSms(dupKey, smsValues(t, e)))
-                            firstRow = false
+                            smsBatch.add(PendingSms(dupKey, m.flags, smsValues(t, e, m.flags), appFlags))
                         }
                     } else {
                         if (!seenArchiveMms.add(m.oldId)) continue
@@ -1057,7 +1167,7 @@ object BackupHelper {
                             }
                         }
                         requireDefaultSmsRole()
-                        val sysId = insertSystemMms(context, e, convoAddrs, msgParts, stage, own,
+                        val sysId = insertSystemMms(context, e, m.flags, convoAddrs, msgParts, stage, own,
                             ::threadIdFor) { fileName ->
                             currentFile = fileName
                             reportWriting(done, total)
@@ -1097,35 +1207,6 @@ object BackupHelper {
             stopNotAllowed()
             reportWriting(total, total, force = true)
             tPhase1 = System.currentTimeMillis()
-            // the batched flagged SMS: find their system ids in ONE query
-            if (pendingFlags.isNotEmpty()) {
-                val minDate = pendingFlags.minOf { it.key.date }
-                val maxDate = pendingFlags.maxOf { it.key.date }
-                val idsByKey = HashMap<RestoreSmsKey, Long>()
-                val flaggedKeys = pendingFlags.mapTo(HashSet()) { it.key }
-                try {
-                    resolver.query(Telephony.Sms.CONTENT_URI,
-                        arrayOf(Telephony.Sms._ID, Telephony.Sms.DATE, Telephony.Sms.ADDRESS,
-                            Telephony.Sms.BODY, Telephony.Sms.TYPE),
-                        "${Telephony.Sms.DATE} >= ? AND ${Telephony.Sms.DATE} <= ?",
-                        arrayOf(minDate.toString(), maxDate.toString()),
-                        "${Telephony.Sms._ID} ASC")?.use { c ->
-                        while (c.moveToNext()) {
-                            val type = c.getInt(4)
-                            if (type == Telephony.Sms.MESSAGE_TYPE_DRAFT) continue
-                            val k = RestoreSmsKey(c.getLong(1), c.getString(2).orEmpty().trim(),
-                                c.getString(3).orEmpty(), type != Telephony.Sms.MESSAGE_TYPE_INBOX)
-                            if (k in flaggedKeys) idsByKey[k] = c.getLong(0)
-                        }
-                    }
-                } catch (_: Exception) {}
-                // newest rows with that key are the ones just written
-                for (pf in pendingFlags.asReversed()) {
-                    val id = idsByKey.remove(pf.key) ?: continue
-                    flagged.add(pf.flag.copy(sysId = id))
-                }
-            }
-
             // Merge the provider into the existing database. Wiping the database also
             // wipes local drafts, marks, unsent messages and schedules, and invalidates IDs.
             progress.report(50, context.getString(com.shomer.messages.R.string.restore_finishing_prep))
@@ -1167,6 +1248,7 @@ object BackupHelper {
             // every write below used to be its own database
             // transaction (one disk sync each); now they share ONE
             val privacyChanged = linkedSetOf<Long>()
+            val pendingDrafts = ArrayList<Pair<Long, DraftBackup.Snapshot>>()
             repo.db.withTransaction {
             for (f in flagged) {
                 fDone++
@@ -1208,30 +1290,67 @@ object BackupHelper {
             // Existing local notes were never deleted; merge only archived ones.
             val backupNotesConvo = convos.firstOrNull { NotesChat.isNotes(it.entity) }?.entity
             val phoneNotes = repo.db.conversations().byKey(NotesChat.KEY)
-            NotesChat.putBack(context, repo.db, phoneNotes ?: backupNotesConvo, notesFromBackup)
-            repo.db.conversations().byKey(NotesChat.KEY)?.let { repo.refreshConversation(it.id) }
+            NotesChat.putBack(context, repo.db, phoneNotes ?: backupNotesConvo?.copy(draft = ""), notesFromBackup)
+            val targetNotes = repo.db.conversations().byKey(NotesChat.KEY)
+            targetNotes?.let { repo.refreshConversation(it.id) }
             for (c in convos) {
-                if (NotesChat.isNotes(c.entity)) continue
-                val addrs = c.entity.addresses.split("|").filter { it.isNotBlank() }
-                    .filter { PhoneUtils.normalize(it) !in own }
-                    .ifEmpty { c.entity.addresses.split("|").filter { it.isNotBlank() } }
-                if (addrs.isEmpty()) continue
-                val target = repo.findConversationForAddresses(addrs)
-                    ?: if (c.entity.draft.isNotBlank()) repo.getOrCreateConversation(addrs) else continue
+                if (NotesChat.isNotes(c.entity)) {
+                    if (c.draft.hasContent) {
+                        val target = targetNotes ?: NotesChat.ensure(context, repo.db)
+                        pendingDrafts.add(target.id to c.draft)
+                    }
+                    continue
+                }
                 val e = c.entity
-                val prefs = com.shomer.messages.util.Prefs.get(context)
-                val draft = prefs.draft(target.id).ifBlank { target.draft }.ifBlank { e.draft }
-                if (draft.isNotBlank() && prefs.draft(target.id).isBlank()) prefs.setDraft(target.id, draft)
+                val original = e.addressList().map(String::trim).filter(String::isNotEmpty)
+                // Drafts are unsent and must keep the archived recipient set.
+                // Historical message import may infer an own number; never use
+                // those guesses to rewrite a pending draft's recipients.
+                val addrs = if (c.draft.hasContent) original else
+                    original.filter { PhoneUtils.normalize(it) !in own }.ifEmpty { original }
+                if (addrs.isEmpty()) {
+                    if (c.draft.hasContent) draftsNotRestored++
+                    continue
+                }
+                val preciseKey = PhoneUtils.convoKey(addrs)
+                val wireKey = "wire-mms:$preciseKey"
+                val isLegacyAddressKey = e.convoKey == PhoneUtils.legacyConvoKey(addrs)
+                val hasStableKey = e.convoKey == preciseKey || e.convoKey == wireKey
+                // Changing SIM region can reinterpret a local phone number;
+                // a stable key mismatch is not permission to route elsewhere.
+                if (c.hasTypedDraft && c.draft.hasContent && !hasStableKey && !isLegacyAddressKey) {
+                    draftsNotRestored++
+                    continue
+                }
+                val exact = repo.db.conversations().byKey(e.convoKey)?.takeIf {
+                    PhoneUtils.convoKey(it.addressList()) == preciseKey
+                }
+                val target = exact ?: if (c.draft.hasContent) {
+                    val key = if (e.convoKey == wireKey) wireKey else preciseKey
+                    val candidate = repo.db.conversations().byKey(key)
+                    candidate?.takeIf { PhoneUtils.convoKey(it.addressList()) == preciseKey } ?: run {
+                        val fresh = ConversationEntity(convoKey = key, addresses = addrs.joinToString("|"),
+                            isGroup = addrs.size > 1, groupMode = e.groupMode)
+                        val id = repo.db.conversations().insert(fresh)
+                        if (id > 0) fresh.copy(id = id) else null
+                    }
+                } else repo.findConversationForAddresses(addrs)
+                if (target == null) {
+                    if (c.draft.hasContent) draftsNotRestored++
+                    continue
+                }
+                if (c.draft.hasContent) pendingDrafts.add(target.id to c.draft)
+                val currentPreview = target.draft
                 if (e.customName.isNotBlank()) {
                     repo.db.conversations().setCustomName(target.id, e.customName)
                 }
                 if (e.pinned || e.archived || e.muted || e.notifBlocked || e.hidden ||
-                    e.draft.isNotBlank() || e.customTone.isNotBlank() || e.vibrateMode != 0 ||
+                    e.customTone.isNotBlank() || e.vibrateMode != 0 ||
                     e.groupMode != target.groupMode
                 ) {
                     repo.db.conversations().applyRestoredSettings(
                         target.id, e.pinned, e.archived, e.muted, e.notifBlocked,
-                        e.hidden, draft, e.customTone, e.vibrateMode, e.groupMode
+                        e.hidden, currentPreview, e.customTone, e.vibrateMode, e.groupMode
                     )
                     if (e.hidden || e.notifBlocked) privacyChanged.add(target.id)
                 }
@@ -1245,6 +1364,18 @@ object BackupHelper {
                 for (k in keywords) repo.db.keywords().insert(KeywordEntity(keyword = k))
             }
             }   // withTransaction
+            newDraft?.let { pendingDrafts.add(com.shomer.messages.ui.NEW_DRAFT_ID to it) }
+            for ((id, draft) in pendingDrafts) {
+                when (DraftBackup.install(context, id, draft, draftStage)) {
+                    DraftBackup.Install.RESTORED -> {
+                        draftsRestored++
+                        if (id > 0) repo.refreshDraftPreview(id)
+                    }
+                    DraftBackup.Install.KEPT_LOCAL -> existingDraftsKept++
+                    DraftBackup.Install.FAILED -> draftsNotRestored++
+                    DraftBackup.Install.EMPTY -> Unit
+                }
+            }
             for (id in privacyChanged) {
                 com.shomer.messages.notify.NotificationHelper.changeVisibility(context, id) {}
             }
@@ -1256,7 +1387,7 @@ object BackupHelper {
                 com.shomer.messages.util.DiagLog.log(context, "backup",
                     "restore timing: write ${(tPhase1 - tStart) / 1000.0}s, " +
                         "rebuild ${(tPhase2 - tPhase1) / 1000.0}s, finish ${(tEnd - tPhase2) / 1000.0}s, " +
-                        "msgs=${messages.size} flaggedSms=${pendingFlags.size}")
+                        "msgs=${messages.size} attachedFlags=${flagged.size}")
             }
             ChangeBus.ping()
 
@@ -1268,8 +1399,13 @@ object BackupHelper {
                 } catch (_: Exception) { false }
             }
             progress.report(100, null)
-            Outcome(true, context.getString(com.shomer.messages.R.string.restore_summary,
-                insertedSms + insertedMms, notRestored, pausedSchedules), settingsApplied = applied)
+            val summary = context.getString(com.shomer.messages.R.string.restore_summary,
+                insertedSms + insertedMms, notRestored, pausedSchedules)
+            val draftSummary = if (draftsRestored + existingDraftsKept + draftsNotRestored > 0) {
+                "\n" + context.getString(com.shomer.messages.R.string.restore_drafts_summary,
+                    draftsRestored, existingDraftsKept, draftsNotRestored)
+            } else ""
+            Outcome(true, summary + draftSummary, settingsApplied = applied)
         } catch (_: RestoreRoleLost) {
             restoreRoleRequired(context)
         } catch (_: RestoreStoreUnavailable) {
@@ -1302,6 +1438,7 @@ object BackupHelper {
     private fun insertSystemMms(
         context: Context,
         e: MessageEntity,
+        flags: RestoreReadFlags,
         convoAddrs: List<String>,
         msgParts: List<RestorePart>,
         tempDir: File,
@@ -1322,8 +1459,8 @@ object BackupHelper {
             put(Telephony.Mms.DATE_SENT, dateSec)
             put(Telephony.Mms.MESSAGE_BOX,
                 if (e.isMine) Telephony.Mms.MESSAGE_BOX_SENT else Telephony.Mms.MESSAGE_BOX_INBOX)
-            put(Telephony.Mms.READ, 1)
-            put(Telephony.Mms.SEEN, 1)
+            put(Telephony.Mms.READ, if (flags.read) 1 else 0)
+            put(Telephony.Mms.SEEN, if (flags.seen) 1 else 0)
             put(Telephony.Mms.MESSAGE_TYPE, if (e.isMine) 128 else 132)
             put(Telephony.Mms.MMS_VERSION, 18)
             put(Telephony.Mms.CONTENT_TYPE, "application/vnd.wap.multipart.related")
@@ -1331,8 +1468,8 @@ object BackupHelper {
             put(Telephony.Mms.PRIORITY, 129)
             put(Telephony.Mms.READ_REPORT, 129)
             put(Telephony.Mms.DELIVERY_REPORT, 129)
-            put(Telephony.Mms.MESSAGE_ID, "R$dateSec${(1000..9999).random()}")
-            put(Telephony.Mms.TRANSACTION_ID, "T$dateSec${(1000..9999).random()}")
+            put(Telephony.Mms.MESSAGE_ID, "R${java.util.UUID.randomUUID()}")
+            put(Telephony.Mms.TRANSACTION_ID, "T${java.util.UUID.randomUUID()}")
             put(Telephony.Mms.TEXT_ONLY, if (msgParts.isEmpty()) 1 else 0)
             put(Telephony.Mms.THREAD_ID, threadIdFor(threadAddrs))
         }

@@ -159,6 +159,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
 
     override fun onResume() {
         super.onResume()
+        com.shomer.messages.util.Reminders.retryOverdue(this)
         val arrivals = getSharedPreferences("arrivals", MODE_PRIVATE)
         val generation = arrivals.getLong("generation", 0L)
         if (generation > arrivals.getLong("list_seen", generation)) {
@@ -786,7 +787,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         }
         if (!isNotes) items += getString(R.string.schedule_send) to { scheduleForConvo(c) }
         items += getString(R.string.remind_me) to {
-            RemindMe.pick(this, c.id, -1L, c.displayTitle(), "")
+            RemindMe.pick(this, c.id, -1L)
         }
         items += getString(R.string.select_conversations) to { enterConvoSelection(c.id) }
         val hasUnread = c.unreadCount > 0

@@ -32,7 +32,6 @@ object NotificationHelper {
     private const val READ = "read"
     private const val REPLY = "reply"
     private const val CAR_REPLY = "car_reply"
-    private const val SUMMARY = 1000
 
     private const val DEFAULT_PREFIX = "messages_"
     private const val CONVO_PREFIX = "msg_"
@@ -137,11 +136,12 @@ object NotificationHelper {
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
         try {
-            NotificationManagerCompat.from(context).notify(1001, builder.build())
+            post(context, MessageNotificationKeys.role, builder.build())
         } catch (_: SecurityException) {}
     }
 
     fun createChannels(context: Context) {
+        clearLegacyMessageAlerts(context)
         if (Build.VERSION.SDK_INT >= 26) ensureChannel(context, null)
     }
 
@@ -219,12 +219,13 @@ object NotificationHelper {
             if (total != null && total.conversations > 1) {
                 postSummary(context, total.total, convo, quiet = false)
             } else {
-                postThread(context, convo, current, text, if (single) SUMMARY else convo.id.toInt(), total?.total ?: 0)
+                postThread(context, convo, current, text,
+                    if (single) MessageNotificationKeys.summary else MessageNotificationKeys.thread(convo.id), total?.total ?: 0)
             }
         }
     }
 
-    private fun postThread(context: Context, convo: ConversationEntity, msg: MessageEntity, preview: String?, id: Int, unreadCount: Int) {
+    private fun postThread(context: Context, convo: ConversationEntity, msg: MessageEntity, preview: String?, key: MessageNotificationKey, unreadCount: Int) {
         val title = convo.displayTitle()
         val text = when {
             com.shomer.messages.data.MmsStub.isStub(msg.body) ->
@@ -316,7 +317,7 @@ object NotificationHelper {
                 .setNumber(unreadCount)
         }
         try {
-            NotificationManagerCompat.from(context).notify(id, builder.build())
+            post(context, key, builder.build())
         } catch (_: SecurityException) {}
     }
 
@@ -361,22 +362,39 @@ object NotificationHelper {
     }
 
     fun cancel(context: Context, convoId: Long) {
-        if (convoId > 0) NotificationManagerCompat.from(context).cancel(convoId.toInt())
+        clearLegacyMessageAlerts(context)
+        if (convoId > 0) remove(context, MessageNotificationKeys.thread(convoId))
     }
 
     /** Dismiss only Messages' incoming alerts; leave import progress, reminders, and role notices alone. */
     internal suspend fun clearMessageAlerts(context: Context) = visibilityLock.withLock {
-        val system = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val compat = NotificationManagerCompat.from(context)
+        clearLegacyMessageAlerts(context)
         runCatching {
-            system.activeNotifications.filter { posted ->
-                posted.tag == null && (posted.notification.category == NotificationCompat.CATEGORY_MESSAGE ||
-                    (posted.id == SUMMARY && (Build.VERSION.SDK_INT < 26 ||
-                        posted.notification.channelId?.let { it.startsWith(DEFAULT_PREFIX) || it.startsWith(CONVO_PREFIX) } == true)))
-            }.forEach { compat.cancel(it.id) }
+            active(context).filter { MessageNotificationKeys.isIncoming(it.tag) }
+                .forEach { NotificationManagerCompat.from(context).cancel(it.tag, it.id) }
         }
         Unit
     }
+
+    private fun active(context: Context) =
+        (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).activeNotifications
+
+    // Remove only untagged incoming alerts from earlier builds. Old role,
+    // import and reminder posts are not CATEGORY_MESSAGE; leave them alone.
+    private fun clearLegacyMessageAlerts(context: Context) {
+        runCatching {
+            val manager = NotificationManagerCompat.from(context)
+            active(context).filter { it.tag == null &&
+                it.notification.category == NotificationCompat.CATEGORY_MESSAGE
+            }.forEach { manager.cancel(it.id) }
+        }
+    }
+
+    private fun post(context: Context, key: MessageNotificationKey, notification: android.app.Notification) =
+        NotificationManagerCompat.from(context).notify(key.tag, key.id, notification)
+
+    private fun remove(context: Context, key: MessageNotificationKey) =
+        NotificationManagerCompat.from(context).cancel(key.tag, key.id)
 
     internal suspend fun afterShadeRead(context: Context, convoId: Long) {
         visibilityLock.withLock {
@@ -386,13 +404,12 @@ object NotificationHelper {
     }
 
     private suspend fun refreshSingleLocked(context: Context) {
-        val nm = NotificationManagerCompat.from(context)
-        if (Prefs.get(context).notifMode == "per_convo") { nm.cancel(SUMMARY); return }
-        val system = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val key = MessageNotificationKeys.summary
+        if (Prefs.get(context).notifMode == "per_convo") { remove(context, key); return }
         // Updating a shade entry must not resurrect it after the user dismissed it.
-        if (system.activeNotifications.none { it.id == SUMMARY && it.tag == null }) return
+        if (active(context).none { it.id == key.id && it.tag == key.tag }) return
         val total = Repo.get(context).db.messages().notificationUnread().total
-        if (total <= 0) nm.cancel(SUMMARY)
+        if (total <= 0) remove(context, key)
         else postSummary(context, total, null, quiet = true)
     }
 
@@ -424,7 +441,7 @@ object NotificationHelper {
                     effectiveVibrate(context, alertingConvo), Prefs.get(context).vibratePattern))
             }
         }
-        try { NotificationManagerCompat.from(context).notify(SUMMARY, builder.build()) } catch (_: SecurityException) {}
+        try { post(context, MessageNotificationKeys.summary, builder.build()) } catch (_: SecurityException) {}
     }
 
 }

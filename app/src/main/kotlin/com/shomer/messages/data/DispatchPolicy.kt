@@ -41,6 +41,40 @@ internal object DispatchPolicy {
         else -> MsgStatus.SENT
     }
 
+    data class TargetState(val target: String, val token: String, val status: Int)
+
+    /** A callback can update its own durable result but cannot publish queue
+     *  state across the unclaimed handoff window. */
+    fun canProjectCallback(activeToken: String, queueStatus: Int): Boolean =
+        activeToken.isNotEmpty() && queueStatus != MsgStatus.CANCELED && queueStatus != MsgStatus.SEND_INTERRUPTED
+
+    /** Current work wins for targets it owns. For non-participating historical
+     *  targets we keep the strongest known evidence, independent of row order. */
+    fun targetStates(activeToken: String, rows: List<TargetState>): Map<String, Int> =
+        rows.groupBy { it.target }.mapValues { (_, attempts) ->
+            val active = attempts.firstOrNull { activeToken.isNotEmpty() && it.token == activeToken }
+            val best = attempts.maxBy { evidenceRank(it.status) }.status
+            when (active?.status) {
+                null -> best
+                // A known complete earlier send still means this recipient
+                // must not be retransmitted after a later definite failure.
+                MsgStatus.FAILED -> best
+                else -> active.status
+            }
+        }
+
+    fun nextQueueStatus(current: Int, projected: Int): Int =
+        if (current == MsgStatus.RETRYING && projected == MsgStatus.FAILED) current else projected
+
+    private fun evidenceRank(status: Int): Int = when (status) {
+        MsgStatus.READ_BY_RECIPIENT -> 6
+        MsgStatus.DELIVERED -> 5
+        MsgStatus.SENT -> 4
+        MsgStatus.SEND_UNCONFIRMED -> 3
+        MsgStatus.FAILED -> 2
+        else -> 1
+    }
+
     fun aggregate(statuses: Collection<Int>): Int = when {
         statuses.isEmpty() || statuses.any { it == MsgStatus.SENDING } -> MsgStatus.SENDING
         statuses.any { it == MsgStatus.SEND_UNCONFIRMED } -> MsgStatus.SEND_UNCONFIRMED

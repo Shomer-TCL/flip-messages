@@ -5,8 +5,12 @@ import android.app.AlertDialog
 import android.text.format.DateFormat
 import android.text.format.DateUtils
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
 import com.shomer.messages.R
 import com.shomer.messages.util.Reminders
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import java.util.Calendar
 
 /**
@@ -16,11 +20,11 @@ import java.util.Calendar
 object RemindMe {
 
     /** Ask when, then save the reminder. messageId = -1 for the whole chat. */
-    fun pick(activity: Activity, convoId: Long, messageId: Long, title: String, text: String) {
+    fun pick(activity: Activity, convoId: Long, messageId: Long) {
         val now = Calendar.getInstance()
         val choices = ArrayList<Pair<String, () -> Unit>>()
         val save = { at: Long ->
-            Reminders.add(activity, convoId, messageId, at, title, text)
+            Reminders.add(activity, convoId, messageId, at)
             Toast.makeText(activity, activity.getString(R.string.remind_set_fmt, whenText(activity, at)),
                 Toast.LENGTH_LONG).show()
         }
@@ -45,47 +49,89 @@ object RemindMe {
     }
 
     /** "Reminders" from the main menu: pending ones, soonest first. */
-    fun showList(activity: Activity) {
-        val list = Reminders.all(activity)
-        if (list.isEmpty()) {
+    fun showList(activity: ComponentActivity) {
+        activity.lifecycleScope.launch {
+            val list = Reminders.all(activity)
+            val title = Dialogs.title(activity, activity.getString(R.string.reminders))
+            if (list.isEmpty()) {
+                AlertDialog.Builder(activity).setCustomTitle(title)
+                    .setMessage(R.string.reminders_none)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show()
+                return@launch
+            }
+            val now = System.currentTimeMillis()
+            val labels = list.map { r ->
+                val preview = previewOrNull(activity, r)
+                val time = whenText(activity, r.at)
+                val whenLabel = if (r.at <= now) activity.getString(R.string.remind_overdue_fmt, time) else time
+                val detail = preview?.let { "${it.title}: ${it.text.take(60)}" }
+                    ?: activity.getString(R.string.remind_target_unavailable)
+                "$whenLabel\n$detail"
+            }.toTypedArray()
+            if (activity.isFinishing || activity.isDestroyed) return@launch
             AlertDialog.Builder(activity)
-                .setCustomTitle(Dialogs.title(activity, activity.getString(R.string.reminders)))
-                .setMessage(R.string.reminders_none)
-                .setPositiveButton(android.R.string.ok, null)
+                .setCustomTitle(title)
+                .setItems(labels) { _, w -> itemMenu(activity, list[w]) }
+                .setNeutralButton(R.string.remind_overdue_help_button) { _, _ ->
+                    AlertDialog.Builder(activity)
+                        .setMessage(R.string.remind_overdue_help)
+                        .setPositiveButton(android.R.string.ok) { _, _ -> showList(activity) }
+                        .show()
+                }
+                .setNegativeButton(android.R.string.cancel, null)
                 .show()
-            return
         }
-        val labels = list.map { r ->
-            val what = r.text.ifBlank { activity.getString(R.string.remind_notif_chat) }
-            "${whenText(activity, r.at)}\n${r.title}: ${what.take(60)}"
-        }.toTypedArray()
-        AlertDialog.Builder(activity)
-            .setCustomTitle(Dialogs.title(activity, activity.getString(R.string.reminders)))
-            .setItems(labels) { _, w -> itemMenu(activity, list[w]) }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
     }
 
-    private fun itemMenu(activity: Activity, r: Reminders.Reminder) {
-        val items = arrayOf(
-            activity.getString(R.string.remind_open_chat),
-            activity.getString(R.string.remind_cancel)
-        )
-        AlertDialog.Builder(activity)
-            .setCustomTitle(Dialogs.title(activity, whenText(activity, r.at)))
-            .setItems(items) { _, w ->
-                when (w) {
-                    0 -> activity.startActivity(Reminders.openIntent(activity, r))
-                    1 -> {
-                        Reminders.cancel(activity, r.id)
-                        Toast.makeText(activity, R.string.remind_cancelled, Toast.LENGTH_SHORT).show()
-                        showList(activity)
-                    }
+    private fun itemMenu(activity: ComponentActivity, r: Reminders.Reminder) {
+        val actions = mutableListOf<Pair<Int, () -> Unit>>()
+        actions += R.string.remind_open_chat to {
+            activity.lifecycleScope.launch {
+                val opened = try {
+                    Reminders.withVisibleTarget(activity, r) { activity.startActivity(it) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                if (!opened) {
+                    Toast.makeText(activity, R.string.remind_target_unavailable, Toast.LENGTH_SHORT).show()
+                    showList(activity)
                 }
             }
+        }
+        if (r.at <= System.currentTimeMillis()) {
+            actions += R.string.remind_retry to {
+                activity.lifecycleScope.launch {
+                    val posted = Reminders.fire(activity, r.id)
+                    Toast.makeText(activity,
+                        if (posted) R.string.remind_posted else R.string.remind_still_pending,
+                        Toast.LENGTH_SHORT).show()
+                    showList(activity)
+                }
+            }
+        }
+        actions += R.string.remind_cancel to {
+            Reminders.cancel(activity, r.id)
+            Toast.makeText(activity, R.string.remind_cancelled, Toast.LENGTH_SHORT).show()
+            showList(activity)
+        }
+        AlertDialog.Builder(activity)
+            .setCustomTitle(Dialogs.title(activity, whenText(activity, r.at)))
+            .setItems(actions.map { activity.getString(it.first) }.toTypedArray()) { _, w -> actions[w].second() }
             .setNegativeButton(android.R.string.cancel) { _, _ -> showList(activity) }
             .show()
     }
+
+    private suspend fun previewOrNull(activity: Activity, r: Reminders.Reminder): Reminders.Preview? =
+        try {
+            Reminders.visiblePreview(activity, r)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
 
     private fun atClock(daysAhead: Int, hour: Int): Long = Calendar.getInstance().apply {
         add(Calendar.DAY_OF_YEAR, daysAhead)
@@ -101,9 +147,12 @@ object RemindMe {
     /** "Today 6:00 PM", "Tomorrow 9:00 AM", else "Mon, Dec 7 9:00 AM". */
     fun whenText(activity: Activity, at: Long): String {
         val time = timeText(activity, at)
+        val tomorrow = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, 1) }
+        val date = Calendar.getInstance().apply { timeInMillis = at }
         return when {
             DateUtils.isToday(at) -> activity.getString(R.string.remind_today_fmt, time)
-            DateUtils.isToday(at - DateUtils.DAY_IN_MILLIS) ->
+            date.get(Calendar.YEAR) == tomorrow.get(Calendar.YEAR) &&
+                date.get(Calendar.DAY_OF_YEAR) == tomorrow.get(Calendar.DAY_OF_YEAR) ->
                 activity.getString(R.string.remind_tomorrow_fmt, time)
             else -> DateUtils.formatDateTime(activity, at,
                 DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_WEEKDAY or

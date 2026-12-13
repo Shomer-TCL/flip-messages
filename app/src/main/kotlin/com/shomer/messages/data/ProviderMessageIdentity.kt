@@ -54,6 +54,43 @@ internal object ProviderMessageIdentity {
         } catch (_: Exception) { null }
     }
 
+    /** Return SEEN only when the provider row still identifies this backup record. */
+    fun backupSeen(context: Context, messages: List<MessageEntity>): Map<Long, Boolean> {
+        val verified = messages.filter { it.telephonyId != null && it.providerFingerprint != null }
+        val result = HashMap<Long, Boolean>()
+        for (mmsKind in listOf(false, true)) {
+            val indexed = verified.filter { it.telephonyIsMms == mmsKind }.groupBy { it.telephonyId!! }
+            if (indexed.isEmpty()) continue
+            val uri = if (mmsKind) Telephony.Mms.CONTENT_URI else Telephony.Sms.CONTENT_URI
+            val columns = if (mmsKind) mms else sms
+            fun query(keys: Array<String>) {
+                val args = indexed.keys.map(Long::toString).toTypedArray()
+                val placeholders = args.joinToString(",") { "?" }
+                context.contentResolver.query(uri, arrayOf("_id", "seen", *keys),
+                    "_id IN ($placeholders)", args, null)?.use { cursor ->
+                    while (cursor.moveToNext()) {
+                        if (cursor.isNull(1)) continue
+                        val id = cursor.getLong(0)
+                        val candidates = indexed[id] ?: continue
+                        val row = Snapshot(id, mmsKind, keys.mapIndexed { i, k -> k to cursor.getString(i + 2) }.toMap())
+                        val seen = cursor.getInt(1) != 0
+                        for (message in candidates) {
+                            if (row.matchesVerified(message.providerFingerprint, message.isMine)) result[message.id] = seen
+                        }
+                    }
+                }
+            }
+            try {
+                query(columns)
+            } catch (_: IllegalArgumentException) {
+                runCatching { query(columns.filterNot { it == "sub_id" || it == "date_sent" }.toTypedArray()) }
+            } catch (_: Exception) {
+                // Old/OEM providers can omit SEEN. The archive still preserves READ.
+            }
+        }
+        return result
+    }
+
     fun digest(vararg components: String?): String = digestBytes(components.map { it?.toByteArray(Charsets.UTF_8) })
 
     fun incomingSmsDigest(subId: Int, format: String?, pdus: Array<*>?): String? {

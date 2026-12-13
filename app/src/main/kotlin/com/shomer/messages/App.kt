@@ -1,6 +1,14 @@
 package com.shomer.messages
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
+import androidx.core.content.ContextCompat
+import com.shomer.messages.util.AutoRetry
+import com.shomer.messages.util.UserStorage
 import kotlinx.coroutines.launch
 import android.database.ContentObserver
 import android.os.Handler
@@ -31,8 +39,31 @@ class App : Application(), ImageLoaderFactory {
             }
         }
 
+    private var unlockedStarted = false
+    private var unlockReceiver: BroadcastReceiver? = null
+
     override fun onCreate() {
         super.onCreate()
+        if (Build.VERSION.SDK_INT >= 24 && !UserStorage.isUnlocked(this)) {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    if (intent.action == Intent.ACTION_USER_UNLOCKED) startUnlocked()
+                }
+            }
+            ContextCompat.registerReceiver(this, receiver, IntentFilter(Intent.ACTION_USER_UNLOCKED),
+                ContextCompat.RECEIVER_NOT_EXPORTED)
+            unlockReceiver = receiver
+        }
+        // Covers a user unlock between the initial check and registration.
+        startUnlocked()
+    }
+
+    // Called on the main thread by App and BootReceiver.
+    internal fun startUnlocked() {
+        if (unlockedStarted || !UserStorage.isUnlocked(this)) return
+        unlockedStarted = true
+        unlockReceiver?.let { unregisterReceiver(it) }
+        unlockReceiver = null
         // catches the freeze in the act: logs whenever the main thread stops
         // responding, with the duration
         com.shomer.messages.util.Perf.startWatchdog(this)
@@ -48,12 +79,6 @@ class App : Application(), ImageLoaderFactory {
                     .build()
             )
         }
-        // boot-aware components can spin this process up BEFORE the user
-        // unlocks, when credential-protected storage (database, preferences,
-        // files) is still locked. Do nothing in that state — the guarded
-        // receivers ignore the event, and normal startup happens post-unlock.
-        val um = getSystemService(android.os.UserManager::class.java)
-        if (um != null && !um.isUserUnlocked) return
         // set the app's light/dark mode before ANY screen is created
         try { com.shomer.messages.ui.ThemeUtils.applyNightMode(this) } catch (_: Exception) {}
         com.shomer.messages.util.Formatters.init(this)
@@ -120,6 +145,7 @@ class App : Application(), ImageLoaderFactory {
         val repo = Repo.get(this)
         repo.cleanRecycleBin()
         repo.recoverInterruptedSends()
+        AutoRetry.sweep(this)
         com.shomer.messages.sms.MmsPushReceiver.recoverInterruptedDownloads(this)
         repo.rescheduleAllAlarms()
         com.shomer.messages.util.Reminders.rescheduleAll(this)

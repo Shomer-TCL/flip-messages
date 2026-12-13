@@ -203,10 +203,13 @@ object Saver {
         if (Build.VERSION.SDK_INT >= 29) sdVolumeName(context) != null
         else sdAppDir(context) != null
 
-    private fun sdVolumeName(context: Context): String? = try {
-        MediaStore.getExternalVolumeNames(context)
-            .firstOrNull { it != MediaStore.VOLUME_EXTERNAL_PRIMARY }
-    } catch (_: Exception) { null }
+    private fun sdVolumeName(context: Context): String? {
+        if (Build.VERSION.SDK_INT < 29) return null
+        return try {
+            MediaStore.getExternalVolumeNames(context)
+                .firstOrNull { it != MediaStore.VOLUME_EXTERNAL_PRIMARY }
+        } catch (_: Exception) { null }
+    }
 
     private fun sdAppDir(context: Context): File? = try {
         context.getExternalFilesDirs(null).filterNotNull().firstOrNull {

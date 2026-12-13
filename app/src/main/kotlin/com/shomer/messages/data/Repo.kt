@@ -42,6 +42,12 @@ object ChangeBus {
     fun ping() { main.post { listeners.forEach { it() } } }
 }
 
+/** Evidence for the one local durable write a forward is allowed to make. */
+internal class ForwardWriteEvidence {
+    var started: Boolean = false
+    var acceptedId: Long? = null
+}
+
 class Repo private constructor(private val context: Context) {
 
     val db = AppDb.get(context)
@@ -1319,18 +1325,35 @@ class Repo private constructor(private val context: Context) {
         if (isGroup && (override == GroupMode.BROADCAST || override == GroupMode.GROUP_MMS))
             copy(groupMode = checkNotNull(override)) else this
 
+    private fun ConversationEntity.matchesForwardTarget(expected: ConversationEntity?): Boolean =
+        expected == null || (!hidden && id == expected.id && convoKey == expected.convoKey &&
+            addresses == expected.addresses && groupMode == expected.groupMode &&
+            (!NotesChat.isNotes(this) || NotesChat.enabled(context)))
+
+    /** The forward result describes durable local acceptance, not carrier delivery. */
+    internal suspend fun queueForward(
+        destination: ConversationEntity, text: String, attachments: List<Triple<String, String, String>>,
+        evidence: ForwardWriteEvidence,
+    ): Long? = withContext(Dispatchers.IO) {
+        if (attachments.isEmpty()) queueText(destination.id, text, null, forwardTarget = destination, evidence = evidence)
+        else queueAttachment(destination.id, text, attachments, null, forwardTarget = destination, evidence = evidence)
+    }
+
     /** Accept into the durable queue only with a usable default and a pinned line. */
     suspend fun sendText(convoId: Long, text: String, groupModeOverride: Int? = null): Long? =
         withContext(Dispatchers.IO) { queueText(convoId, text, groupModeOverride) }
 
     private suspend fun queueText(
         convoId: Long, text: String, groupModeOverride: Int?,
-        requiredLine: Int? = null, exactRecipient: String? = null, explainBlocked: Boolean = true
+        requiredLine: Int? = null, exactRecipient: String? = null, explainBlocked: Boolean = true,
+        forwardTarget: ConversationEntity? = null, evidence: ForwardWriteEvidence? = null
     ): Long? {
         outgoingRecovery.await()
         val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return null
+        if (!convo.matchesForwardTarget(forwardTarget)) return null
         // The notes chat never uses a radio or requires an active SIM.
-        if (NotesChat.isNotes(convo)) return saveNote(convoId, text)
+        if (NotesChat.isNotes(convo)) return if (evidence == null) saveNote(convoId, text)
+            else saveForwardNote(convoId, text, emptyList(), evidence)
         if (text.isBlank()) return null
         val line = chooseOutgoingLine(requiredLine, explainBlocked) ?: return null
         val addresses = exactRecipient?.let { listOf(it) } ?: sendTargets(convo, line)
@@ -1350,7 +1373,9 @@ class Repo private constructor(private val context: Context) {
             isMine = true, status = MsgStatus.SENDING, isMms = asGroupMms, subId = line,
             dispatchMode = convo.groupMode, recipientStatuses = initialStatuses
         )
+        evidence?.started = true
         val id = db.messages().insert(msg)
+        evidence?.acceptedId = id
         if (asGroupMms) {
             Sender.sendMms(context, id, text, addresses, emptyList())
         } else {
@@ -1370,11 +1395,14 @@ class Repo private constructor(private val context: Context) {
     ): Long? = withContext(Dispatchers.IO) { queueAttachment(convoId, text, attachments, groupModeOverride) }
 
     private suspend fun queueAttachment(
-        convoId: Long, text: String, attachments: List<Triple<String, String, String>>, groupModeOverride: Int?
+        convoId: Long, text: String, attachments: List<Triple<String, String, String>>, groupModeOverride: Int?,
+        forwardTarget: ConversationEntity? = null, evidence: ForwardWriteEvidence? = null
     ): Long? {
         outgoingRecovery.await()
         val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return null
-        if (NotesChat.isNotes(convo)) return saveNote(convoId, text, attachments)
+        if (!convo.matchesForwardTarget(forwardTarget)) return null
+        if (NotesChat.isNotes(convo)) return if (evidence == null) saveNote(convoId, text, attachments)
+            else saveForwardNote(convoId, text, attachments, evidence)
         if (attachments.isEmpty()) return null
         val line = chooseOutgoingLine() ?: return null
         val addresses = sendTargets(convo, line)
@@ -1441,18 +1469,18 @@ class Repo private constructor(private val context: Context) {
                     fileName = name, size = File(path).length(), width = dims.first, height = dims.second)
             }
         }
-        val partIds = HashMap<String, Long>()
-        val id = db.withTransaction {
-            val messageId = db.messages().insert(msg)
-            for (part in preparedParts) {
-                partIds[part.filePath] = db.parts().insert(part.copy(messageId = messageId))
+        evidence?.started = true
+        val (id, partIds) = attachmentStorageMutex.withLock {
+            db.withTransaction {
+                val messageId = db.messages().insert(msg)
+                messageId to preparedParts.map { db.parts().insert(it.copy(messageId = messageId)) }
             }
-            messageId
         }
+        evidence?.acceptedId = id
         // The durable queue owns these files now. Opening another screen must
         // not cancel the prepared send after the draft was accepted.
+        scope.launch { refreshAndPing(convoId) }
         scope.launch {
-            refreshAndPing(convoId)
             // videos over the carrier ceiling go through the compression
             // engine; a failed compression keeps the original path so nothing
             // that used to send can break (engine logs every step)
@@ -1485,24 +1513,60 @@ class Repo private constructor(private val context: Context) {
                     } else a
                 } else a
             }
-            // swap in the compressed files where compression happened
-            attachments.forEachIndexed { i, (origPath, _, _) ->
-                val (newPath, newMime, newName) = prepared[i]
-                if (newPath != origPath) {
-                    partIds[origPath]?.let { pid ->
-                        db.parts().updateFile(pid, newPath, newMime, newName,
-                            File(newPath).length())
+            val staged = prepared.toMutableList()
+            val temporaryOutputs = prepared.zip(attachments).mapNotNull { (new, old) ->
+                new.first.takeIf { it != old.first }
+            }
+            var committed = false
+            try {
+                if (needsCompress) {
+                    committed = attachmentStorageMutex.withLock {
+                        // Keep a durable, narrowly scoped marker before dropping the DB
+                        // reference. A restart between the swap and cleanup is recoverable.
+                        attachments.forEachIndexed { i, old ->
+                            if (staged[i].first != old.first && !recordCompressionCleanup(old.first)) {
+                                File(staged[i].first).delete()
+                                staged[i] = old
+                            }
+                        }
+                        db.withTransaction {
+                            val pending = db.messages().byId(id)
+                            if (pending?.status != MsgStatus.COMPRESSING || pending.deletedAt != null) {
+                                return@withTransaction false
+                            }
+                            attachments.forEachIndexed { i, old ->
+                                val (path, mime, name) = staged[i]
+                                if (path != old.first) {
+                                    check(db.parts().replaceCompressedFile(partIds[i], id, old.first, path,
+                                        mime, name, File(path).length()) == 1)
+                                }
+                            }
+                            check(db.messages().finishCompression(id) == 1)
+                            true
+                        }
                     }
+                    if (!committed) return@launch
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // No platform handoff has happened yet. Show the accepted item
+                // as interrupted instead of leaving it stuck as Compressing.
+                recoverOutgoingMessage(id)
+                return@launch
+            } finally {
+                if (!committed) temporaryOutputs.forEach { File(it).delete() }
+            }
+            // Send only the content represented by the committed queue rows.
+            try {
+                Sender.sendMms(context, id, text, addresses, staged)
+            } finally {
+                if (needsCompress) requestCompressionCleanup()
+                scope.launch {
+                    if (text.isNotBlank()) extractElements(id, text)
+                    refreshAndPing(convoId)
                 }
             }
-            if (text.isNotBlank()) extractElements(id, text)
-            if (needsCompress && db.messages().finishCompression(id) == 0) return@launch
-            refreshConversation(convoId)
-            ChangeBus.ping()
-            // the SENDER gets the PREPARED list — the 08-09 log shows the
-            // refusal sizing the ORIGINAL 26 MB file while the compressed
-            // 1.1 MB result sat unused
-            Sender.sendMms(context, id, text, addresses, prepared)
         }
         return id
     }
@@ -1524,7 +1588,10 @@ class Repo private constructor(private val context: Context) {
     }
 
     fun recoverInterruptedSends() {
-        scope.launch { outgoingRecovery.await() }
+        scope.launch {
+            outgoingRecovery.await()
+            cleanCompressionSources()
+        }
     }
 
     private suspend fun recoverOutgoingMessage(id: Long) {
@@ -1540,11 +1607,11 @@ class Repo private constructor(private val context: Context) {
                 val (sent, state) = DispatchPolicy.recoverPending(row.sent, row.handoffState)
                 if (sent != row.sent || state != row.handoffState) dao.put(row.copy(sent = sent, handoffState = state))
             }
-            val states = dao.forMessage(id).associate { it.target to dispatchStatus(it) }
+            val states = dispatchStates(dao.forMessage(id), m.dispatchToken)
             val status = when {
                 m.dispatchToken == "legacy" || (active.isEmpty() && m.dispatchToken.isNotEmpty()) ->
                     MsgStatus.SEND_UNCONFIRMED
-                rows.isEmpty() -> MsgStatus.SEND_INTERRUPTED
+                m.dispatchToken.isEmpty() || rows.isEmpty() -> MsgStatus.SEND_INTERRUPTED
                 else -> DispatchPolicy.aggregate(states.values)
             }
             if (db.messages().finishOutgoingRecovery(id, m.dispatchToken, status,
@@ -1572,6 +1639,11 @@ class Repo private constructor(private val context: Context) {
 
     private fun dispatchStatus(row: OutgoingDispatch): Int =
         DispatchPolicy.dispatchStatus(row.sent, row.delivered, row.handoffState)
+
+    private fun dispatchStates(rows: List<OutgoingDispatch>, activeToken: String): Map<String, Int> =
+        DispatchPolicy.targetStates(activeToken, rows.map {
+            DispatchPolicy.TargetState(it.target, it.token, dispatchStatus(it))
+        })
 
     private fun withDispatchStatuses(m: MessageEntity, states: Map<String, Int>, missingStatus: Int? = null): String {
         if (m.recipientStatuses.isBlank()) return ""
@@ -1673,14 +1745,19 @@ class Repo private constructor(private val context: Context) {
             if (updated == row) return@withTransaction null
             db.dispatches().put(updated)
             val rows = db.dispatches().forMessage(messageId)
-            val states = rows.associate { it.target to dispatchStatus(it) }
-            if (m.recipientStatuses.isNotBlank()) {
-                db.messages().setRecipientStatuses(messageId, withDispatchStatuses(m, states))
-            }
-            val status = DispatchPolicy.aggregate(states.values)
-            if (m.status != MsgStatus.READ_BY_RECIPIENT &&
-                (m.status != MsgStatus.DELIVERED || status == MsgStatus.READ_BY_RECIPIENT)) {
-                db.messages().setStatus(messageId, status)
+            // Empty token between claimRetry and beginDispatch is an actual queued retry.
+            // An old result must not make the claim unstartable. While another attempt is
+            // active, fold historical evidence without letting it replace an active target.
+            if (DispatchPolicy.canProjectCallback(m.dispatchToken, m.status)) {
+                val states = dispatchStates(rows, m.dispatchToken)
+                if (m.recipientStatuses.isNotBlank()) {
+                    db.messages().setRecipientStatuses(messageId, withDispatchStatuses(m, states))
+                }
+                val status = DispatchPolicy.nextQueueStatus(m.status, DispatchPolicy.aggregate(states.values))
+                if (m.status != MsgStatus.READ_BY_RECIPIENT &&
+                    (m.status != MsgStatus.DELIVERED || status == MsgStatus.READ_BY_RECIPIENT)) {
+                    db.messages().setStatus(messageId, status)
+                }
             }
             m.convoId to updated
         } ?: return
@@ -1709,23 +1786,28 @@ class Repo private constructor(private val context: Context) {
     /** Box moved in the system store (outbox -> sent/failed): reflect it on a
      *  linked outgoing row. Upgrade-only rules. */
     private suspend fun applyBoxHeal(existing: MessageEntity, boxNow: Int) {
-        // A broadcast's first provider copy does not say whether every recipient
-        // sent, and legacy native-store healing should not overwrite a new attempt.
-        if (existing.dispatchToken.isNotEmpty() && existing.dispatchToken != "legacy") return
+        // A provider read happened outside this transaction. Re-read the queue
+        // and reject legacy healing if a retry has since become authoritative.
         val mapped = when (boxNow) {
             Telephony.Mms.MESSAGE_BOX_SENT -> MsgStatus.SENT
             5 -> MsgStatus.FAILED
-            else -> null
+            else -> return
         }
-        if (mapped == MsgStatus.SENT && existing.status in
-            listOf(MsgStatus.SENDING, MsgStatus.FAILED)
-        ) {
-            setStatusRespectingCancel(existing.id, MsgStatus.SENT)
-            refreshConversation(existing.convoId); ChangeBus.ping()
-        } else if (mapped == MsgStatus.FAILED && existing.status == MsgStatus.SENDING) {
-            setStatusRespectingCancel(existing.id, MsgStatus.FAILED)
-            refreshConversation(existing.convoId); ChangeBus.ping()
+        val changed = db.withTransaction {
+            val current = db.messages().byId(existing.id) ?: return@withTransaction false
+            if (current.deletedAt != null ||
+                (current.dispatchToken.isNotEmpty() && current.dispatchToken != "legacy") ||
+                db.dispatches().forMessage(current.id).isNotEmpty() ||
+                current.telephonyId == null || current.telephonyId != existing.telephonyId ||
+                current.telephonyIsMms != existing.telephonyIsMms)
+                return@withTransaction false
+            if ((mapped == MsgStatus.SENT && current.status in listOf(MsgStatus.SENDING, MsgStatus.FAILED)) ||
+                (mapped == MsgStatus.FAILED && current.status == MsgStatus.SENDING)) {
+                db.messages().setStatus(current.id, mapped)
+                true
+            } else false
         }
+        if (changed) refreshAndPing(existing.convoId)
     }
 
     /** MMS delivery-ind: look up the original sent message by MMS Message-ID
@@ -1821,6 +1903,58 @@ class Repo private constructor(private val context: Context) {
     // Serializes clearing a cache copy, using it, and removing its provider backup.
     // Separate from the ingress mutex: ingestion itself can soft-delete a duplicate.
     private val attachmentStorageMutex = Mutex()
+
+    private fun compressionCleanupDir() = File(context.filesDir, "replaced_compression_sources")
+
+    // Only direct, nonsymlink child paths in the app attachment store are
+    // eligible. A marker is a filename, never an arbitrary path to delete.
+    private fun recordCompressionCleanup(path: String): Boolean = runCatching {
+        val file = File(path)
+        val attachmentDir = File(context.filesDir, "parts").absoluteFile
+        val root = attachmentDir.canonicalFile
+        if (file.absoluteFile != File(attachmentDir, file.name) || file.canonicalFile != File(root, file.name)) {
+            return@runCatching false
+        }
+        val dir = compressionCleanupDir()
+        if (!dir.isDirectory && !dir.mkdirs()) return@runCatching false
+        val marker = File(dir, file.name)
+        marker.createNewFile() || marker.isFile
+    }.getOrDefault(false)
+
+    // Called both after the swap and after a composer clears its successful
+    // draft. Either order is safe; startup also takes care of interrupted cleanup.
+    internal fun requestCompressionCleanup() {
+        scope.launch { cleanCompressionSources() }
+    }
+
+    private suspend fun cleanCompressionSources() {
+        try {
+            attachmentStorageMutex.withLock {
+                val dir = File(context.filesDir, "parts").absoluteFile
+                val root = dir.canonicalFile
+                val prefs = Prefs.get(context)
+                for (marker in compressionCleanupDir().listFiles().orEmpty()) {
+                    val file = File(dir, marker.name)
+                    val canonical = file.canonicalFile
+                    if (!marker.isFile || canonical != File(root, file.name)) continue
+                    val deleted = db.withTransaction {
+                        if (db.parts().countByPath(file.path) != 0 ||
+                            (canonical != file && db.parts().countByPath(canonical.path) != 0)) {
+                            return@withTransaction false
+                        }
+                        prefs.ifNoDraftPartReference(file.path) {
+                            prefs.ifNoDraftPartReference(canonical.path) { !file.exists() || file.delete() }
+                        }
+                    }
+                    if (deleted) marker.delete()
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Cleanup is best-effort; keep the marker and never block a carrier send.
+        }
+    }
 
     /** Only evict exact copies which can be rebuilt from the device's MMS store. */
     suspend fun clearMmsCache() = withContext(Dispatchers.IO) {
@@ -2017,7 +2151,9 @@ class Repo private constructor(private val context: Context) {
                         (it.token == current.dispatchToken || (it.sent.isNotEmpty() && it.sent.all { part -> part == 'Y' }))
                 }
             ) return@withTransaction false
+            val mayUpdateQueue = current.status != MsgStatus.SENDING
             if (targets.size == 1) {
+                if (!mayUpdateQueue) return@withTransaction false
                 if (isRead) db.messages().setStatus(current.id, MsgStatus.READ_BY_RECIPIENT)
                 else if (current.status != MsgStatus.READ_BY_RECIPIENT) db.messages().setStatus(current.id, MsgStatus.DELIVERED)
                 return@withTransaction true
@@ -2030,8 +2166,9 @@ class Repo private constructor(private val context: Context) {
             val values = targets.map { marks[it] }
             val readValues = setOf("R", MsgStatus.READ_BY_RECIPIENT.toString())
             val deliveredValues = readValues + setOf("D", MsgStatus.DELIVERED.toString())
-            if (values.all { it in readValues }) db.messages().setStatus(current.id, MsgStatus.READ_BY_RECIPIENT)
-            else if (values.all { it in deliveredValues } && current.status != MsgStatus.READ_BY_RECIPIENT)
+            if (mayUpdateQueue && values.all { it in readValues })
+                db.messages().setStatus(current.id, MsgStatus.READ_BY_RECIPIENT)
+            else if (mayUpdateQueue && values.all { it in deliveredValues } && current.status != MsgStatus.READ_BY_RECIPIENT)
                 db.messages().setStatus(current.id, MsgStatus.DELIVERED)
             true
         }
@@ -2045,12 +2182,6 @@ class Repo private constructor(private val context: Context) {
         }
     }
 
-
-    private suspend fun setStatusRespectingCancel(messageId: Long, newStatus: Int) {
-        val m = db.messages().byId(messageId) ?: return
-        if (m.status == MsgStatus.CANCELED && newStatus == MsgStatus.FAILED) return
-        db.messages().setStatus(messageId, newStatus)
-    }
 
     /** Append to a message's delivery trail, clamped to the newest 40 lines —
      *  it's append-only diagnostics and long-lived group threads grew it
@@ -2079,6 +2210,13 @@ class Repo private constructor(private val context: Context) {
         return true
     }
 
+    suspend fun cancelAutomaticRetry(messageId: Long): Boolean {
+        val m = db.messages().byId(messageId) ?: return false
+        if (db.messages().cancelAutomaticRetry(messageId) == 0) return false
+        refreshAndPing(m.convoId)
+        return true
+    }
+
     suspend fun armAutomaticRetry(messageId: Long): Boolean {
         val updated = db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction null
@@ -2097,7 +2235,10 @@ class Repo private constructor(private val context: Context) {
         outgoingRecovery.await()
         val queued = db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction null
-            if (m.status !in listOf(MsgStatus.FAILED, MsgStatus.CANCELED, MsgStatus.RETRYING, MsgStatus.SEND_INTERRUPTED)) {
+            if (!m.isMine || m.deletedAt != null ||
+                (automatic && m.status != MsgStatus.RETRYING) ||
+                m.status !in listOf(MsgStatus.FAILED, MsgStatus.CANCELED, MsgStatus.RETRYING, MsgStatus.SEND_INTERRUPTED)
+            ) {
                 return@withTransaction null
             }
             val convo = db.conversations().byId(m.convoId) ?: return@withTransaction null
@@ -2109,14 +2250,14 @@ class Repo private constructor(private val context: Context) {
             val original = m.address.split("|").filter { it.isNotBlank() }.ifEmpty { sendTargets(convo, m.subId) }
             val attempts = db.dispatches().forMessage(m.id)
             val prior = parseStatuses(m.recipientStatuses)
-            if (attempts.any { dispatchStatus(it) == MsgStatus.SEND_UNCONFIRMED }) return@withTransaction null
+            val states = dispatchStates(attempts, m.dispatchToken)
+            if (states.containsValue(MsgStatus.SEND_UNCONFIRMED)) return@withTransaction null
             val broadcast = original.size > 1 && if (attempts.isEmpty()) {
                 (m.dispatchMode.takeIf { it >= 0 } ?: convo.groupMode) == GroupMode.BROADCAST
             } else attempts.all { it.target.isNotEmpty() }
             val unsuccessful = if (broadcast && attempts.isNotEmpty()) {
-                val failed = attempts.filter {
-                    dispatchStatus(it) == MsgStatus.FAILED
-                }.map { PhoneUtils.normalize(it.target) }.toSet()
+                val failed = states.filterValues { it == MsgStatus.FAILED }
+                    .keys.map(PhoneUtils::normalize).toSet()
                 original.filter { itNormalized -> PhoneUtils.normalize(itNormalized) in failed }
             } else if (broadcast && m.status !in listOf(MsgStatus.CANCELED, MsgStatus.SEND_INTERRUPTED)) {
                 // Legacy fan-out can contain a truncated key. Accept it only
@@ -2155,9 +2296,21 @@ class Repo private constructor(private val context: Context) {
     ): Long? = withContext(Dispatchers.IO) {
         val id = NotesChat.save(context, db, convoId, text, attachments) ?: return@withContext null
         if (text.isNotBlank()) extractElements(id, text)
-        refreshConversation(convoId)
-        ChangeBus.ping()
+        refreshAndPing(convoId)
         id
+    }
+
+    private suspend fun saveForwardNote(
+        convoId: Long, text: String, attachments: List<Triple<String, String, String>>,
+        evidence: ForwardWriteEvidence,
+    ): Long? {
+        val id = NotesChat.save(context, db, convoId, text, attachments, forwardEvidence = evidence)
+            ?: return null
+        scope.launch {
+            if (text.isNotBlank()) extractElements(id, text)
+            refreshAndPing(convoId)
+        }
+        return id
     }
 
     suspend fun scheduleMessage(

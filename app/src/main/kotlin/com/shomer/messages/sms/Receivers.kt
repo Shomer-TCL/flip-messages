@@ -12,6 +12,8 @@ import android.provider.Telephony
 import com.klinker.android.send_message.MmsReceivedReceiver
 import com.shomer.messages.data.Repo
 import com.shomer.messages.notify.NotificationHelper
+import com.shomer.messages.util.AutoRetry
+import com.shomer.messages.util.UserStorage
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -19,8 +21,7 @@ import java.io.File
 
 class SmsDeliverReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val um0 = context.getSystemService(android.os.UserManager::class.java)
-        if (um0 != null && !um0.isUserUnlocked) return
+        if (!UserStorage.isUnlocked(context)) return
         if (intent.action != Telephony.Sms.Intents.SMS_DELIVER_ACTION) return
         // Reports without an app-issued part/attempt callback lack enough
         // identity to update a message safely. Do not ingest them as texts.
@@ -112,8 +113,7 @@ private fun respName(code: Int): String = when (code) {
 
 class MmsSentReceiverImpl : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val manager = context.getSystemService(android.os.UserManager::class.java)
-        if (manager != null && !manager.isUserUnlocked) return
+        if (!UserStorage.isUnlocked(context)) return
         val messageId = intent.getLongExtra(Sender.EXTRA_MESSAGE_ID, -1)
         val token = intent.getStringExtra(Sender.EXTRA_ATTEMPT) ?: return
         val target = intent.getStringExtra(Sender.EXTRA_RECIPIENT) ?: return
@@ -257,6 +257,9 @@ class BootReceiver : BroadcastReceiver() {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED ||
             intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
         ) {
+            if (!UserStorage.isUnlocked(context)) return
+            (context.applicationContext as? com.shomer.messages.App)?.startUnlocked()
+            AutoRetry.sweep(context)
             Repo.get(context).rescheduleAllAlarms()
             com.shomer.messages.util.Reminders.rescheduleAll(context)
             // some phones silently drop the default-SMS role across reboots;
@@ -279,8 +282,10 @@ class HeadlessSmsSendService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val um0 = getSystemService(android.os.UserManager::class.java)
-        if (um0 != null && !um0.isUserUnlocked) return START_NOT_STICKY
+        if (!UserStorage.isUnlocked(this)) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         if (intent?.action == "android.intent.action.RESPOND_VIA_MESSAGE") {
             val text = intent.getStringExtra(Intent.EXTRA_TEXT)
             val recipients = intent.data?.schemeSpecificPart?.split(";", ",")
