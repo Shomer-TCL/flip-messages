@@ -9,7 +9,7 @@ internal object MmsDownloadPolicy {
         fun carrierMatch(other: Source) = sim >= 0 && sim == other.sim && location.isNotBlank() &&
             location == other.location && transaction == other.transaction
     }
-    data class State(val count: Int, val token: String?, val until: Long)
+    data class State(val count: Int, val token: String?, val until: Long, val manual: Boolean = false)
     enum class Decision { START, ACTIVE, SHOW_STUB }
     fun decision(s: State?, now: Long, automatic: Boolean): Decision = when {
         s?.token != null && s.until > now -> Decision.ACTIVE
@@ -26,6 +26,9 @@ internal object MmsDownloadPolicy {
     }
 
     fun claim(s: State?, now: Long, token: String, automatic: Boolean) =
-        State((s?.count ?: 0) + if (automatic) 1 else 0, token, now + TIMEOUT)
+        State((s?.count ?: 0) + if (automatic) 1 else 0, token, now + TIMEOUT, manual = !automatic)
+    fun matchesManualResult(state: State?, token: String): Boolean =
+        state != null && state.token == token && state.manual
+
     fun fail(s: State, now: Long) = State(s.count, null, now + BACKOFF)
 }

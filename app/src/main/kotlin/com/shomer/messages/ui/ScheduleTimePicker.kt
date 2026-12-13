@@ -31,8 +31,10 @@ object ScheduleTimePicker {
         activity: Activity,
         title: Int = R.string.schedule_send,
         confirm: Int = R.string.schedule_confirm,
+        onCancelled: (() -> Unit)? = null,
         onPicked: (Long) -> Unit
     ) {
+        var advanced = false
         DsmsFrameworkAlertBuilder(activity)
             .setCustomTitle(Dialogs.title(activity, activity.getString(title)))
             .setItems(
@@ -43,12 +45,16 @@ object ScheduleTimePicker {
             ) { _, which ->
                 val zone = TimeZone.getDefault()
                 val wall = ScheduleWallTime.seed(System.currentTimeMillis(), zone, todayOnly = which == 0)
+                advanced = true
                 when (which) {
-                    0 -> timeDialog(activity, wall, zone, title, confirm, onPicked)
-                    1 -> dateDialog(activity, wall) { timeDialog(activity, wall, zone, title, confirm, onPicked) }
+                    0 -> timeDialog(activity, wall, zone, title, confirm, onCancelled, onPicked)
+                    1 -> dateDialog(activity, wall, onCancelled) {
+                        timeDialog(activity, wall, zone, title, confirm, onCancelled, onPicked)
+                    }
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
+            .setOnDismissListener { if (!advanced) onCancelled?.invoke() }
             .show()
     }
 
@@ -104,6 +110,8 @@ object ScheduleTimePicker {
         rows: List<Pair<View, () -> Unit>>,
         summary: (() -> String)?,
         positiveLabel: Int,
+        onCancelled: (() -> Unit)?,
+        exactTimingSettings: Boolean = false,
         onPositive: () -> Boolean
     ): () -> Unit {
         val dp = { v: Int -> (v * activity.resources.displayMetrics.density).toInt() }
@@ -127,21 +135,38 @@ object ScheduleTimePicker {
         val refreshSummary: () -> Unit = { summaryView?.text = summary?.invoke().orEmpty() }
         refreshSummary()
         val scroll = ScrollView(activity).apply { addView(column) }
-        val dialog = DsmsFrameworkAlertBuilder(activity)
+        var advanced = false
+        val builder = DsmsFrameworkAlertBuilder(activity)
             .setCustomTitle(Dialogs.title(activity, activity.getString(title)))
             .setView(scroll)
             .setPositiveButton(positiveLabel, null)
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .setOnDismissListener { if (!advanced) onCancelled?.invoke() }
+        if (exactTimingSettings) builder.setNeutralButton(R.string.sched_exact_settings, null)
+        val dialog = builder.show()
         dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
-            if (onPositive()) dialog.dismiss() else refreshSummary()
+            if (onPositive()) {
+                advanced = true
+                dialog.dismiss()
+            } else refreshSummary()
+        }
+        if (exactTimingSettings) {
+            dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
+                if (!com.shomer.messages.util.AlarmTiming.openSettings(activity)) {
+                    DsmsToast.makeText(activity, R.string.sched_exact_settings_unavailable,
+                        android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+            dialog.window?.decorView?.viewTreeObserver?.addOnWindowFocusChangeListener { focused ->
+                if (focused) refreshSummary()
+            }
         }
         return refreshSummary
     }
 
     private fun timeDialog(
         activity: Activity, wall: ScheduleWallTime, zone: TimeZone, title: Int,
-        confirm: Int, onPicked: (Long) -> Unit
+        confirm: Int, onCancelled: (() -> Unit)?, onPicked: (Long) -> Unit
     ) {
         val utc = TimeZone.getTimeZone("UTC")
         val is24 = DateFormat.is24HourFormat(activity)
@@ -184,7 +209,7 @@ object ScheduleTimePicker {
             val picked = candidates.firstOrNull { it > System.currentTimeMillis() }
             selectedInstant = picked
             skipped = candidates.isEmpty()
-            when {
+            val preview = when {
                 skipped -> "$local\n${activity.getString(R.string.sched_dst_skipped)}"
                 picked == null -> "$local\n${activity.getString(R.string.schedule_in_past)}"
                 candidates.size > 1 -> {
@@ -193,9 +218,12 @@ object ScheduleTimePicker {
                 }
                 else -> local
             }
+            if (com.shomer.messages.util.AlarmTiming.isExactAvailable(activity)) preview
+            else "$preview\n${activity.getString(R.string.sched_inexact_warning)}"
         }
 
-        summaryRefresh = buildDialog(activity, title, rows, summaryFn, confirm) {
+        summaryRefresh = buildDialog(activity, title, rows, summaryFn, confirm, onCancelled,
+            exactTimingSettings = !com.shomer.messages.util.AlarmTiming.isExactAvailable(activity)) {
             // Do not silently jump to the second DST occurrence if the previewed
             // first occurrence passed while the dialog was still open.
             val picked = selectedInstant
@@ -211,7 +239,7 @@ object ScheduleTimePicker {
         }
     }
 
-    private fun dateDialog(activity: Activity, wall: ScheduleWallTime, then: () -> Unit) {
+    private fun dateDialog(activity: Activity, wall: ScheduleWallTime, onCancelled: (() -> Unit)?, then: () -> Unit) {
         val utc = TimeZone.getTimeZone("UTC")
         val fmtDate = DateFormat.getLongDateFormat(activity).apply { timeZone = utc }
         val fmtMonth = java.text.SimpleDateFormat("MMM", Locale.getDefault()).apply { timeZone = utc }
@@ -238,7 +266,7 @@ object ScheduleTimePicker {
             refreshAll = refreshAll)
 
         summaryRefresh = buildDialog(activity, R.string.sched_change_date, rows,
-            { fmtDate.format(Date(wall.localFieldsAsUtc)) }, R.string.next) {
+            { fmtDate.format(Date(wall.localFieldsAsUtc)) }, R.string.next, onCancelled) {
             then()
             true
         }

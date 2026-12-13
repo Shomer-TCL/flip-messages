@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
+import java.io.IOException
 
 /**
  * Everything a user saves out of D-SMS goes into ONE folder, "D-SMS", with a
@@ -49,13 +50,13 @@ object Saver {
     }
 
     /** A new file opened for writing in a D-SMS folder (backups, settings):
-     *  write to [out], then [publish]; [discard] removes it after a failure.
+     *  write and close [out], then [publish] for the actual filename; [discard] removes it after a failure.
      *  [label] is the real folder, e.g. "D-SMS/Backups". */
     class Target(
         val out: java.io.OutputStream,
         val label: String,
         val discard: () -> Unit,
-        val publish: () -> Unit
+        val publish: () -> String
     )
 
     /** Where [kind] files go right now, same order as [save]/[openNew]. */
@@ -75,15 +76,16 @@ object Saver {
 
     private fun fileTarget(folder: File, name: String, mime: String, label: String, app: Context): Target? {
         return try {
-            if (!folder.isDirectory && !folder.mkdirs()) return null
-            var f = File(folder, name)
-            var n = 1
-            while (f.exists()) {
-                f = File(folder, name.substringBeforeLast('.') + "_$n." + name.substringAfterLast('.')); n++
-            }
-            val dest = f
-            Target(dest.outputStream(), label, discard = { runCatching { dest.delete() } }, publish = {
-                android.media.MediaScannerConnection.scanFile(app, arrayOf(dest.absolutePath), arrayOf(mime), null)
+            val stage = AtomicPublicFile.open(folder)
+            Target(stage.out, label, discard = { runCatching { stage.discard() } }, publish = {
+                val dest = stage.publish(name)
+                // The file is already published. A media scan failure cannot
+                // undo it or turn this into a retry that duplicates the export.
+                runCatching {
+                    android.media.MediaScannerConnection.scanFile(app, arrayOf(dest.absolutePath),
+                        arrayOf(mime), null)
+                }
+                dest.name
             })
         } catch (_: Exception) { null }
     }
@@ -93,20 +95,34 @@ object Saver {
         val resolver = app.contentResolver
         return try {
             val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.DISPLAY_NAME, AtomicPublicFile.safeName(name))
                 put(MediaStore.Downloads.MIME_TYPE, mime)
                 put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$ROOT/$sub")
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val coll = if (volume != null) MediaStore.Downloads.getContentUri(volume)
-                else MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                else MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             val uri = resolver.insert(coll, values) ?: return null
             val out = try { resolver.openOutputStream(uri) } catch (_: Exception) { null }
             if (out == null) { runCatching { resolver.delete(uri, null, null) }; return null }
-            Target(out, label, discard = { runCatching { resolver.delete(uri, null, null) } }, publish = {
-                resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+            Target(out, label, discard = {
+                runCatching { out.close() }
+                runCatching { resolver.delete(uri, null, null) }
+            }, publish = {
+                // MediaStore can choose a different name when one already exists.
+                val actualName = resolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                    null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
+                    ?.takeIf { it.isNotBlank() } ?: throw IOException("export filename unavailable")
+                requirePublished(resolver.update(uri, ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }, null, null))
+                actualName
             })
         } catch (_: Exception) { null }
+    }
+
+    internal fun requirePublished(updated: Int) {
+        if (updated != 1) throw IOException("export could not be published")
     }
 
     /** Opens a new [kind] file in the D-SMS folder: SD card when that is on
@@ -242,57 +258,31 @@ object Saver {
             android.content.pm.PackageManager.PERMISSION_GRANTED
     }
 
-    /** Copy into [folder] with a free name (name_1.ext, name_2.ext …), scan it. */
-    private fun copyInto(context: Context, src: File, folder: File, fileName: String, mimeType: String): Boolean {
-        return try {
-            if (!folder.isDirectory && !folder.mkdirs()) return false
-            val clean = fileName.replace('/', '_').replace('\\', '_').ifBlank { "file" }
-            var dest = File(folder, clean)
-            var n = 1
-            while (dest.exists()) {
-                val stem = clean.substringBeforeLast('.', clean)
-                val ext = clean.substringAfterLast('.', "")
-                dest = File(folder, if (ext.isBlank()) "${stem}_$n" else "${stem}_$n.$ext")
-                n++
+    private fun copyToTarget(src: File, target: Target?): Boolean {
+        target ?: return false
+        var published = false
+        try {
+            target.out.use { out ->
+                src.inputStream().use { it.copyTo(out, 64 * 1024) }
             }
-            src.inputStream().use { i -> dest.outputStream().use { o -> i.copyTo(o, 64 * 1024) } }
-            android.media.MediaScannerConnection.scanFile(
-                context, arrayOf(dest.absolutePath), arrayOf(mimeType), null
-            )
-            true
-        } catch (_: Exception) { false }
-    }
-
-    /** Android 10+: write into Download/D-SMS/<type> on [volume] via MediaStore. */
-    private fun mediaStoreDownloads(
-        context: Context, src: File, fileName: String, mimeType: String, sub: String, volume: String?
-    ): Boolean {
-        if (Build.VERSION.SDK_INT < 29) return false
-        val resolver = context.contentResolver
-        var uri: android.net.Uri? = null
-        return try {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$ROOT/$sub")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val coll = if (volume != null) MediaStore.Downloads.getContentUri(volume)
-                else MediaStore.Downloads.EXTERNAL_CONTENT_URI
-            uri = resolver.insert(coll, values) ?: return false
-            val ok = resolver.openOutputStream(uri)?.use { out ->
-                src.inputStream().use { it.copyTo(out, 64 * 1024) }; true
-            } ?: false
-            if (!ok) { runCatching { resolver.delete(uri, null, null) }; return false }
-            resolver.update(uri, ContentValues().apply {
-                put(MediaStore.Downloads.IS_PENDING, 0)
-            }, null, null)
-            true
+            target.publish()
+            published = true
+            return true
         } catch (_: Exception) {
-            uri?.let { u -> runCatching { resolver.delete(u, null, null) } }
-            false
+            return false
+        } finally {
+            if (!published) target.discard()
         }
     }
+
+    /** Copy into [folder] with a free name, then scan the fully written file. */
+    private fun copyInto(context: Context, src: File, folder: File, fileName: String, mimeType: String): Boolean =
+        copyToTarget(src, fileTarget(folder, fileName, mimeType, label = "", app = context))
+
+    /** Android 10+: write to a pending row, then publish only after closing. */
+    private fun mediaStoreDownloads(
+        context: Context, src: File, fileName: String, mimeType: String, sub: String, volume: String?
+    ): Boolean = copyToTarget(src, mediaStoreTarget(context, fileName, mimeType, sub, volume, label = ""))
 
     /** Save [src] into its D-SMS type folder. Returns the folder for the
      *  toast, or null on failure. [kind] overrides the type from the mime. */

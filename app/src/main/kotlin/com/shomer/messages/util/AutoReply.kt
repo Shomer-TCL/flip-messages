@@ -158,11 +158,7 @@ object AutoReply {
         val nowMin = c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE)
         val today = c.get(Calendar.DAY_OF_WEEK) - 1  // Calendar.SUNDAY == 1 -> 0
         return parseSchedules(p).filter { sch ->
-            val dayOk = sch.days == null || today in sch.days
-            val inWindow = if (sch.startMin <= sch.endMin)
-                nowMin in sch.startMin..sch.endMin
-            else nowMin >= sch.startMin || nowMin <= sch.endMin
-            dayOk && inWindow
+            AutoReplyWindow.isActive(sch.startMin, sch.endMin, sch.days, today, nowMin)
         }.map { it.message }
     }
 

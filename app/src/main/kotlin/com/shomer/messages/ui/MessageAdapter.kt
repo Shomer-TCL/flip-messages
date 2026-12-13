@@ -96,6 +96,7 @@ class MessageAdapter(
     override fun onViewRecycled(holder: VH) {
         holder.cancelPress?.invoke()
         holder.cancelPress = null
+        holder.b.attachLabel.setTag(R.id.dsms_vcard_part, null)
         super.onViewRecycled(holder)
     }
 
@@ -136,6 +137,7 @@ class MessageAdapter(
     override fun onBindViewHolder(holder: VH, position: Int) {
         holder.cancelPress?.invoke()
         holder.cancelPress = null
+        holder.b.attachLabel.setTag(R.id.dsms_vcard_part, null)
         holder.itemView.onFocusChangeListener = null
         holder.itemView.isFocusable = !rows[position].isSystemLine
         holder.itemView.isClickable = !rows[position].isSystemLine
@@ -482,11 +484,6 @@ class MessageAdapter(
                 holder.b.attachLabel,
                 android.content.res.ColorStateList.valueOf(bodyColor)
             )
-            // a contact card is read in the background; remember
-            // which part this row shows so a late result can't land on a
-            // recycled row
-            holder.b.attachLabel.setTag(R.id.dsms_vcard_part,
-                if (!multiNonVisual && other != null && other.isVCard()) other.id else null)
             holder.b.attachLabel.text = when {
                 // several non-visual parts collapse to a count; the tap opens
                 // the chooser so each one is still reachable
@@ -886,84 +883,96 @@ private fun onColor(fill: Int): Int =
     if (androidx.core.graphics.ColorUtils.calculateLuminance(fill) < 0.5) Color.WHITE
     else 0xDE000000.toInt()
 
-/** contact cards used to be read from disk and their photo decoded
- *  on the main thread every time the bubble came on screen (stutter). Now
- *  the card is read once on a background thread and kept per part id; the
- *  row shows the file name for that first moment. */
+/** Compute a content identity on the worker before taking anything from the cache.
+ * A restored database can reuse both ids and file paths. Only exact bytes match,
+ * and the completion is accepted only by the individual bind that requested it. */
 private object VCardCache {
-    private val cache = android.util.LruCache<Long, CharSequence>(24)
-    private val pending = HashSet<Long>()
-    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private data class Key(val digest: String, val displayName: String, val densityDpi: Int)
+    private val cache = android.util.LruCache<Key, CharSequence>(24)
+    private val worker = java.util.concurrent.ThreadPoolExecutor(
+        1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+        java.util.concurrent.ArrayBlockingQueue<Runnable>(32),
+        java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy()
+    )
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
     fun summary(ctx: android.content.Context, part: PartEntity, label: android.widget.TextView): CharSequence {
-        cache.get(part.id)?.let { return it }
-        if (pending.add(part.id)) {
-            val app = ctx.applicationContext
-            worker.execute {
-                val built = try { vcardSummary(app, part) } catch (_: Throwable) { part.fileName }
-                main.post {
-                    pending.remove(part.id)
-                    cache.put(part.id, built)
-                    // only if the row still shows this card
-                    if (label.getTag(R.id.dsms_vcard_part) == part.id) label.text = built
-                }
+        val token = Any()
+        label.setTag(R.id.dsms_vcard_part, token)
+        val view = java.lang.ref.WeakReference(label)
+        val app = ctx.applicationContext
+        worker.execute {
+            if (view.get() == null) return@execute
+            val built = try {
+                val eligible = ComposeAttachments.ownedPart(app, part.filePath)
+                val bytes = eligible?.inputStream()?.use(VCardPreviewPolicy::readBounded)
+                    ?: return@execute
+                val key = Key(android.util.Base64.encodeToString(VCardPreviewPolicy.digest(bytes),
+                    android.util.Base64.NO_WRAP), part.fileName, app.resources.displayMetrics.densityDpi)
+                cache.get(key) ?: vcardSummary(app, bytes, part.fileName).also { cache.put(key, it) }
+            } catch (_: Exception) {
+                return@execute // filename is already shown
             }
-        } else {
-            // a second row for the same part: refresh it too when ready
-            worker.execute {
-                main.post {
-                    cache.get(part.id)?.let { if (label.getTag(R.id.dsms_vcard_part) == part.id) label.text = it }
-                }
+            main.post {
+                val live = view.get() ?: return@post
+                if (live.getTag(R.id.dsms_vcard_part) === token) live.text = built
             }
         }
         return part.fileName
     }
 }
 
-/** name / numbers / emails pulled from a tiny .vcf for the in-bubble card —
- *  lines prefixed with small line icons (no emoji). Background thread only. */
-private fun vcardSummary(ctx: android.content.Context, part: PartEntity): CharSequence {
+/** Extract only vCard display fields and a bounded thumbnail; no remote picture lookup. */
+private fun vcardSummary(ctx: android.content.Context, bytes: ByteArray, fileName: String): CharSequence {
     return try {
-        val raw = java.io.File(part.filePath).readText().take(120000)
-        // unfold per RFC 6350: continuation lines start with a space/tab
-        val text = raw.replace("\r\n", "\n").replace("\n ", "").replace("\n\t", "")
-        val name = text.lineSequence()
-            .firstOrNull { it.startsWith("FN", ignoreCase = true) }
-            ?.substringAfter(':')?.trim()
-        // every number and email on its own line (user request; was 2/1)
-        val tels = text.lineSequence()
-            .filter { it.startsWith("TEL", ignoreCase = true) }
-            .mapNotNull { it.substringAfter(':').trim().takeIf { t -> t.isNotBlank() } }
-            .take(8).toList()
-        val emails = text.lineSequence()
-            .filter { it.startsWith("EMAIL", ignoreCase = true) }
-            .mapNotNull { it.substringAfter(':').trim().takeIf { e -> e.isNotBlank() } }
-            .take(8).toList()
+        val text = bytes.toString(Charsets.UTF_8).replace("\r\n", "\n")
+            .replace("\n ", "").replace("\n\t", "")
+        fun values(key: String, cap: Int): List<String> = text.lineSequence()
+            .filter { VCardPreviewPolicy.property(it).equals(key, ignoreCase = true) }
+            .map { VCardPreviewPolicy.propertyValue(it).take(240) }
+            .filter { it.isNotBlank() }.take(cap).toList()
+        val name = values("FN", 1).firstOrNull()
+        val tels = values("TEL", 8)
+        val emails = values("EMAIL", 8)
         val sb = android.text.SpannableStringBuilder()
         // contact photo, when the card carries one (base64-embedded)
         try {
             val photoLine = text.lineSequence().firstOrNull {
-                it.startsWith("PHOTO", ignoreCase = true) &&
-                    (it.contains("ENCODING=B", true) || it.contains("BASE64", true) ||
-                     it.contains(";base64,", true))
+                VCardPreviewPolicy.property(it).equals("PHOTO", ignoreCase = true) &&
+                    (it.contains("ENCODING=B", true) || it.contains(";base64,", true))
             }
-            val b64 = photoLine?.substringAfter(':')?.substringAfter("base64,")?.trim()
+            val b64 = photoLine?.let(VCardPreviewPolicy::propertyValue)
+                ?.let { data -> data.substringAfter("base64,", data) }
             if (!b64.isNullOrBlank()) {
-                val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-                val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                if (bmp != null) {
-                    val size = (48 * ctx.resources.displayMetrics.density).toInt()
-                    val scaled = android.graphics.Bitmap.createScaledBitmap(bmp, size, size, true)
-                    val at = sb.length
-                    sb.append("\u2000")
-                    sb.setSpan(android.text.style.ImageSpan(ctx, scaled),
-                        at, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    sb.append('\n')
+                val image = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                val size = (48 * ctx.resources.displayMetrics.density).toInt().coerceIn(1, 192)
+                if (image.size <= VCardPreviewPolicy.MAX_EMBEDDED_IMAGE_BYTES) {
+                    val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeByteArray(image, 0, image.size, opts)
+                    val sample = VCardPreviewPolicy.imageSample(opts.outWidth, opts.outHeight, size)
+                    if (sample != null) {
+                        opts.inJustDecodeBounds = false
+                        opts.inSampleSize = sample
+                        val bmp = android.graphics.BitmapFactory.decodeByteArray(image, 0, image.size, opts)
+                        if (bmp != null) {
+                            // Bound the actual returned dimensions too (some codecs
+                            // can round the requested downsample differently).
+                            if (bmp.width > size * 4 || bmp.height > size * 4) bmp.recycle()
+                            else {
+                                val scaled = android.graphics.Bitmap.createScaledBitmap(bmp, size, size, true)
+                                if (scaled !== bmp) bmp.recycle()
+                                val at = sb.length
+                                sb.append("\u2000")
+                                sb.setSpan(android.text.style.ImageSpan(ctx, scaled),
+                                    at, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                                sb.append('\n')
+                            }
+                        }
+                    }
                 }
             }
-        } catch (_: Exception) { /* photo is decoration; the card still renders */ }
-        sb.append(name ?: part.fileName)
+        } catch (_: Exception) { /* a broken photo does not hide the card text */ }
+        sb.append(name ?: fileName)
         fun iconLine(iconRes: Int, value: String) {
             sb.append('\n')
             val at = sb.length
@@ -980,7 +989,7 @@ private fun vcardSummary(ctx: android.content.Context, part: PartEntity): CharSe
         tels.forEach { iconLine(com.shomer.messages.R.drawable.ic_phone_line, it) }
         emails.forEach { iconLine(com.shomer.messages.R.drawable.ic_mail_line, it) }
         sb
-    } catch (_: Exception) { part.fileName }
+    } catch (_: Exception) { fileName }
 }
 
 /** Rounded rectangle with a small tail on the outer SIDE, near the top —

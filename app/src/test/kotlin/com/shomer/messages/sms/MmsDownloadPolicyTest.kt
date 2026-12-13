@@ -32,4 +32,15 @@ class MmsDownloadPolicyTest {
         assertEquals(MmsDownloadPolicy.Decision.ACTIVE, MmsDownloadPolicy.decision(pending, pending.until - 1, false))
         assertEquals(MmsDownloadPolicy.Decision.START, MmsDownloadPolicy.decision(pending, pending.until, true))
     }
+    @Test fun onlyExactManualCompletionSilencesAndAutomaticRetryClearsManualFlag() {
+        val manual = MmsDownloadPolicy.claim(null, 100L, "picked", automatic = false)
+        val auto = MmsDownloadPolicy.claim(null, 100L, "background", automatic = true)
+        assertTrue(MmsDownloadPolicy.matchesManualResult(manual, "picked"))
+        assertFalse(MmsDownloadPolicy.matchesManualResult(manual, "background"))
+        assertFalse(MmsDownloadPolicy.matchesManualResult(auto, "background"))
+        assertFalse(MmsDownloadPolicy.matchesManualResult(null, "picked"))
+        val failed = MmsDownloadPolicy.fail(manual, 101L)
+        assertFalse(MmsDownloadPolicy.matchesManualResult(failed, "picked"))
+        assertFalse(MmsDownloadPolicy.claim(failed, failed.until, "retry", true).manual)
+    }
 }

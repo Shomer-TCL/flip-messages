@@ -10,4 +10,6 @@
     <string name="forward_result_queue_unknown">Queue result unknown. Check the destination chat before sending again.</string>
     <string name="forward_result_retry">Retry not queued</string>
     <string name="forward_batch_limit">Too many forwards in one batch. Select fewer messages or chats.</string>
+    <string name="forward_destination_unavailable">Unavailable destination</string>
+    <string name="forward_ledger_unavailable">Could not open saved forwarding results. Check the destination chats before forwarding again.</string>
 </resources>

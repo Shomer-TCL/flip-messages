@@ -93,6 +93,10 @@ object BackupHelper {
         val res = when {
             t is MissingMessageAttachment -> com.shomer.messages.R.string.backup_missing_attachment
             t is DraftBackup.Incomplete -> com.shomer.messages.R.string.backup_missing_draft_attachment
+            t is com.shomer.messages.util.SettingsArchivePolicy.Invalid ->
+                com.shomer.messages.R.string.restore_settings_invalid
+            t is com.shomer.messages.util.SettingsBackup.SaveFailed ->
+                com.shomer.messages.R.string.restore_settings_write_failed
             t is RestoreTooLarge -> com.shomer.messages.R.string.restore_archive_too_large
             t is OutOfMemoryError -> com.shomer.messages.R.string.err_out_of_memory
             msg.contains("ENOSPC") || msg.contains("No space", true) ->
@@ -122,9 +126,9 @@ object BackupHelper {
                 com.shomer.messages.ui.Saver.Kind.SETTINGS)
                 ?: throw java.io.IOException("no folder")
             nd.out.use { com.shomer.messages.util.SettingsBackup.write(context, it) }
-            nd.publish()
+            val savedName = nd.publish()
             Outcome(true, context.getString(
-                com.shomer.messages.R.string.settings_saved_to, "${nd.label}/$name"))
+                com.shomer.messages.R.string.settings_saved_to, "${nd.label}/$savedName"))
         } catch (e: Exception) {
             nd?.discard?.invoke()
             Outcome(false, reasonFor(context, e, reading = false))
@@ -200,9 +204,9 @@ object BackupHelper {
                 com.shomer.messages.ui.Saver.Kind.BACKUPS)
                 ?: throw java.io.IOException("no folder")
             nd.out.use { exportToStream(context, it, content, progress) }
-            nd.publish()
+            val savedName = nd.publish()
             Outcome(true, context.getString(
-                com.shomer.messages.R.string.backup_saved_to, "${nd.label}/$name"))
+                com.shomer.messages.R.string.backup_saved_to, "${nd.label}/$savedName"))
         } catch (e: Cancelled) {
             // Cancel: the half-written zip is removed
             nd?.discard?.invoke()
@@ -599,6 +603,8 @@ object BackupHelper {
         var notRestored = 0
         var pausedSchedules = 0
         var settings: com.shomer.messages.util.SettingsBackup.Parsed? = null
+        var settingsPresent = false
+        val flagged = ArrayList<RestoreFlag>()
         var content = Content.ALL
         return try {
             progress.report(-1, null)
@@ -803,7 +809,8 @@ object BackupHelper {
                             }
                             r.endObject()
                         } else if (name == com.shomer.messages.util.SettingsBackup.ZIP_ENTRY) {
-                            // small file; a bad one must not stop the message restore
+                            // Small file; a bad one must not stop message restore.
+                            settingsPresent = true
                             settings = try {
                                 com.shomer.messages.util.SettingsBackup.read(expanded)
                             } catch (e: RestoreTooLarge) { throw e }
@@ -971,17 +978,23 @@ object BackupHelper {
             }
             archiveSmsIds.clear()
             val smsInventory = RestoreSmsInventory(expectedSms)
-            forEachNativeSms(expectedSms.keys) { smsInventory.addNative(it.key, it.flags) }
+            val singletonNativeSms = HashMap<RestoreSmsKey, Long>()
+            forEachNativeSms(expectedSms.keys) {
+                smsInventory.addNative(it.key, it.flags)
+                if (expectedSms[it.key]?.sum() == 1) {
+                    singletonNativeSms[it.key] = if (it.key in singletonNativeSms) -1L else it.id
+                }
+            }
             expectedSms.clear()
             // Date and direction only narrow the candidates. Unreadable or
             // incomplete phone rows never count as copies of a backup message.
             val mmsSlots = messages.asSequence().map { it.entity }.filter {
                 it.isMms && it.deletedAt == null && !RestoreSchedulePolicy.keepsLocal(it.status, it.scheduledAt)
-            }.map { MmsRestoreMatcher.Slot(it.date / 1000, it.isMine) }.toSet()
+            }.map { MmsRestoreMatcher.Slot(it.date / 1000, it.isMine) }.groupingBy { it }.eachCount()
             // Guessed/learned numbers remain compatible with the legacy writer,
             // but are never enough evidence to erase a recipient from a match.
             val verifiedOwn = if (mmsSlots.isEmpty()) emptySet() else repo.verifiedOwnNumbersForRestore()
-            val existingMms = NativeMmsRestoreIndex(context, verifiedOwn, mmsSlots) { if (cancelled()) throw Cancelled() }
+            val existingMms = NativeMmsRestoreIndex(context, verifiedOwn, mmsSlots.keys) { if (cancelled()) throw Cancelled() }
             val seenArchiveMms = HashSet<Long>()
 
             val threadIdCache = HashMap<String, Long>()
@@ -1022,21 +1035,28 @@ object BackupHelper {
             var tPhase1 = tStart
             // app-only knowledge to re-apply after the re-import, keyed by the
             // system row id each message was written to
-            data class RFlag(
-                val sysId: Long, val isMms: Boolean, val locked: Boolean,
-                val status: Int, val rStatuses: String, val dDebug: String
-            )
-            val flagged = ArrayList<RFlag>()
-            fun needsTracking(e: MessageEntity): Boolean =
-                e.locked || e.recipientStatuses.isNotBlank() || e.deliveryDebug.isNotBlank() ||
-                    e.status == MsgStatus.DELIVERED || e.status == MsgStatus.READ_BY_RECIPIENT ||
-                    e.status == MsgStatus.FAILED
+            fun track(
+                id: Long, isMms: Boolean, mine: Boolean, flags: RestoreMetadataPolicy.Archived,
+                newInsert: Boolean, lockAllowed: Boolean, smsKey: RestoreSmsKey? = null,
+                expectedFingerprint: String? = null
+            ) {
+                if (!flags.useful) return
+                val native = ProviderMessageIdentity.read(context, isMms, id) ?: return
+                if (!native.canDelete || native.isIncoming == mine ||
+                    (expectedFingerprint != null && expectedFingerprint != native.fingerprint)) return
+                if (smsKey != null && (native.cells["date"]?.toLongOrNull() != smsKey.date ||
+                        native.cells["address"].orEmpty().trim() != smsKey.address ||
+                        native.cells["body"].orEmpty() != smsKey.body)) return
+                flagged.add(RestoreFlag(id, isMms, native.fingerprint, flags, lockAllowed, newInsert))
+            }
+            fun archived(e: MessageEntity) =
+                RestoreMetadataPolicy.Archived(e.locked, e.status, e.recipientStatuses, e.deliveryDebug)
             val scheduledLater = ArrayList<RMsg>()
             val total = messages.size.coerceAtLeast(1)
             var done = 0
             data class PendingSms(
                 val key: RestoreSmsKey, val flags: RestoreReadFlags,
-                val values: android.content.ContentValues, val appFlags: RFlag?
+                val values: android.content.ContentValues
             )
             val smsBatch = ArrayList<PendingSms>(512)
             fun flushSmsBatch() {
@@ -1072,20 +1092,18 @@ object BackupHelper {
                 for ((i, pending) in smsBatch.withIndex()) {
                     requireDefaultSmsRole()
                     val row = linked[i] ?: newRows[pending.key]?.let { if (it.isEmpty()) null else it.removeAt(0) }
-                    val id = if (row != null) {
+                    if (row != null) {
                         if (row.flags != pending.flags) {
                             // A vendor provider discarded one of the requested flags.
                             // Do not overwrite provider flags that may have changed
                             // concurrently (or insert this message a second time).
                             notRestored++
                         }
-                        row.id
                     } else {
                         resolver.insert(Telephony.Sms.CONTENT_URI, pending.values)?.lastPathSegment?.toLongOrNull()
                             ?: throw RestoreStoreUnavailable()
                     }
                     insertedSms++
-                    pending.appFlags?.let { flagged.add(it.copy(sysId = id)) }
                 }
                 smsBatch.clear()
             }
@@ -1136,14 +1154,30 @@ object BackupHelper {
                         if (targets.isEmpty()) { notRestored++; continue }
                         for ((i, t) in targets.withIndex()) {
                             val dupKey = RestoreSmsKey(e.date, t.trim(), e.body, e.isMine)
-                            if (smsInventory.take(dupKey, m.flags)) continue
-                            val appFlags = when {
-                                i == 0 && needsTracking(e) -> RFlag(
-                                    0L, false, e.locked, e.status, e.recipientStatuses, e.deliveryDebug)
-                                e.locked -> RFlag(0L, false, true, 0, "", "")
-                                else -> null
+                            val flags = if (i == 0) archived(e)
+                                else RestoreMetadataPolicy.Archived(e.locked, 0, "", "")
+                            if (smsInventory.take(dupKey, m.flags)) {
+                                val exact = singletonNativeSms[dupKey] ?: -1L
+                                if (exact > 0 && flags.useful) {
+                                    val freshAppRow = repo.db.messages().byTelephonyId(exact, false) == null
+                                    track(exact, false, e.isMine, flags, newInsert = false,
+                                        lockAllowed = freshAppRow, smsKey = dupKey)
+                                }
+                                continue
                             }
-                            smsBatch.add(PendingSms(dupKey, m.flags, smsValues(t, e, m.flags), appFlags))
+                            val values = smsValues(t, e, m.flags)
+                            if (!flags.useful) {
+                                smsBatch.add(PendingSms(dupKey, m.flags, values))
+                            } else {
+                                // bulkInsert returns a count, not exact IDs. Do not attach
+                                // different metadata to otherwise indistinguishable copies.
+                                requireDefaultSmsRole()
+                                val id = resolver.insert(Telephony.Sms.CONTENT_URI, values)
+                                    ?.lastPathSegment?.toLongOrNull() ?: throw RestoreStoreUnavailable()
+                                insertedSms++
+                                track(id, false, e.isMine, flags, newInsert = true,
+                                    lockAllowed = true, smsKey = dupKey)
+                            }
                         }
                     } else {
                         if (!seenArchiveMms.add(m.oldId)) continue
@@ -1162,7 +1196,18 @@ object BackupHelper {
                                 if (binary.none { it == null }) {
                                     val body = e.body.takeUnless { it == placeholderBody }.orEmpty()
                                     val candidate = MmsRestoreMatcher.content(people, body, binary.filterNotNull())
-                                    if (candidate != null && existingMms.take(slot, candidate) != null) continue
+                                    val matched = candidate?.let { existingMms.takeMatch(slot, it) }
+                                    if (matched != null) {
+                                        val flags = archived(e)
+                                        if (matched.unique && matched.fingerprint != null &&
+                                            mmsSlots[slot] == 1 && flags.useful) {
+                                            val freshAppRow = repo.db.messages().byTelephonyId(matched.id, true) == null
+                                            track(matched.id, true, e.isMine, flags,
+                                                newInsert = false, lockAllowed = freshAppRow,
+                                                expectedFingerprint = matched.fingerprint)
+                                        }
+                                        continue
+                                    }
                                 }
                             }
                         }
@@ -1174,12 +1219,12 @@ object BackupHelper {
                         }
                         currentFile = ""
                         if (sysId != null) insertedMms++ else notRestored++
-                        if (sysId != null && needsTracking(e)) flagged.add(RFlag(
-                            sysId, true, e.locked, e.status,
-                            e.recipientStatuses, e.deliveryDebug
-                        ))
+                        if (sysId != null) track(sysId, true, e.isMine, archived(e),
+                            newInsert = true, lockAllowed = true)
                     }
                 } catch (e: RestoreRoleLost) {
+                    throw e
+                } catch (e: RestoreStoreUnavailable) {
                     throw e
                 } catch (e: Cancelled) {
                     throw e
@@ -1190,19 +1235,10 @@ object BackupHelper {
                 }
                 if (smsBatch.size >= 500) flushSmsBatch()
             }
+            if (stoppedAt >= 0 || cancelled()) throw Cancelled()
             flushSmsBatch()
             requireDefaultSmsRole()
-            if (stoppedAt >= 0 || cancelled()) {
-                stopNotAllowed()
-                repo.syncSuspended = false
-                ownsSyncPause = false
-                if (insertedSms + insertedMms > 0) repo.importFromTelephony(onProgress = { })
-                ChangeBus.ping()
-                progress.report(100, null)
-                return Outcome(true, context.getString(
-                    com.shomer.messages.R.string.restore_cancelled_rows, insertedSms + insertedMms),
-                    cancelled = true)
-            }
+            if (cancelled()) throw Cancelled()
             // The existing rebuild is not interruptible from the progress UI.
             stopNotAllowed()
             reportWriting(total, total, force = true)
@@ -1222,7 +1258,7 @@ object BackupHelper {
                     .restoreMerge(context, restoredRegistry)
             }
             var lastStep = 0L
-            repo.importFromTelephony(onProgress = { }) { phase, n, m ->
+            val importResult = repo.importFromTelephony(onProgress = { }) { phase, n, m ->
                 val now = System.currentTimeMillis()
                 if (now - lastStep < 400 && n < m) return@importFromTelephony
                 lastStep = now
@@ -1244,34 +1280,10 @@ object BackupHelper {
             val finishing = context.getString(
                 com.shomer.messages.R.string.restore_finishing)
             progress.report(94, finishing)
-            var fDone = 0
-            // every write below used to be its own database
-            // transaction (one disk sync each); now they share ONE
+            applyRestoreFlags(repo, context, flagged)
             val privacyChanged = linkedSetOf<Long>()
             val pendingDrafts = ArrayList<Pair<Long, DraftBackup.Snapshot>>()
             repo.db.withTransaction {
-            for (f in flagged) {
-                fDone++
-                if (fDone % 200 == 0) progress.report(94 + fDone * 4 / flagged.size, finishing)
-                val row = repo.db.messages().byTelephonyId(f.sysId, f.isMms) ?: continue
-                if (f.locked) repo.db.messages().setLocked(row.id, true)
-                if (f.rStatuses.isNotBlank()) {
-                    repo.db.messages().setRecipientStatuses(row.id, f.rStatuses)
-                }
-                if (f.dDebug.isNotBlank() && row.deliveryDebug.isBlank()) {
-                    repo.db.messages().appendDeliveryDebug(row.id, f.dDebug)
-                }
-                // the re-import derives Sent from the system box; lift it back
-                // to the richer state the backup knew (Delivered / Read /
-                // Failed) — only upward from Sent, never stomping anything
-                // the re-import itself learned
-                if (row.isMine && row.status == MsgStatus.SENT && f.status in intArrayOf(
-                        MsgStatus.DELIVERED, MsgStatus.READ_BY_RECIPIENT, MsgStatus.FAILED
-                    )
-                ) {
-                    repo.db.messages().setStatus(row.id, f.status)
-                }
-            }
             for (m in scheduledLater) {
                 val addrs = m.entity.address.split("|").filter { it.isNotBlank() }
                     .ifEmpty { convoById[m.oldConvoId]?.entity?.addresses?.split("|")
@@ -1405,7 +1417,13 @@ object BackupHelper {
                 "\n" + context.getString(com.shomer.messages.R.string.restore_drafts_summary,
                     draftsRestored, existingDraftsKept, draftsNotRestored)
             } else ""
-            Outcome(true, summary + draftSummary, settingsApplied = applied)
+            val settingsSummary = if (settingsPresent && !applied) {
+                "\n" + context.getString(com.shomer.messages.R.string.restore_settings_skipped)
+            } else ""
+            val importSummary = if (importResult.complete) "" else "\n" +
+                context.getString(com.shomer.messages.R.string.restore_incomplete_import)
+            Outcome(importResult.complete, summary + draftSummary + settingsSummary + importSummary,
+                settingsApplied = applied)
         } catch (_: RestoreRoleLost) {
             restoreRoleRequired(context)
         } catch (_: RestoreStoreUnavailable) {
@@ -1413,8 +1431,14 @@ object BackupHelper {
         } catch (_: NativeMmsRestoreIndex.StoreUnavailable) {
             Outcome(false, context.getString(com.shomer.messages.R.string.restore_store_unavailable))
         } catch (_: Cancelled) {
-            Outcome(true, context.getString(com.shomer.messages.R.string.restore_cancelled_rows,
-                insertedSms + insertedMms), cancelled = true)
+            // Settling the rows already committed is not permission to flush the
+            // pending batch or apply any archive settings after the user cancels.
+            stopNotAllowed()
+            if (ownsSyncPause) {
+                repo.syncSuspended = false
+                ownsSyncPause = false
+            }
+            finishCancelledRestore(repo, context, insertedSms + insertedMms, flagged, progress)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1425,6 +1449,58 @@ object BackupHelper {
         } finally {
             if (ownsSyncPause) repo.syncSuspended = false
             tempDir?.let { runCatching { it.deleteRecursively() } }
+        }
+    }
+
+    private suspend fun finishCancelledRestore(
+        repo: Repo, context: Context, inserted: Int, entries: List<RestoreFlag>, progress: Progress
+    ): Outcome {
+        var complete = true
+        if (inserted > 0 || entries.isNotEmpty()) {
+            complete = try {
+                if (!canRestoreMessages(context)) false else {
+                    val result = repo.importFromTelephony(onProgress = { })
+                    applyRestoreFlags(repo, context, entries)
+                    result.complete
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            ChangeBus.ping()
+        }
+        progress.report(100, null)
+        val notice = context.getString(com.shomer.messages.R.string.restore_cancelled_rows, inserted)
+        val warning = if (complete) "" else "\n" +
+            context.getString(com.shomer.messages.R.string.restore_incomplete_import)
+        return Outcome(true, notice + warning, cancelled = true)
+    }
+
+    private data class RestoreFlag(
+        val id: Long, val isMms: Boolean, val fingerprint: String,
+        val source: RestoreMetadataPolicy.Archived, val lockAllowed: Boolean, val newlyInserted: Boolean
+    )
+
+    private suspend fun applyRestoreFlags(repo: Repo, context: Context, entries: List<RestoreFlag>) {
+        // A provider ID can be reused; direct queries occur outside the app transaction.
+        // Require a matching snapshot from both sides of the import before merging metadata.
+        for (batch in entries.chunked(200)) {
+            val verified = batch.filter { flag ->
+                ProviderMessageIdentity.read(context, flag.isMms, flag.id)?.fingerprint == flag.fingerprint
+            }
+            repo.db.withTransaction {
+                for (flag in verified) {
+                    val dao = repo.db.messages()
+                    val row = dao.byTelephonyId(flag.id, flag.isMms) ?: continue
+                    if (row.providerFingerprint != flag.fingerprint) continue
+                    val changes = RestoreMetadataPolicy.merge(row, flag.source, flag.lockAllowed, flag.newlyInserted)
+                    if (changes.lock) dao.setLocked(row.id, true)
+                    changes.status?.let { dao.setStatus(row.id, it) }
+                    changes.recipients?.let { dao.setRecipientStatuses(row.id, it) }
+                    changes.debug?.let { dao.setDeliveryDebug(row.id, it) }
+                }
+            }
         }
     }
 

@@ -243,7 +243,7 @@ class MmsPushReceiver : BroadcastReceiver() {
     private fun download(
         context: Context, sm: SmsManager, location: String,
         transactionId: String, source: MmsDownloadPolicy.Source, token: String
-    ) {
+    ): Boolean {
         val fileName = "download.$token.dat"
         val downloadFile = File(context.cacheDir, fileName)
         val contentUri = Uri.Builder()
@@ -287,13 +287,14 @@ class MmsPushReceiver : BroadcastReceiver() {
             pi.cancel()
             downloadFile.delete()
             failed(context, source, token)
-            return
+            return false
         }
         Handler(Looper.getMainLooper()).postDelayed({
             Repo.get(context).scope.launch {
                 if (failed(context, source, token, timeout = true)) downloadFile.delete()
             }
         }, MmsDownloadPolicy.TIMEOUT)
+        return true
     }
 
     /** An app-created immutable carrier PendingIntent is the only entry to this receiver. */
@@ -324,7 +325,7 @@ class MmsPushReceiver : BroadcastReceiver() {
                     val exact = notification(app, id)?.takeIf {
                         it.sim == subId && it.location == location && it.transaction == transaction
                     } ?: return@launch
-                    if (!beginCompletion(app, exact, token)) return@launch
+                    val attempt = beginCompletion(app, exact, token) ?: return@launch
                     source = exact
                     val size = file.length()
                     if (!ok || !file.isFile || size !in 1L..(16L * 1024 * 1024)) return@launch
@@ -360,13 +361,19 @@ class MmsPushReceiver : BroadcastReceiver() {
                         copies(app, subId, location, transaction).none { it.id == numeric && it.type == 132 }
                     ) return@launch
                     done = true
+                    if (transaction.isNotBlank()) sendRetrievedNotifyResp(app, transaction, subId)
+                    // Only this authenticated carrier callback may suppress the
+                    // alert for the exact row it just persisted. Keep the stub
+                    // and its lease recoverable until ingestion has run.
+                    repo.notePersistedIncomingMms(target,
+                        manualDownload = MmsDownloadPolicy.matchesManualResult(attempt, token))
                     clear(app, exact, token)
                     if (discard(app, exact)) {
                         prefs(app).edit().remove(lineKey(exact.id, exact.location, exact.transaction)).apply()
                         runCatching { repo.removeDownloadedMmsStub(exact.id) }
                     }
-                    if (transaction.isNotBlank()) sendRetrievedNotifyResp(app, transaction, subId)
-                    repo.notePersistedIncomingMms(target)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     DiagLog.log(app, "mms-push", "download persistence failed: ${e.javaClass.simpleName}")
                 } finally {
@@ -493,18 +500,20 @@ class MmsPushReceiver : BroadcastReceiver() {
 
         private fun read(c: Context, s: MmsDownloadPolicy.Source): MmsDownloadPolicy.State? {
             val fields = prefs(c).getString(key(s), null)?.split('|') ?: return null
-            if (fields.size != 3) return null
+            if (fields.size !in 3..4) return null
             val count = fields[0].toIntOrNull()?.takeIf { it in 0..MmsDownloadPolicy.MAX_AUTO } ?: return null
             val token = fields[1].ifBlank { null }
             if (token != null && !isToken(token)) return null
-            return MmsDownloadPolicy.State(count, token, fields[2].toLongOrNull() ?: return null)
+            return MmsDownloadPolicy.State(count, token, fields[2].toLongOrNull() ?: return null,
+                manual = fields.getOrNull(3) == "manual")
         }
 
         private fun write(c: Context, s: MmsDownloadPolicy.Source, state: MmsDownloadPolicy.State) =
-            prefs(c).edit().putString(key(s), "${state.count}|${state.token.orEmpty()}|${state.until}").commit()
+            prefs(c).edit().putString(key(s),
+                "${state.count}|${state.token.orEmpty()}|${state.until}|${if (state.manual) "manual" else "auto"}").commit()
 
-        private fun beginCompletion(c: Context, s: MmsDownloadPolicy.Source, token: String): Boolean =
-            synchronized(leaseLock) { read(c, s)?.token == token && completing.add(token) }
+        private fun beginCompletion(c: Context, s: MmsDownloadPolicy.Source, token: String): MmsDownloadPolicy.State? =
+            synchronized(leaseLock) { read(c, s)?.takeIf { it.token == token && completing.add(token) } }
 
         private fun clear(c: Context, s: MmsDownloadPolicy.Source, token: String) =
             synchronized(leaseLock) {
@@ -538,7 +547,13 @@ class MmsPushReceiver : BroadcastReceiver() {
                 if (previous?.token in completing) return true
                 val now = System.currentTimeMillis()
                 when (MmsDownloadPolicy.decision(previous, now, automatic)) {
-                    MmsDownloadPolicy.Decision.ACTIVE -> return true
+                    MmsDownloadPolicy.Decision.ACTIVE -> {
+                        // A tap while this exact lease is in flight may silence
+                        // that completion, but never a separate MMS in the chat.
+                        if (!automatic && previous != null && !previous.manual &&
+                            !write(c, s, previous.copy(manual = true))) return false
+                        return true
+                    }
                     MmsDownloadPolicy.Decision.SHOW_STUB -> return false
                     MmsDownloadPolicy.Decision.START -> Unit
                 }
@@ -549,8 +564,12 @@ class MmsPushReceiver : BroadcastReceiver() {
             val sm = runCatching { Sender.managerForOutgoing(c, s.sim) }.getOrNull() ?: run {
                 failed(c, s, token); return false
             }
-            MmsPushReceiver().download(c, sm, s.location, s.transaction, s, token)
-            return true
+            return try {
+                MmsPushReceiver().download(c, sm, s.location, s.transaction, s, token)
+            } catch (_: Exception) {
+                failed(c, s, token)
+                false
+            }
         }
 
         /**
@@ -593,14 +612,16 @@ class MmsPushReceiver : BroadcastReceiver() {
                 repo.ingestNotificationStub(id)
                 return
             }
-            val completed = copies(c, source.sim, source.location, source.transaction).firstOrNull { it.type == 132 }
+            val state = synchronized(leaseLock) { read(c, source) }
+            val results = copies(c, source.sim, source.location, source.transaction).filter { it.type == 132 }
+            val completed = results.firstOrNull()
             if (completed != null) {
-                // Match a payload that was already persisted after process death. Do not re-fetch it.
-                // Keep the normal idempotent ingestion/notification claim.
-                repo.notePersistedIncomingMms(rowUri(completed.id))
+                // Use the recovered lease only for an unambiguous completed row.
+                // Terminal ingestion still owns the idempotent notification claim.
+                repo.notePersistedIncomingMms(rowUri(completed.id),
+                    manualDownload = results.size == 1 && state?.token != null && state.manual)
                 return
             }
-            val state = synchronized(leaseLock) { read(c, source) }
             if (state == null) {
                 // No durable carrier handoff was established. Show a manual download instead of
                 // treating every inbox row after a restart as permission to start a new download.
@@ -654,9 +675,7 @@ class MmsPushReceiver : BroadcastReceiver() {
             val s = row?.let { notification(c, it) }?.takeIf {
                 it.sim == stub.subId && it.location == stub.location && it.transaction == stub.transactionId
             } ?: return false
-            val app = c.applicationContext
-            Repo.get(app).scope.launch { start(app, s, false) }
-            return true
+            return start(c.applicationContext, s, false)
         }
     }
 }

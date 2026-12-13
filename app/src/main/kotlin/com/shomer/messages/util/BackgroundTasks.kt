@@ -49,6 +49,7 @@ object BackgroundTasks {
     }
 
     /** Returns false if another task is already running. */
+    @Synchronized
     fun start(context: Context, title: Int, okRes: Int, failRes: Int): Boolean {
         if (running) return false
         appContext = context.applicationContext

@@ -18,11 +18,13 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.shomer.messages.R
 import com.shomer.messages.data.ChangeBus
 import com.shomer.messages.data.ConversationEntity
+import com.shomer.messages.data.DatabaseRecovery
 import com.shomer.messages.data.Repo
 import com.shomer.messages.util.ContactsHelper
 import com.shomer.messages.databinding.ActivityMainBinding
@@ -34,7 +36,12 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     private lateinit var binding: ActivityMainBinding
     private lateinit var adapter: ConversationAdapter
     private lateinit var repo: Repo
+    private val inboxSchedule by lazy { androidx.lifecycle.ViewModelProvider(this)[InboxScheduleDraft::class.java] }
+    private var inboxScheduleDialog: AlertDialog? = null
+    private var inboxSchedulePicking = false
     private var scroller: DpadScroller? = null
+    private var databaseReady = false
+    private var openDatabaseJob: kotlinx.coroutines.Job? = null
     private val changeListener: () -> Unit = { loadConversations() }
     /** the next list load lands on the top row. Armed on
      *  launch and whenever a conversation (or New message) is opened, so
@@ -129,6 +136,27 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         ThemeUtils.applyFocusHighlightRound(binding.btnSettings, binding.btnCompose)
         ThemeUtils.applyButtonFocus(binding.gateButton)
         ThemeUtils.applyFocusHighlight(binding.searchInput)
+        lifecycleScope.launch {
+            repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+                inboxSchedule.state.collect { state ->
+                    when (state?.stage) {
+                        InboxScheduleDraft.Stage.EDITING -> showInboxScheduleDraft()
+                        InboxScheduleDraft.Stage.FAILED -> {
+                            DsmsToast.makeText(this@MainActivity, R.string.sched_not_queued_edit,
+                                android.widget.Toast.LENGTH_SHORT).show()
+                            inboxSchedule.retryEditing()
+                            showInboxScheduleDraft()
+                        }
+                        InboxScheduleDraft.Stage.ACCEPTED -> {
+                            inboxSchedule.close()
+                            DsmsToast.makeText(this@MainActivity, R.string.sched_queued,
+                                android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -140,6 +168,8 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     }
 
     override fun onPause() {
+        openDatabaseJob?.cancel()
+        openDatabaseJob = null
         scroller?.cancelPendingFocus()
         // Arrivals already displayed while foregrounded must not cause a later jump.
         val arrivals = getSharedPreferences("arrivals", MODE_PRIVATE)
@@ -159,6 +189,57 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
 
     override fun onResume() {
         super.onResume()
+        checkDatabaseAndResume()
+    }
+
+    private fun checkDatabaseAndResume() {
+        if (openDatabaseJob?.isActive == true) return
+        if (databaseReady) {
+            resumeMessages()
+            return
+        }
+        binding.contentView.visibility = View.GONE
+        binding.gateView.visibility = View.VISIBLE
+        binding.gateMessage.setText(R.string.database_opening)
+        binding.gateButton.visibility = View.GONE
+        openDatabaseJob = lifecycleScope.launch {
+            databaseReady = DatabaseRecovery.ready(this@MainActivity)
+            if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                return@launch
+            }
+            if (databaseReady) {
+                (application as? com.shomer.messages.App)?.startDatabaseWork()
+                resumeMessages()
+            } else showDatabaseRecovery()
+        }
+    }
+
+    private fun showDatabaseRecovery() {
+        binding.gateView.visibility = View.VISIBLE
+        binding.gateMessage.setText(R.string.database_recovery_message)
+        binding.gateButton.setText(R.string.database_recovery_options)
+        binding.gateButton.visibility = View.VISIBLE
+        binding.gateButton.setOnClickListener {
+            DsmsAlertBuilder(this)
+                .setTitle(R.string.database_recovery_options)
+                .setMessage(R.string.database_recovery_instructions)
+                .setPositiveButton(R.string.database_try_again) { _, _ -> checkDatabaseAndResume() }
+                .setNeutralButton(R.string.database_default_apps) { _, _ ->
+                    val action = if (Build.VERSION.SDK_INT >= 24) Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS
+                        else Settings.ACTION_SETTINGS
+                    runCatching { startActivity(Intent(action)) }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+        binding.gateButton.requestFocus()
+    }
+
+    private fun resumeMessages() {
+        binding.gateMessage.setText(R.string.gate_message)
+        binding.gateButton.setText(R.string.gate_button)
+        binding.gateButton.visibility = View.VISIBLE
+        binding.gateButton.setOnClickListener { requestDefaultSmsRole() }
         com.shomer.messages.util.Reminders.retryOverdue(this)
         val arrivals = getSharedPreferences("arrivals", MODE_PRIVATE)
         val generation = arrivals.getLong("generation", 0L)
@@ -311,6 +392,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     private var loadAgain = false
 
     private fun loadConversations() {
+        if (!databaseReady) return
         if (loadRunning) { loadAgain = true; return }
         loadRunning = true
         lifecycleScope.launch {
@@ -515,7 +597,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
                     // Sort / Filter removed (list fits, no scrolling)
                     2 -> lifecycleScope.launch {
                         repo.db.conversations().visible().forEach {
-                            repo.db.messages().markThreadRead(it.id)
+                            repo.markIncomingThreadRead(it.id)
                             repo.refreshConversation(it.id)
                         }
                         ChangeBus.ping()
@@ -794,8 +876,8 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         // notes never count as unread (no badge), so no Mark unread there
         if (!isNotes) items += (if (hasUnread) getString(R.string.mark_read) else getString(R.string.mark_unread)) to {
             lifecycleScope.launch {
-                if (hasUnread) repo.db.messages().markThreadRead(c.id)
-                else repo.db.messages().newest(c.id)?.let { repo.db.messages().setRead(it.id, false) }
+                if (hasUnread) repo.markIncomingThreadRead(c.id)
+                else repo.markNewestLocallyUnread(c.id)
                 repo.refreshConversation(c.id)
                 ChangeBus.ping()
             }
@@ -831,31 +913,56 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     }
 
     private fun scheduleForConvo(c: ConversationEntity) {
+        inboxSchedule.open(c.id)
+        showInboxScheduleDraft()
+    }
+
+    private fun showInboxScheduleDraft() {
+        if (inboxScheduleDialog?.isShowing == true || inboxSchedulePicking || isFinishing || isDestroyed ||
+            inboxSchedule.state.value?.stage != InboxScheduleDraft.Stage.EDITING) return
         val input = android.widget.EditText(this).apply {
             hint = getString(R.string.compose_hint)
             setSingleLine(false)
             maxLines = 5
+            setText(inboxSchedule.text)
+            setSelection(length())
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    inboxSchedule.saveText(s?.toString().orEmpty())
+                }
+                override fun afterTextChanged(s: android.text.Editable?) = Unit
+            })
         }
         val pad = (16 * resources.displayMetrics.density).toInt()
         val wrap = android.widget.FrameLayout(this).apply {
             setPadding(pad, pad / 2, pad, 0); addView(input)
         }
-        DsmsAlertBuilder(this)
+        val dialog = DsmsAlertBuilder(this)
             .setTitle(R.string.schedule_send)
             .setView(wrap)
-            .setPositiveButton(R.string.next) { _, _ ->
-                val body = input.text?.toString()?.trim().orEmpty()
-                if (body.isEmpty()) {
-                    com.shomer.messages.ui.DsmsToast.makeText(this, R.string.schedule_needs_text,
-                        android.widget.Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                com.shomer.messages.ui.ScheduleTimePicker.show(this) { at ->
-                    lifecycleScope.launch { repo.scheduleMessage(c.id, body, at) }
-                }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.next, null)
+            .setNegativeButton(android.R.string.cancel) { _, _ -> inboxSchedule.close() }
+            .setOnCancelListener { inboxSchedule.close() }
             .show()
+        inboxScheduleDialog = dialog
+        dialog.setOnDismissListener { if (inboxScheduleDialog === dialog) inboxScheduleDialog = null }
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            if (inboxSchedule.text.isBlank()) {
+                DsmsToast.makeText(this, R.string.schedule_needs_text, android.widget.Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            inboxSchedulePicking = true
+            dialog.dismiss()
+            ScheduleTimePicker.show(this, onCancelled = {
+                inboxSchedulePicking = false
+                window.decorView.post { showInboxScheduleDraft() }
+            }) { at ->
+                inboxSchedulePicking = false
+                val repository = repo
+                inboxSchedule.submit { convoId, body -> repository.scheduleMessage(convoId, body, at) != null }
+            }
+        }
     }
 
     private val scheduledConvoIds = HashSet<Long>()
@@ -1018,6 +1125,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     // ============================== keys ==============================
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!databaseReady) return super.dispatchKeyEvent(event)
         if (event.action == KeyEvent.ACTION_DOWN && (event.keyCode == KeyEvent.KEYCODE_BACK ||
                 event.keyCode in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT)) {
             followConvoId = null

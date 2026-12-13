@@ -25,8 +25,10 @@ object RemindMe {
         val choices = ArrayList<Pair<String, () -> Unit>>()
         val save = { at: Long ->
             Reminders.add(activity, convoId, messageId, at)
-            Toast.makeText(activity, activity.getString(R.string.remind_set_fmt, whenText(activity, at)),
-                Toast.LENGTH_LONG).show()
+            val confirmed = activity.getString(R.string.remind_set_fmt, whenText(activity, at))
+            val notice = if (com.shomer.messages.util.AlarmTiming.isExactAvailable(activity)) confirmed
+                else "$confirmed\n${activity.getString(R.string.sched_inexact_warning)}"
+            Toast.makeText(activity, notice, Toast.LENGTH_LONG).show()
         }
         fun preset(label: Int, at: Long) {
             choices += activity.getString(label, timeText(activity, at)) to { save(at) }
@@ -41,8 +43,12 @@ object RemindMe {
         choices += activity.getString(R.string.remind_pick_time) to {
             ScheduleTimePicker.show(activity, R.string.remind_me, R.string.remind_confirm) { at -> save(at) }
         }
+        val exact = com.shomer.messages.util.AlarmTiming.isExactAvailable(activity)
+        val title = activity.getString(R.string.remind_me).let {
+            if (exact) it else "$it\n${activity.getString(R.string.sched_inexact_warning)}"
+        }
         AlertDialog.Builder(activity)
-            .setCustomTitle(Dialogs.title(activity, activity.getString(R.string.remind_me)))
+            .setCustomTitle(Dialogs.title(activity, title))
             .setItems(choices.map { it.first }.toTypedArray()) { _, w -> choices[w].second() }
             .setNegativeButton(android.R.string.cancel, null)
             .show()

@@ -188,7 +188,7 @@ object NotificationHelper {
     internal suspend fun markAllFromShade(context: Context) = visibilityLock.withLock {
         if (Prefs.get(context).notifMode == "per_convo") return@withLock
         val repo = Repo.get(context)
-        repo.db.messages().markNotificationUnreadRead()
+        repo.markIncomingShadeSummaryRead()
         repo.refreshAllConversationSummaries()
         refreshSingleLocked(context)
     }
@@ -460,7 +460,7 @@ class ReplyReceiver : BroadcastReceiver() {
             try {
                 val sent = NotificationHelper.shadeAction(context, convoId) {
                     if (repo.sendText(convoId, text) == null) return@shadeAction false
-                    repo.db.messages().markThreadRead(convoId)
+                    repo.markIncomingThreadRead(convoId, fromShade = true)
                     repo.refreshConversation(convoId)
                     true
                 }
@@ -482,7 +482,7 @@ class MarkReadReceiver : BroadcastReceiver() {
                     NotificationHelper.markAllFromShade(context)
                 } else {
                     val marked = NotificationHelper.shadeAction(context, convoId) {
-                        repo.db.messages().markThreadRead(convoId)
+                        repo.markIncomingThreadRead(convoId, fromShade = true)
                         repo.refreshConversation(convoId)
                         true
                     }

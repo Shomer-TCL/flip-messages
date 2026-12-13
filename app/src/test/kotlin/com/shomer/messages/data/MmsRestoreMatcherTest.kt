@@ -56,4 +56,12 @@ class MmsRestoreMatcherTest {
         assertNull(MmsRestoreMatcher.digestPart("abc".byteInputStream(), "image/jpeg", 10, expected = 4))
         assertEquals(3L, MmsRestoreMatcher.digestPart("abc".byteInputStream(), "image/jpeg", 3)?.bytes)
     }
+    @Test fun metadataEvidenceRecordsAnAmbiguousNativeMatch() {
+        val copies = MmsRestoreMatcher.Copies()
+        val exact = content()
+        copies.add(7L, exact)
+        copies.add(8L, exact)
+        assertEquals(MmsRestoreMatcher.Match(7L, false), copies.takeMatch(exact))
+        assertEquals(MmsRestoreMatcher.Match(8L, true), copies.takeMatch(exact))
+    }
 }

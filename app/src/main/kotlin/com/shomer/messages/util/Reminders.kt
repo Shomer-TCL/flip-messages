@@ -108,6 +108,11 @@ object Reminders {
         all(context).forEach { setAlarm(context, it, maxOf(it.at, now + 1_000L)) }
     }
 
+    internal fun rescheduleFuture(context: Context) {
+        val now = System.currentTimeMillis()
+        all(context).filter { it.at > now }.forEach { setAlarm(context, it) }
+    }
+
     /** Called on foreground resume too, e.g. after the user changes notification permissions. */
     fun retryOverdue(context: Context) {
         val app = context.applicationContext

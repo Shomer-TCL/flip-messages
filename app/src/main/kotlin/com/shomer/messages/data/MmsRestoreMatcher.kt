@@ -47,6 +47,8 @@ internal object MmsRestoreMatcher {
         return Part(MmsContentPolicy.partKind(mime), total, hash.digest().joinToString("") { "%02x".format(it) })
     }
 
+    data class Match(val id: Long, val unique: Boolean)
+
     /** Only existing rows count: one phone copy can satisfy one backup record. */
     class Copies {
         private val pending = HashMap<Content, ArrayDeque<Long>>()
@@ -57,11 +59,14 @@ internal object MmsRestoreMatcher {
             pending.getOrPut(content) { ArrayDeque() }.addLast(id)
         }
 
-        fun take(content: Content): Long? {
+        fun take(content: Content): Long? = takeMatch(content)?.id
+
+        fun takeMatch(content: Content): Match? {
             val rows = pending[content] ?: return null
+            val unique = rows.size == 1
             val id = rows.removeFirst()
             if (rows.isEmpty()) pending.remove(content)
-            return id
+            return Match(id, unique)
         }
     }
 }

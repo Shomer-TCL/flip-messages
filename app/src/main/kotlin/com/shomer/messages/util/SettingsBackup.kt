@@ -19,8 +19,8 @@ import java.io.OutputStreamWriter
  *   { "format": "nova-settings", "version": 1, "app": "<versionName>",
  *     "prefs": { "<key>": { "t": "b|i|l|f|s|ss", "v": <value> }, ... } }
  *
- * "ss" (string set) stores an array of strings. Unknown types and unknown
- * top-level names are skipped by the reader, so newer files stay readable.
+ * "ss" stores an array of strings. Unknown keys are skipped so newer files
+ * stay readable, but malformed or wrongly typed known keys reject the apply.
  *
  * Per-install / transient keys are NOT saved (first-run flags, update-check
  * state, learned own numbers, retry queues, drafts and backgrounds tied to
@@ -35,28 +35,13 @@ object SettingsBackup {
     /** Name of the copy stored inside a message-backup zip. */
     const val ZIP_ENTRY = "settings.json"
 
-    private val SKIP_KEYS = setOf(
-        "import_done", "permissions_asked", "battery_prompt_shown", "was_default_sms",
-        "learned_own_numbers", "learned_numbers_reset_v99", "phantoms_purged",
-        "snippet_words_fixed", "bg_legacy_normalized", "broadcast_copy_map",
-        "auto_retry_ids", "contacts_refreshed_at",
-        // left over from the removed in-app updater (device-specific, never restored)
-        "pending_update_dl_id", "pending_update_tag", "last_notified_update_tag",
-        "last_update_check", "zoom_labels_v2"
-    )
+    class SaveFailed : java.io.IOException("Settings could not be saved")
 
-    private fun skip(context: Context, key: String, value: Any?): Boolean {
-        if (key in SKIP_KEYS) return true
-        if (key.startsWith("draft_")) return true
-        // per-conversation backgrounds: conversation ids change on restore
-        if (key.startsWith("chat_bg_") && key != "chat_bg_all") return true
-        // a picture inside this app's private storage is not in the file
-        if (value is String) {
-            val own = context.applicationContext.filesDir.absolutePath
-            val data = context.applicationContext.applicationInfo.dataDir
-            if (value.startsWith(own) || (data != null && value.startsWith(data))) return true
-        }
-        return false
+    private fun isLocalPath(context: Context, value: Any?): Boolean {
+        if (value !is String) return false
+        val own = context.applicationContext.filesDir.absolutePath
+        val data = context.applicationContext.applicationInfo.dataDir
+        return value.startsWith(own) || (data != null && value.startsWith(data))
     }
 
     private fun sp(context: Context): SharedPreferences =
@@ -76,7 +61,7 @@ object SettingsBackup {
         w.name("saved").value(System.currentTimeMillis())
         w.name("prefs").beginObject()
         for ((key, value) in sp(context).all.toSortedMap()) {
-            if (value == null || skip(context, key, value)) continue
+            if (value == null || isLocalPath(context, value) || !SettingsArchivePolicy.validates(key, value)) continue
             when (value) {
                 is Boolean -> { w.name(key).beginObject(); w.name("t").value("b"); w.name("v").value(value); w.endObject() }
                 is Int -> { w.name(key).beginObject(); w.name("t").value("i"); w.name("v").value(value.toLong()); w.endObject() }
@@ -106,47 +91,46 @@ object SettingsBackup {
         val values = LinkedHashMap<String, Any>()
         var format = ""
         var version = 1
+        var foundPrefs = false
         r.beginObject()
         while (r.hasNext()) {
             when (r.nextName()) {
                 "format" -> format = r.nextString()
-                "version" -> version = try { r.nextInt() } catch (_: Exception) { r.skipValue(); 1 }
+                "version" -> version = r.nextInt()
                 "prefs" -> {
+                    if (foundPrefs) throw SettingsArchivePolicy.Invalid()
+                    foundPrefs = true
                     r.beginObject()
+                    var keys = 0
                     while (r.hasNext()) {
                         val key = r.nextName()
-                        var type = ""
-                        var value: Any? = null
-                        if (r.peek() != JsonToken.BEGIN_OBJECT) { r.skipValue(); continue }
+                        if (++keys > SettingsArchivePolicy.MAX_KEYS) throw SettingsArchivePolicy.Invalid()
+                        val expected = SettingsArchivePolicy.type(key)
+                        if (expected == null) { r.skipValue(); continue }
+                        if (key in values || r.peek() != JsonToken.BEGIN_OBJECT) throw SettingsArchivePolicy.Invalid()
                         r.beginObject()
-                        // "t" is written before "v"; if a hand-edited file has
-                        // them the other way round, the raw value is kept and
-                        // converted below
-                        var raw: Any? = null
+                        var declared: String? = null
+                        var value: Any? = null
+                        var hasValue = false
                         while (r.hasNext()) {
                             when (r.nextName()) {
-                                "t" -> type = r.nextString()
-                                "v" -> raw = when (r.peek()) {
-                                    JsonToken.BEGIN_ARRAY -> {
-                                        val set = LinkedHashSet<String>()
-                                        r.beginArray()
-                                        while (r.hasNext()) {
-                                            if (r.peek() == JsonToken.STRING) set.add(r.nextString())
-                                            else r.skipValue()
-                                        }
-                                        r.endArray()
-                                        set
-                                    }
-                                    JsonToken.BOOLEAN -> r.nextBoolean()
-                                    JsonToken.NUMBER, JsonToken.STRING -> r.nextString()
-                                    else -> { r.skipValue(); null }
+                                "t" -> {
+                                    if (declared != null || r.peek() != JsonToken.STRING) throw SettingsArchivePolicy.Invalid()
+                                    declared = r.nextString()
+                                }
+                                "v" -> {
+                                    if (hasValue) throw SettingsArchivePolicy.Invalid()
+                                    hasValue = true
+                                    value = readTypedValue(r, expected)
                                 }
                                 else -> r.skipValue()
                             }
                         }
                         r.endObject()
-                        value = convert(type, raw)
-                        if (value != null) values[key] = value
+                        if (declared != expected || value == null || !SettingsArchivePolicy.validates(key, value)) {
+                            throw SettingsArchivePolicy.Invalid()
+                        }
+                        values[key] = value
                     }
                     r.endObject()
                 }
@@ -155,61 +139,84 @@ object SettingsBackup {
         }
         r.endObject()
         if (format != FORMAT) return null
-        // an old file without a Resize value was made with the old default
-        // (real 1.0, labelled "110%" now): keep that look on restore
+        if (!foundPrefs || version < 1) throw SettingsArchivePolicy.Invalid()
+        // Preserve the appearance of archives made before the resize migration.
         if (version < 2 && !values.containsKey("app_zoom")) values["app_zoom"] = "1.0"
-        // only 80%..120% exist now: clamp/snap a restored size
-        values["app_zoom"]?.let { values["app_zoom"] = ZoomSteps.snapZoom(it.toString()) }
+        (values["app_zoom"] as? String)?.let { values["app_zoom"] = ZoomSteps.snapZoom(it) }
         return Parsed(values, version)
     }
 
-    private fun convert(type: String, raw: Any?): Any? = try {
-        when (type) {
-            "b" -> raw as? Boolean ?: raw?.toString()?.toBooleanStrictOrNull()
-            "i" -> raw?.toString()?.toInt()
-            "l" -> raw?.toString()?.toLong()
-            "f" -> raw?.toString()?.toFloat()
-            "s" -> raw?.toString()
-            "ss" -> (raw as? Set<*>)?.filterIsInstance<String>()?.toSet()
-            else -> null
-        }
-    } catch (_: Exception) { null }
-
-    /** Applies the values (keys not in the file are left alone). Uses
-     *  commit() so the values are on disk before the screen is rebuilt. */
-    fun apply(context: Context, parsed: Parsed): Int {
-        val e = sp(context).edit()
-        var n = 0
-        for ((key, v) in parsed.values) {
-            if (skip(context, key, v)) continue
-            when (v) {
-                is Boolean -> e.putBoolean(key, v)
-                is Int -> e.putInt(key, v)
-                is Long -> e.putLong(key, v)
-                is Float -> e.putFloat(key, v)
-                is String -> e.putString(key, v)
-                is Set<*> -> e.putStringSet(key, v.filterIsInstance<String>().toSet())
-                else -> continue
+    private fun readTypedValue(r: JsonReader, type: String): Any {
+        return when (type) {
+            "b" -> if (r.peek() == JsonToken.BOOLEAN) r.nextBoolean() else throw SettingsArchivePolicy.Invalid()
+            "s" -> if (r.peek() == JsonToken.STRING) r.nextString() else throw SettingsArchivePolicy.Invalid()
+            "ss" -> {
+                if (r.peek() != JsonToken.BEGIN_ARRAY) throw SettingsArchivePolicy.Invalid()
+                val values = LinkedHashSet<String>()
+                r.beginArray()
+                var entries = 0
+                while (r.hasNext()) {
+                    if (++entries > SettingsArchivePolicy.MAX_SET || r.peek() != JsonToken.STRING) {
+                        throw SettingsArchivePolicy.Invalid()
+                    }
+                    values.add(r.nextString())
+                }
+                r.endArray()
+                values
             }
-            n++
+            else -> throw SettingsArchivePolicy.Invalid()
         }
-        e.commit()
-        // things that cache settings outside SharedPreferences
-        runCatching {
-            com.shomer.messages.notify.NotificationHelper.refreshAllChannels(context)
+    }
+
+    private fun put(editor: SharedPreferences.Editor, key: String, value: Any?) {
+        when (value) {
+            null -> editor.remove(key)
+            is Boolean -> editor.putBoolean(key, value)
+            is Int -> editor.putInt(key, value)
+            is Long -> editor.putLong(key, value)
+            is Float -> editor.putFloat(key, value)
+            is String -> editor.putString(key, value)
+            is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
         }
+    }
+
+    /** Validate everything before editing. If Android's disk commit fails, restore the local view. */
+    fun apply(context: Context, parsed: Parsed): Int {
+        val prefs = sp(context)
+        val old = prefs.all
+        val changes = LinkedHashMap<String, Any>()
+        for ((key, value) in parsed.values) {
+            if (SettingsArchivePolicy.type(key) == null) continue
+            if (!SettingsArchivePolicy.validates(key, value) || isLocalPath(context, value)) {
+                throw SettingsArchivePolicy.Invalid()
+            }
+            changes[key] = if (key == "blocked_numbers") {
+                (old[key] as? Set<*>).orEmpty().filterIsInstance<String>().toSet() +
+                    (value as Set<*>).filterIsInstance<String>()
+            } else value
+        }
+        if (changes.isEmpty()) return 0
+        val editor = prefs.edit()
+        changes.forEach { (key, value) -> put(editor, key, value) }
+        if (!editor.commit()) {
+            // SharedPreferences updates its in-memory map before disk confirmation.
+            // Do not undo a separate settings edit if it raced with the failed write.
+            runCatching {
+                val after = prefs.all
+                val rollback = prefs.edit()
+                changes.forEach { (key, attempted) -> if (after[key] == attempted) put(rollback, key, old[key]) }
+                rollback.commit()
+            }
+            throw SaveFailed()
+        }
+        runCatching { com.shomer.messages.notify.NotificationHelper.refreshAllChannels(context) }
         runCatching { MmsUserAgent.applyToConfig(context) }
-        // restored theme / accent must reach EVERY screen at once
-        // (same late-theme bug as at start-up): set the night mode on the main
-        // thread and make each open screen rebuild when it is shown again
-        val theme = Prefs.get(context).theme
+        val theme = runCatching { Prefs.get(context).theme }.getOrDefault("system")
         android.os.Handler(android.os.Looper.getMainLooper()).post {
             com.shomer.messages.ui.ThemeUtils.bumpThemeGeneration()
-            runCatching {
-                com.shomer.messages.ui.ThemeUtils.applyNightModeValue(theme)
-            }
+            runCatching { com.shomer.messages.ui.ThemeUtils.applyNightModeValue(theme) }
         }
-        return n
+        return changes.size
     }
 
     /** Reads settings from a picked file: a settings .json, or a message

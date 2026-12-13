@@ -317,7 +317,8 @@ interface ConversationDao {
 
     @Query(
         """UPDATE conversations SET pinned = :pinned, archived = :archived, muted = :muted,
-           notifBlocked = :notifBlocked, hidden = :hidden, draft = :draft,
+           notifBlocked = CASE WHEN notifBlocked = 1 THEN 1 ELSE :notifBlocked END,
+           hidden = CASE WHEN hidden = 1 THEN 1 ELSE :hidden END, draft = :draft,
            customTone = :customTone, vibrateMode = :vibrateMode, groupMode = :groupMode
            WHERE id = :id"""
     )
@@ -421,6 +422,30 @@ interface MessageDao {
 
     @Query("UPDATE messages SET read = 1 WHERE read = 0")
     suspend fun markAllRead()
+
+    // Same visibility filter as the write. Only exact identity metadata leaves Room.
+    @Query("""SELECT id, convoId, telephonyId, telephonyIsMms, providerFingerprint FROM messages
+        WHERE read = 0 AND isMine = 0 AND deletedAt IS NULL AND blockedByKeyword = 0
+        AND telephonyId IS NOT NULL AND providerFingerprint IS NOT NULL
+        AND (:convoId IS NULL OR convoId = :convoId)
+        AND (:shade = 0 OR convoId IN (SELECT id FROM conversations WHERE hidden = 0 AND notifBlocked = 0))""")
+    suspend fun nativeReadTargets(convoId: Long?, shade: Boolean): List<NativeReadTarget>
+
+    @Query("""SELECT id, convoId, telephonyId, telephonyIsMms, providerFingerprint FROM messages
+        WHERE convoId = :convoId AND id IN (:ids) AND read = 0 AND isMine = 0
+        AND deletedAt IS NULL AND blockedByKeyword = 0
+        AND telephonyId IS NOT NULL AND providerFingerprint IS NOT NULL""")
+    suspend fun exactNativeReadTargets(convoId: Long, ids: List<Long>): List<NativeReadTarget>
+
+    @Query("""UPDATE messages SET read = 1
+        WHERE convoId = :convoId AND read = 0 AND deletedAt IS NULL AND blockedByKeyword = 0""")
+    suspend fun markVisibleThreadRead(convoId: Long): Int
+
+    @Query("""UPDATE messages SET read = 0 WHERE id = (
+        SELECT id FROM messages WHERE convoId = :convoId AND isMine = 0
+        AND deletedAt IS NULL AND blockedByKeyword = 0 ORDER BY date DESC, id DESC LIMIT 1
+    )""")
+    suspend fun markNewestVisibleIncomingUnread(convoId: Long): Int
 
     @Query("SELECT * FROM messages WHERE isMms = 1 AND body = :placeholder AND deletedAt IS NULL")
     suspend fun placeholderMms(placeholder: String): List<MessageEntity>
@@ -974,15 +999,7 @@ abstract class AppDb : RoomDatabase() {
         fun get(context: Context): AppDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, AppDb::class.java, "dsms.db")
                 .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
-                .fallbackToDestructiveMigration()
-                .addCallback(object : RoomDatabase.Callback() {
-                    // the schema had no migration path and Room wiped the tables:
-                    // ask the conversation list to copy the phone's messages in again
-                    override fun onDestructiveMigration(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                        androidx.preference.PreferenceManager.getDefaultSharedPreferences(context.applicationContext)
-                            .edit().putBoolean(com.shomer.messages.util.Prefs.KEY_DB_REBUILT, true).apply()
-                    }
-                })
+                .openHelperFactory(PreservingOpenHelperFactory)
                 .build().also { instance = it }
         }
     }

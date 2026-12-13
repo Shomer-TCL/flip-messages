@@ -40,18 +40,26 @@ internal object ProviderMessageIdentity {
         if (isMms) Telephony.Mms.CONTENT_URI else Telephony.Sms.CONTENT_URI, id
     )
 
-    fun read(context: Context, isMms: Boolean, id: Long): Snapshot? {
+    fun read(context: Context, isMms: Boolean, id: Long): Snapshot? =
+        try { readForImport(context, isMms, id) }
+        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (_: Exception) { null }
+
+    /** Full scans distinguish an unreadable provider from a row removed during the scan. */
+    internal fun readForImport(context: Context, isMms: Boolean, id: Long): Snapshot? {
         if (id <= 0) return null
-        fun query(columns: Array<String>): Snapshot? = context.contentResolver.query(
-            uri(isMms, id), columns, null, null, null
-        )?.use { cursor ->
-            if (!cursor.moveToFirst()) null
-            else Snapshot(id, isMms, columns.mapIndexed { index, key -> key to cursor.getString(index) }.toMap())
+        fun query(columns: Array<String>): Snapshot? {
+            val cursor = context.contentResolver.query(uri(isMms, id), columns, null, null, null)
+                ?: error("Phone store returned no row cursor")
+            return cursor.use {
+                if (!it.moveToFirst()) null
+                else Snapshot(id, isMms, columns.mapIndexed { index, key -> key to it.getString(index) }.toMap())
+            }
         }
         val columns = if (isMms) mms else sms
         return try { query(columns) } catch (_: IllegalArgumentException) {
-            runCatching { query(columns.filterNot { it == "sub_id" || it == "date_sent" }.toTypedArray()) }.getOrNull()
-        } catch (_: Exception) { null }
+            query(columns.filterNot { it == "sub_id" || it == "date_sent" }.toTypedArray())
+        }
     }
 
     /** Return SEEN only when the provider row still identifies this backup record. */

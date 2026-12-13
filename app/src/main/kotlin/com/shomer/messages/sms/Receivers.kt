@@ -254,6 +254,22 @@ class ScheduledSendReceiver : BroadcastReceiver() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (android.os.Build.VERSION.SDK_INT >= 31 &&
+            intent.action == android.app.AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED
+        ) {
+            if (!UserStorage.isUnlocked(context) ||
+                !com.shomer.messages.util.AlarmTiming.isExactAvailable(context)) return
+            val pending = goAsync()
+            val app = context.applicationContext
+            val repo = Repo.get(app)
+            repo.scope.launch {
+                try {
+                    repo.rescheduleFutureAlarms()
+                    com.shomer.messages.util.Reminders.rescheduleFuture(app)
+                } finally { pending.finish() }
+            }
+            return
+        }
         if (intent.action == Intent.ACTION_BOOT_COMPLETED ||
             intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
         ) {

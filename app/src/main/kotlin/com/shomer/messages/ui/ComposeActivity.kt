@@ -903,20 +903,9 @@ class ComposeActivity : BaseActivity() {
     }
 
     private fun stageContactVcf(contactUri: android.net.Uri) {
-        lifecycleScope.launch {
-            val card = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                com.shomer.messages.util.ContactVcf
-                    .buildFromContactUri(this@ComposeActivity, contactUri)
-            } ?: return@launch
-            try {
-                val dir = java.io.File(filesDir, "parts").apply { mkdirs() }
-                val safe = card.name.replace(Regex("[^A-Za-z0-9 _-]"), "").trim()
-                    .ifBlank { "contact" }.replace(' ', '_')
-                val out = java.io.File(dir, "${safe}_out_${System.currentTimeMillis()}.vcf")
-                out.writeText(card.vcf)
-                pendingAttachments.add(Triple(out.absolutePath, "text/x-vcard", out.name))
-                updateAttachChip()
-            } catch (_: Exception) {}
+        ContactAttachment.pick(this, contactUri, current = { pendingAttachments.toList() },
+            canAttach = { !submitting }) { path, mime, name ->
+            pendingAttachments.add(Triple(path, mime, name)); updateAttachChip()
         }
     }
 

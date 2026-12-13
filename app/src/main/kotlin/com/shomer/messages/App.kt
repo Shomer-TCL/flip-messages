@@ -9,6 +9,7 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import com.shomer.messages.util.AutoRetry
 import com.shomer.messages.util.UserStorage
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import android.database.ContentObserver
 import android.os.Handler
@@ -85,6 +86,16 @@ class App : Application(), ImageLoaderFactory {
         com.shomer.messages.util.PhoneUtils.init(this)
         // soft keys work from the first start on the TCL Flip 2 (no setup)
         try { com.shomer.messages.util.SoftkeyAuto.applyIfNeeded(this) } catch (_: Exception) {}
+        kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate).launch {
+            if (com.shomer.messages.data.DatabaseRecovery.ready(this@App)) startDatabaseWork()
+        }
+    }
+
+    private var databaseWorkStarted = false
+
+    internal fun startDatabaseWork() {
+        if (databaseWorkStarted) return
+        databaseWorkStarted = true
         com.shomer.messages.data.Repo.get(this).backfillPartDims()
         com.shomer.messages.util.MmsUserAgent.applyToConfig(this)
         // pre-0.9.41 conversations stored "[Photo]"-style snippets; recompute

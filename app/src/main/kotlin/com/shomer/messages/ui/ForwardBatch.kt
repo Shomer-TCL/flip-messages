@@ -40,3 +40,31 @@ internal class ForwardBatch(jobs: List<ForwardJob>) {
         return jobs.map { results.getValue(it) }
     }
 }
+
+/** Durable semantics; the sidecar never guesses whether an armed send was accepted. */
+internal enum class ForwardJournalState(val mayRetry: Boolean) {
+    NEW(true), ARMED(false), ACCEPTED(false), UNAVAILABLE(true), ATTACHMENT_LIMIT(true),
+    REJECTED(true), UNKNOWN(false);
+
+    fun result(job: ForwardJob, acceptedId: Long?): ForwardResult = when (this) {
+        NEW -> ForwardResult.rejected(job, ForwardRejection.NOT_QUEUED)
+        ARMED, UNKNOWN -> ForwardResult.rejected(job, ForwardRejection.QUEUE_UNKNOWN)
+        ACCEPTED -> acceptedId?.takeIf { it > 0 }?.let { ForwardResult(job, it) }
+            ?: ForwardResult.rejected(job, ForwardRejection.QUEUE_UNKNOWN)
+        UNAVAILABLE -> ForwardResult.rejected(job, ForwardRejection.UNAVAILABLE)
+        ATTACHMENT_LIMIT -> ForwardResult.rejected(job, ForwardRejection.ATTACHMENT_LIMIT)
+        REJECTED -> ForwardResult.rejected(job, ForwardRejection.NOT_QUEUED)
+    }
+}
+
+/** Length-prefix fields so arbitrary app text cannot alias another identity. */
+internal fun forwardFingerprint(vararg fields: String): String {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    for (s in fields) {
+        val bytes = s.toByteArray(Charsets.UTF_8)
+        val size = bytes.size
+        for (shift in listOf(24, 16, 8, 0)) digest.update((size ushr shift).toByte())
+        digest.update(bytes)
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}

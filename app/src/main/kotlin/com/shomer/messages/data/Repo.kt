@@ -24,6 +24,8 @@ import com.shomer.messages.util.ReactionParser
 import com.shomer.messages.util.ReactionSettings
 import kotlinx.coroutines.async
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -43,15 +45,34 @@ object ChangeBus {
 }
 
 /** Evidence for the one local durable write a forward is allowed to make. */
-internal class ForwardWriteEvidence {
+internal class ForwardWriteEvidence(
+    private val durableArm: () -> Unit = {},
+    private val durableAcceptance: (Long) -> Unit = {},
+) {
     var started: Boolean = false
+        set(value) {
+            // A failed ledger write must block the ensuing outbox insert.
+            if (value && !field) durableArm()
+            field = value
+        }
     var acceptedId: Long? = null
+        set(value) {
+            field = value
+            // Outbox owns the row already. If recording the result fails the
+            // armed ledger stays unknown, and must not authorize another send.
+            if (value != null) runCatching { durableAcceptance(value) }
+        }
 }
 
 class Repo private constructor(private val context: Context) {
 
     val db = AppDb.get(context)
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, error ->
+        if (!DatabaseRecovery.isOpenError(error)) {
+            // Keep the pre-existing handling for unrelated programming errors.
+            Thread.currentThread().uncaughtExceptionHandler?.uncaughtException(Thread.currentThread(), error)
+        }
+    })
     private val convoMutex = Mutex()
     // duplicate messages, mostly in groups: every MMS
     // ingest, every SMS insert, and each sync pass now run one at a time.
@@ -391,7 +412,16 @@ class Repo private constructor(private val context: Context) {
     private suspend fun receiveSmsLocked(
         address: String, body: String, date: Long, subId: Int, sentAt: Long, pduDigest: String?
     ): Pair<MessageEntity, ConversationEntity>? {
-        if (pduDigest != null && db.messages().hasInboundPdu(pduDigest)) return null
+        var localStoreReady = true
+        try {
+            if (pduDigest != null && db.messages().hasInboundPdu(pduDigest)) return null
+        } catch (e: Exception) {
+            if (!DatabaseRecovery.isOpenError(e)) throw e
+            // Preserve delivery in the phone's SMS store even when this build
+            // cannot open the private database. Without its PDU journal, keep
+            // a possible extra copy rather than silently losing the text.
+            localStoreReady = false
+        }
         // A text to the device's own number can legitimately produce a
         // separate incoming row. Without an exact outgoing carrier identity,
         // don't drop it or claim delivery merely because the words match.
@@ -418,6 +448,13 @@ class Repo private constructor(private val context: Context) {
             }
             id?.lastPathSegment?.toLongOrNull()
         } catch (_: Exception) { null }
+
+        if (!localStoreReady) {
+            com.shomer.messages.util.DiagLog.log(context, "sms-ingest",
+                if (telephonyId != null) "local database unavailable; kept phone copy"
+                else "local database unavailable; phone insertion failed")
+            return null
+        }
 
         // 2) our DB
         val convo = getOrCreateConversation(listOf(address))
@@ -481,7 +518,7 @@ class Repo private constructor(private val context: Context) {
 
     /** Follow the exact provider result. An observer may already have imported
      * the row, but only one live callback can claim its notification. */
-    suspend fun notePersistedIncomingMms(messageUri: Uri) = withContext(Dispatchers.IO) {
+    suspend fun notePersistedIncomingMms(messageUri: Uri, manualDownload: Boolean = false) = withContext(Dispatchers.IO) {
         if (messageUri.scheme != "content" || messageUri.authority != "mms") return@withContext
         val mmsId = messageUri.lastPathSegment?.toLongOrNull()?.takeIf { it > 0 } ?: return@withContext
         val exact = android.content.ContentUris.withAppendedId(Telephony.Mms.CONTENT_URI, mmsId)
@@ -504,7 +541,7 @@ class Repo private constructor(private val context: Context) {
             if (db.messages().claimIncomingNotice(msg.id) != 1) null else msg to convo
         } ?: return@withContext
         val (msg, convo) = result
-        if (!msg.blockedByKeyword && !com.shomer.messages.util.ManualDownloads.shouldSilence(convo.id)) {
+        if (!msg.blockedByKeyword && !manualDownload) {
             com.shomer.messages.notify.NotificationHelper.notifyMessage(context, convo, msg)
         }
         maybeAutoReply(convo, msg)
@@ -644,15 +681,19 @@ class Repo private constructor(private val context: Context) {
         forceStub: Boolean = false
     ): Pair<MessageEntity, ConversationEntity>? = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
-        val snapshot = ProviderMessageIdentity.read(context, true, mmsId) ?: return@withContext null
-        if (snapshot.cells["msg_box"]?.toIntOrNull() != msgBox) return@withContext null
+        val snapshot = (if (bulk) ProviderMessageIdentity.readForImport(context, true, mmsId)
+            else ProviderMessageIdentity.read(context, true, mmsId)) ?: return@withContext null
+        if (snapshot.cells["msg_box"]?.toIntOrNull() != msgBox ||
+            msgBox == Telephony.Mms.MESSAGE_BOX_DRAFTS) return@withContext null
         val isMine = !snapshot.isIncoming
         if (com.shomer.messages.util.BroadcastCopies.suppressed(context, snapshot)) return@withContext null
         if (isMine && com.shomer.messages.util.BroadcastCopies.messageIdFor(context, snapshot) != null)
             return@withContext null
         val repairRead = if (repairOnly || bulk) {
-            val box = resolver.query(ProviderMessageIdentity.uri(true, mmsId),
-                arrayOf("m_type", "msg_box", "read"), null, null, null)?.use { cursor ->
+            val native = resolver.query(ProviderMessageIdentity.uri(true, mmsId),
+                arrayOf("m_type", "msg_box", "read"), null, null, null)
+                ?: error("Phone MMS store returned no message cursor")
+            val box = native.use { cursor ->
                 if (!cursor.moveToFirst()) null else Triple(cursor.getInt(0), cursor.getInt(1), cursor.getInt(2) != 0)
             } ?: return@withContext null
             if (msgBox != box.second || (repairOnly && !RepairImportPolicy.isCompletedMms(box.first, box.second)))
@@ -684,27 +725,11 @@ class Repo private constructor(private val context: Context) {
         }
 
         // not downloaded yet (notification-ind): show a placeholder, not a blank row
-        var mType = 0
-        var trId: String? = null
-        try {
-            resolver.query(Uri.parse("content://mms"), arrayOf("m_type", "tr_id"),
-                "_id = ?", arrayOf(mmsId.toString()), null)?.use { c ->
-                if (c.moveToFirst()) { mType = c.getInt(0); trId = c.getString(1) }
-            }
-        } catch (_: Exception) {}
-        var location: String? = null
-        var receivingSim = -1
-        if (mType == 130 || mType == 132) {
-            runCatching {
-                resolver.query(Uri.parse("content://mms/$mmsId"), arrayOf("ct_l", "sub_id"),
-                    null, null, null)?.use { c ->
-                    if (c.moveToFirst()) {
-                        location = c.getString(0)
-                        if (!c.isNull(1)) receivingSim = c.getInt(1)
-                    }
-                }
-            }
-        }
+        val mType = snapshot.cells["m_type"]?.toIntOrNull() ?: 0
+        val trId = snapshot.cells["tr_id"]
+        val location = snapshot.cells["ct_l"]
+        val receivingSim = snapshot.line
+        val strictContent = bulk && MmsContentPolicy.payloadType(mType)
         val carrierCopies = if (!trId.isNullOrBlank())
             MmsPushReceiver.copies(context, receivingSim, location, trId) else emptyList()
         if (repairOnly && !RepairImportPolicy.isCompletedMms(mType, msgBox)) return@withContext null
@@ -753,10 +778,12 @@ class Repo private constructor(private val context: Context) {
         val from = ArrayList<String>()
         val to = ArrayList<String>()
         try {
-            resolver.query(
+            val cursor = resolver.query(
                 Uri.parse("content://mms/$mmsId/addr"),
                 arrayOf("address", "type"), null, null, null
-            )?.use { c ->
+            )
+            if (strictContent && cursor == null) error("Phone MMS store returned no content cursor")
+            cursor?.use { c ->
                 while (c.moveToNext()) {
                     val addr = c.getString(0) ?: continue
                     if (addr.isBlank() || addr == "insert-address-token") continue
@@ -766,7 +793,9 @@ class Repo private constructor(private val context: Context) {
                     }
                 }
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            if (strictContent || e is CancellationException) throw e
+        }
 
         // A self-echo needs both an exact carrier ID on this line and a
         // sender from an actual SIM; learned or ambiguous addresses prove nothing.
@@ -816,11 +845,13 @@ class Repo private constructor(private val context: Context) {
         var bodyText = ""
         val binaryParts = ArrayList<RawPart>()
         try {
-            resolver.query(
+            val cursor = resolver.query(
                 Uri.parse("content://mms/part"),
                 arrayOf("_id", "ct", "text", "name", "cl"),
                 "mid = ?", arrayOf(mmsId.toString()), null
-            )?.use { c ->
+            )
+            if (strictContent && cursor == null) error("Phone MMS store returned no content cursor")
+            cursor?.use { c ->
                 while (c.moveToNext()) {
                     val pid = c.getLong(0)
                     val ct = c.getString(1) ?: "application/octet-stream"
@@ -833,7 +864,10 @@ class Repo private constructor(private val context: Context) {
                             val t = text?.takeIf { it.isNotEmpty() } ?: try {
                                 resolver.openInputStream(Uri.parse("content://mms/part/$pid"))
                                     ?.use { it.readBytes().toString(Charsets.UTF_8) }
-                            } catch (_: Exception) { null }
+                            } catch (e: Exception) {
+                                if (strictContent || e is CancellationException) throw e
+                                null
+                            }
                             if (!t.isNullOrBlank()) bodyText =
                                 if (bodyText.isBlank()) t else bodyText + "\n" + t
                         }
@@ -842,7 +876,9 @@ class Repo private constructor(private val context: Context) {
                     }
                 }
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            if (strictContent || e is CancellationException) throw e
+        }
 
         // messages sent as "subject only" (or subject + attachment) showed up blank:
         // fold the subject into the body text
@@ -1851,6 +1887,74 @@ class Repo private constructor(private val context: Context) {
         } catch (_: Exception) { 0 to 0 }
     }
 
+    private val nativeReadMutex = Mutex()
+
+    /** Only newly viewed rows, and only their exact local→provider identities. */
+    internal suspend fun markExactIncomingRead(convoId: Long, ids: List<Long>): Int {
+        if (ids.isEmpty()) return 0
+        val (changed, native) = db.withTransaction {
+            var count = 0
+            val targets = ArrayList<NativeReadTarget>()
+            ids.distinct().chunked(400).forEach { batch ->
+                val pending = db.messages().exactNativeReadTargets(convoId, batch)
+                val updated = db.messages().markExactRead(convoId, batch)
+                if (updated > 0) targets.addAll(pending)
+                count += updated
+            }
+            count to targets
+        }
+        postNativeRead(native)
+        return changed
+    }
+
+    internal suspend fun markIncomingThreadRead(convoId: Long, fromShade: Boolean = false) {
+        val native = db.withTransaction {
+            val pending = db.messages().nativeReadTargets(convoId, shade = fromShade)
+            db.messages().markVisibleThreadRead(convoId)
+            pending
+        }
+        postNativeRead(native, fromShade)
+    }
+
+    internal suspend fun markIncomingShadeSummaryRead() {
+        val native = db.withTransaction {
+            val pending = db.messages().nativeReadTargets(convoId = null, shade = true)
+            db.messages().markNotificationUnreadRead()
+            pending
+        }
+        postNativeRead(native, fromShade = true)
+    }
+
+    /** This is a local attention flag; do not clear native SEEN or re-alert the phone. */
+    internal suspend fun markNewestLocallyUnread(convoId: Long) = nativeReadMutex.withLock {
+        db.messages().markNewestVisibleIncomingUnread(convoId)
+    }
+
+    private fun postNativeRead(rows: List<NativeReadTarget>, fromShade: Boolean = false) {
+        if (rows.isEmpty()) return
+        scope.launch {
+            for (target in rows) {
+                ensureActive()
+                if (!NativeReadProjection.canWrite(context)) break
+                try {
+                    nativeReadMutex.withLock {
+                        val current = db.messages().byId(target.id) ?: return@withLock
+                        if (!target.stillRead(current)) return@withLock
+                        if (fromShade) {
+                            val convo = db.conversations().byId(target.convoId) ?: return@withLock
+                            if (convo.hidden || convo.notifBlocked) return@withLock
+                        }
+                        NativeReadProjection.mark(context, target)
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Provider reconciliation is best-effort; never undo the local action.
+                }
+            }
+        }
+    }
+
     suspend fun sendPendingReadRecs(convoId: Long, exactVisibleIds: Collection<Long>) = withContext(Dispatchers.IO) {
         if (exactVisibleIds.isEmpty() || !Prefs.get(context).respondReadReports) return@withContext
         val since = System.currentTimeMillis() - 7 * 24 * 3600_000L
@@ -2313,12 +2417,14 @@ class Repo private constructor(private val context: Context) {
         return id
     }
 
+    private val scheduleWriteMutex = Mutex()
+
     suspend fun scheduleMessage(
         convoId: Long, text: String, sendAt: Long, groupModeOverride: Int? = null
     ): Long? = withContext(Dispatchers.IO) {
         val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return@withContext null
         if (NotesChat.isNotes(convo)) return@withContext saveNote(convoId, text)
-        if (text.isBlank()) return@withContext null
+        if (text.isBlank() || sendAt <= System.currentTimeMillis()) return@withContext null
         val line = chooseOutgoingLine() ?: return@withContext null
         val addresses = sendTargets(convo, line)
         if (addresses.isEmpty()) return@withContext null
@@ -2327,9 +2433,29 @@ class Repo private constructor(private val context: Context) {
             isMine = true, status = MsgStatus.SCHEDULED, scheduledAt = sendAt, subId = line,
             isMms = textUsesMms(text, addresses, convo, line), dispatchMode = convo.groupMode
         )
-        val id = db.messages().insert(msg)
-        setAlarm(id, sendAt)
-        refreshAndPing(convoId)
+        // Return acceptance only when the alarm and its durable row both exist.
+        // A DB read by an alarm fired during the transaction waits for the commit.
+        val id = scheduleWriteMutex.withLock {
+            // Complete the accepted write across lifecycle cancellation. Serialize
+            // rollback cleanup against any later insert that could reuse the ID.
+            withContext(kotlinx.coroutines.NonCancellable) {
+                var armedId: Long? = null
+                try {
+                    db.withTransaction {
+                        if (sendAt <= System.currentTimeMillis()) return@withTransaction null
+                        val inserted = db.messages().insert(msg)
+                        armedId = inserted
+                        setAlarm(inserted, sendAt)
+                        inserted
+                    }
+                } catch (e: Exception) {
+                    armedId?.let { runCatching { cancelAlarm(it) } }
+                    throw e
+                }
+            }
+        } ?: return@withContext null
+        // A preview/notification failure isn't failure to schedule; do not invite a duplicate.
+        scope.launch { refreshAndPing(convoId) }
         id
     }
 
@@ -2401,6 +2527,15 @@ class Repo private constructor(private val context: Context) {
                 val at = m.scheduledAt ?: return@forEach
                 if (at <= now) fireScheduled(m.id) else setAlarm(m.id, at)
             }
+        }
+    }
+
+    /** A permission grant only upgrades still-future alarms; never sends past items. */
+    internal suspend fun rescheduleFutureAlarms() {
+        val now = System.currentTimeMillis()
+        for (m in db.messages().scheduled()) {
+            val at = m.scheduledAt ?: continue
+            if (at > now) setAlarm(m.id, at)
         }
     }
 
@@ -2495,7 +2630,7 @@ class Repo private constructor(private val context: Context) {
         // No outer Room transaction here: incoming processing can hold the
         // per-format mutexes while awaiting a DB write. Repair adds one row at
         // a time under the same mutexes, then refreshes summaries without trim.
-        importFromTelephonyInner(onProgress, onSteps = null, repairOnly = true)
+        importFromTelephonyInner(onProgress, onSteps = null, repairOnly = true).requireComplete()
     }
 
     /** Mute a conversation. Muting and blocking are mutually exclusive — set
@@ -2676,14 +2811,14 @@ class Repo private constructor(private val context: Context) {
      *  1 = messages, 2 = chat summaries — for a progress text "N of M". */
     suspend fun importFromTelephony(
         onProgress: (Int) -> Unit,
+        cancelled: () -> Boolean = { false },
         onSteps: ((phase: Int, done: Int, total: Int) -> Unit)? = null
-    ) = syncMutex.withLock {
+    ): PhoneImportResult = syncMutex.withLock {
         bulkImporting = true
         try {
-            importFromTelephonyInner(onProgress, onSteps)
+            importFromTelephonyInner(onProgress, onSteps, cancelled = cancelled)
         } finally {
             bulkImporting = false
-            refreshContactNames(force = true)
         }
     }
 
@@ -2694,9 +2829,15 @@ class Repo private constructor(private val context: Context) {
     private suspend fun importFromTelephonyInner(
         onProgress: (Int) -> Unit,
         onSteps: ((phase: Int, done: Int, total: Int) -> Unit)?,
-        repairOnly: Boolean = false
-    ) = withContext(Dispatchers.IO) {
+        repairOnly: Boolean = false,
+        cancelled: () -> Boolean = { false }
+    ): PhoneImportResult = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
+        suspend fun checkCancelled() {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (cancelled()) throw CancellationException("Phone import cancelled")
+        }
+        checkCancelled()
         // learn this phone's own number(s) from sent MMS senders FIRST — without
         // this, sent and received group messages computed different conversation
         // keys and sent messages landed in a parallel copy of the group
@@ -2717,6 +2858,7 @@ class Repo private constructor(private val context: Context) {
             var observations = 0
             var checked = 0
             for (id in sentIds) {
+                checkCancelled()
                 checked++
                 if (checked % 20 == 0) onSteps?.invoke(0, checked, sentIds.size)
                 resolver.query(
@@ -2741,69 +2883,70 @@ class Repo private constructor(private val context: Context) {
                         "rejected=${(tally.keys - trusted).joinToString()}"
                 )
             }
-        } catch (_: Exception) {}
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { /* Number voting is optional; the actual scans are tracked below. */ }
 
-        fun countRows(uri: Uri, idColumn: String): Int {
-            val count = resolver.query(uri, arrayOf(idColumn), null, null, null)?.use { it.count }
-            if (repairOnly && count == null) error("Phone message store is unavailable")
-            return count ?: 0
-        }
-        val smsTotal = countRows(Telephony.Sms.CONTENT_URI, Telephony.Sms._ID)
-        val mmsTotal = countRows(Telephony.Mms.CONTENT_URI, Telephony.Mms._ID)
-        val total = (smsTotal + mmsTotal).coerceAtLeast(1)
+        // Counting is only a progress estimate. A count error must not
+        // prevent an independent scan of the other message store.
+        fun estimate(uri: Uri, idColumn: String): Long = try {
+            resolver.query(uri, arrayOf(idColumn), null, null, null)?.use { it.count.toLong() } ?: 0
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { 0 }
+
+        val total = (estimate(Telephony.Sms.CONTENT_URI, Telephony.Sms._ID) +
+            estimate(Telephony.Mms.CONTENT_URI, Telephony.Mms._ID)).coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
         var done = 0
-        try {
+        fun step(stride: Int) {
+            if (done < Int.MAX_VALUE) done++
+            if (done % stride == 0) {
+                onProgress((done * 100L / total).coerceAtMost(100).toInt())
+                onSteps?.invoke(1, done, total)
+            }
+        }
+        val smsComplete = scanPhoneStore {
+            checkCancelled()
             val cursor = resolver.query(
                 Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID, Telephony.Sms.READ),
                 null, null, "${Telephony.Sms.DATE} ASC"
-            )
-            if (repairOnly && cursor == null) error("Phone SMS store is unavailable")
-            cursor?.use { c ->
+            ) ?: error("Phone SMS store is unavailable")
+            cursor.use { c ->
                 while (c.moveToNext()) {
-                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    done++
-                    if (done % 50 == 0) {
-                        onProgress(done * 100 / total)
-                        onSteps?.invoke(1, done, total)
-                    }
+                    checkCancelled()
                     importProviderSms(c.getLong(0), c.getInt(1) == 1, repairOnly, liveSync = false)
+                    step(50)
                 }
             }
-        } catch (e: Exception) {
-            if (repairOnly || e is kotlinx.coroutines.CancellationException) throw e
         }
-
-        // MMS
-        try {
+        val mmsComplete = scanPhoneStore {
+            checkCancelled()
             val cursor = resolver.query(
                 Telephony.Mms.CONTENT_URI,
                 arrayOf(Telephony.Mms._ID, Telephony.Mms.DATE, Telephony.Mms.MESSAGE_BOX),
                 null, null, "${Telephony.Mms.DATE} ASC"
-            )
-            if (repairOnly && cursor == null) error("Phone MMS store is unavailable")
-            cursor?.use { c ->
+            ) ?: error("Phone MMS store is unavailable")
+            cursor.use { c ->
                 while (c.moveToNext()) {
-                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    done++
-                    if (done % 20 == 0) { onProgress(done * 100 / total); onSteps?.invoke(1, done, total) }
-                    val id = c.getLong(0)
-                    ingestMms(id, c.getLong(1) * 1000L, c.getInt(2), bulk = true, repairOnly = repairOnly)
+                    checkCancelled()
+                    ingestMms(c.getLong(0), c.getLong(1) * 1000L, c.getInt(2),
+                        bulk = true, repairOnly = repairOnly)
+                    step(20)
                 }
             }
-        } catch (e: Exception) {
-            if (repairOnly || e is kotlinx.coroutines.CancellationException) throw e
         }
 
-        onSteps?.invoke(1, total, total)
+        checkCancelled()
+        onSteps?.invoke(1, done, total)
         val all = db.conversations().all()
         all.forEachIndexed { i, convo ->
-            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            checkCancelled()
             refreshConversation(convo.id, allowTrim = false)
             if (i % 5 == 0 || i == all.size - 1) onSteps?.invoke(2, i + 1, all.size)
         }
+        checkCancelled()
         onProgress(100)
         refreshContactNames(force = true)
         ChangeBus.ping()
+        PhoneImportResult(smsComplete, mmsComplete)
     }
 
     /** Recover verified native rows the app missed; a timestamp is never a dedup key. */
@@ -2822,7 +2965,8 @@ class Repo private constructor(private val context: Context) {
 
     private suspend fun importProviderSms(id: Long, read: Boolean, repairOnly: Boolean, liveSync: Boolean): Long? =
         smsInsertMutex.withLock {
-            val row = ProviderMessageIdentity.read(context, false, id) ?: return@withLock null
+            val row = (if (liveSync) ProviderMessageIdentity.read(context, false, id)
+                else ProviderMessageIdentity.readForImport(context, false, id)) ?: return@withLock null
             if (linkedProviderRow(row) != null ||
                 com.shomer.messages.util.BroadcastCopies.suppressed(context, row) ||
                 com.shomer.messages.util.BroadcastCopies.messageIdFor(context, row) != null) return@withLock null

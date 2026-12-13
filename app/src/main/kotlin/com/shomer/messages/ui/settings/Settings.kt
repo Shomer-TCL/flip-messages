@@ -28,6 +28,7 @@ import com.shomer.messages.ui.BaseActivity
 import com.shomer.messages.ui.ThemeUtils
 import com.shomer.messages.ui.ThreadActivity
 import com.shomer.messages.util.Formatters
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 // ============================== Settings ==============================
@@ -475,28 +476,35 @@ class SettingsActivity : BaseActivity() {
                     .setPositiveButton(R.string.export_go) { _, _ ->
                         com.shomer.messages.ui.DsmsToast.makeText(ctx, R.string.exporting_contacts, Toast.LENGTH_SHORT).show()
                         viewLifecycleOwner.lifecycleScope.launch {
-                            val vcf = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                com.shomer.messages.util.ContactVcf.exportAll(ctx)
-                            }
-                            if (vcf.isBlank()) {
-                                com.shomer.messages.ui.DsmsToast.makeText(ctx, R.string.export_contacts_empty, Toast.LENGTH_LONG).show()
-                                return@launch
-                            }
+                            val app = ctx.applicationContext
                             val stamp = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
                                 .format(java.util.Date())
-                            val loc = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { 
-                                val tmp = java.io.File(ctx.cacheDir, "contacts-export.vcf")
-                                tmp.writeText(vcf)
-                                val r = com.shomer.messages.ui.Saver.save(ctx, tmp,
-                                    "contacts-$stamp.vcf", "text/x-vcard",
-                                    com.shomer.messages.ui.Saver.Kind.CONTACTS)
-                                tmp.delete()
-                                r
+                            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                val target = com.shomer.messages.ui.Saver.openNew(app, "contacts-$stamp.vcf",
+                                    "text/x-vcard", com.shomer.messages.ui.Saver.Kind.CONTACTS)
+                                    ?: return@withContext app.getString(R.string.export_contacts_failed)
+                                var published = false
+                                try {
+                                    val count = target.out.bufferedWriter(Charsets.UTF_8).use {
+                                        com.shomer.messages.util.ContactVcf.exportAll(app, it)
+                                    }
+                                    if (count == 0) {
+                                        app.getString(R.string.export_contacts_empty)
+                                    } else {
+                                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                                        target.publish()
+                                        published = true
+                                        app.getString(R.string.export_contacts_done, target.label)
+                                    }
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    app.getString(R.string.export_contacts_failed)
+                                } finally {
+                                    if (!published) target.discard()
+                                }
                             }
-                            com.shomer.messages.ui.DsmsToast.makeText(ctx,
-                                if (loc != null) ctx.getString(R.string.export_contacts_done, loc)
-                                else ctx.getString(R.string.export_contacts_failed),
-                                Toast.LENGTH_LONG).show()
+                            com.shomer.messages.ui.DsmsToast.makeText(ctx, result, Toast.LENGTH_LONG).show()
                         }
                     }
                     .setNegativeButton(android.R.string.cancel, null)
@@ -517,8 +525,10 @@ class SettingsActivity : BaseActivity() {
             }
             find("import_phone") {
                 val ok = com.shomer.messages.util.PhoneImport.startManual(requireContext())
-                com.shomer.messages.ui.DsmsToast.makeText(requireContext(),
-                    if (ok) R.string.import_started else R.string.import_busy, Toast.LENGTH_LONG).show()
+                if (ok || com.shomer.messages.util.BackgroundTasks.titleRes == R.string.import_title) {
+                    com.shomer.messages.ui.TaskDialogs.attach(requireActivity())
+                } else com.shomer.messages.ui.DsmsToast.makeText(
+                    requireContext(), R.string.import_busy, Toast.LENGTH_LONG).show()
             }
             find("resync") {
                 Repo.get(requireContext()).syncRecentFromTelephony()

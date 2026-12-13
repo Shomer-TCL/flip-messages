@@ -16,7 +16,8 @@ internal class NativeMmsRestoreIndex(
     slots: Set<MmsRestoreMatcher.Slot>,
     private val checkActive: () -> Unit
 ) {
-    private val resolver = context.contentResolver
+    private val app = context.applicationContext
+    private val resolver = app.contentResolver
     private val rows = HashMap<MmsRestoreMatcher.Slot, MutableList<Long>>()
     private val matched = HashMap<MmsRestoreMatcher.Slot, MmsRestoreMatcher.Copies>()
 
@@ -44,16 +45,27 @@ internal class NativeMmsRestoreIndex(
 
     fun mayHave(slot: MmsRestoreMatcher.Slot): Boolean = slot in rows || slot in matched
 
-    fun take(slot: MmsRestoreMatcher.Slot, content: MmsRestoreMatcher.Content): Long? {
+    data class Evidence(val id: Long, val unique: Boolean, val fingerprint: String?)
+    private val fingerprints = HashMap<Long, String>()
+
+    fun takeMatch(slot: MmsRestoreMatcher.Slot, content: MmsRestoreMatcher.Content): Evidence? {
         val index = matched.getOrPut(slot) {
             MmsRestoreMatcher.Copies().also { copies ->
                 rows.remove(slot).orEmpty().forEach { id ->
                     checkActive()
-                    readContent(id, slot.outgoing)?.let { copies.add(id, it) }
+                    val before = ProviderMessageIdentity.read(app, true, id)?.fingerprint
+                    readContent(id, slot.outgoing)?.let {
+                        copies.add(id, it)
+                        if (before != null && before == ProviderMessageIdentity.read(app, true, id)?.fingerprint) {
+                            fingerprints[id] = before
+                        }
+                    }
                 }
             }
         }
-        return index.take(content).also { if (index.isEmpty()) matched.remove(slot) }
+        val match = index.takeMatch(content)
+        if (index.isEmpty()) matched.remove(slot)
+        return match?.let { Evidence(it.id, it.unique, fingerprints.remove(it.id)) }
     }
 
     private fun readContent(id: Long, outgoing: Boolean): MmsRestoreMatcher.Content? {
