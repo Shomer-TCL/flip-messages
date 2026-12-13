@@ -1,0 +1,10 @@
+<resources>
+    <string name="status_schedule_missed">Scheduled time missed. Not sent.</string>
+    <string name="remind_saved_registration_pending">Reminder saved, but the phone alarm could not be confirmed. Check Reminders to retry.</string>
+    <string name="remind_storage_unconfirmed">Reminder storage could not be confirmed. Check Reminders before trying again.</string>
+    <string name="remind_time_expired">That time has passed. Pick a new reminder time.</string>
+    <string name="remind_waiting_alarm_fmt">Waiting for phone alarm: %1$s</string>
+    <string name="remind_retry_schedule">Retry phone alarm</string>
+    <string name="remind_registration_restored">Reminder alarm registered.</string>
+    <string name="remind_cancel_unconfirmed">Could not confirm cancellation. The reminder may still be active.</string>
+</resources>

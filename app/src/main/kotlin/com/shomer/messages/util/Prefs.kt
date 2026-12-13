@@ -222,18 +222,34 @@ class Prefs(context: Context) {
      * that opened before the restore cannot overwrite the newly restored draft. */
     internal fun installDraftIfEmpty(
         convoId: Long, text: String, attachments: String, start: Int, end: Int,
-        recipients: String?, recipientQuery: String, groupMode: Int?
+        recipients: String?, recipientQuery: String, groupMode: Int?, durable: Boolean = false
     ): Boolean = synchronized(draftGuard) {
         val current = storedDraft(convoId)
         if (current.hasContent) return@synchronized false
-        sp.edit().putLong("draft_generation_$convoId", current.generation + 1L)
+        val editor = sp.edit().putLong("draft_generation_$convoId", current.generation + 1L)
             .putString("draft_$convoId", text).putString("draft_att_$convoId", attachments)
             .putInt("draft_start_$convoId", start.coerceIn(0, text.length))
             .putInt("draft_end_$convoId", end.coerceIn(0, text.length))
             .putString("draft_recipients_$convoId", recipients)
             .putString("draft_recipient_query_$convoId", recipientQuery)
-            .putInt("draft_group_mode_$convoId", groupMode ?: -1).apply()
-        true
+            .putInt("draft_group_mode_$convoId", groupMode ?: -1)
+        if (!durable) {
+            editor.apply()
+            true
+        } else if (editor.commit()) true
+        else {
+            // Failed commit changes SharedPreferences' in-memory map before
+            // returning false. Restore the prior empty slot under the same lock.
+            sp.edit().putLong("draft_generation_$convoId", current.generation)
+                .putString("draft_$convoId", current.text)
+                .putString("draft_att_$convoId", current.attachments)
+                .putInt("draft_start_$convoId", current.start)
+                .putInt("draft_end_$convoId", current.end)
+                .putString("draft_recipients_$convoId", current.recipients)
+                .putString("draft_recipient_query_$convoId", current.recipientQuery)
+                .putInt("draft_group_mode_$convoId", current.groupMode ?: -1).commit()
+            false
+        }
     }
 
     /** Invalidate open composers after an explicit deletion or successful send. */

@@ -116,7 +116,7 @@ class MessageAdapter(
             val row = rows[position]
             val m = row.msg
             val ctx = holder.itemView.context
-            val time = if (m.status == MsgStatus.SCHEDULED && m.scheduledAt != null)
+            val time = if ((m.status == MsgStatus.SCHEDULED || m.status == MsgStatus.SCHEDULE_MISSED) && m.scheduledAt != null)
                 ctx.getString(R.string.scheduled_for, Formatters.full(m.scheduledAt))
             else Formatters.messageStamp(m.date)
             val status = if (m.isMine) groupAwareStatus(ctx, m) else ""
@@ -128,7 +128,7 @@ class MessageAdapter(
                 }
             )
             holder.b.iconScheduled.visibility =
-                if (m.status == MsgStatus.SCHEDULED) View.VISIBLE else View.GONE
+                if (m.status == MsgStatus.SCHEDULED || m.status == MsgStatus.SCHEDULE_MISSED) View.VISIBLE else View.GONE
             return
         }
         onBindViewHolder(holder, position)
@@ -566,9 +566,9 @@ class MessageAdapter(
             if (row.parts.isNotEmpty()) View.VISIBLE else View.GONE
         holder.b.iconLock.visibility = if (m.locked) View.VISIBLE else View.GONE
         holder.b.iconScheduled.visibility =
-            if (m.status == MsgStatus.SCHEDULED) View.VISIBLE else View.GONE
+            if (m.status == MsgStatus.SCHEDULED || m.status == MsgStatus.SCHEDULE_MISSED) View.VISIBLE else View.GONE
         holder.b.metaLine.textSize = prefs.timeTextSp
-        val time = if (m.status == MsgStatus.SCHEDULED && m.scheduledAt != null)
+        val time = if ((m.status == MsgStatus.SCHEDULED || m.status == MsgStatus.SCHEDULE_MISSED) && m.scheduledAt != null)
             ctx.getString(R.string.scheduled_for, Formatters.full(m.scheduledAt))
         else Formatters.messageStamp(m.date)
         val status = if (m.isMine) groupAwareStatus(ctx, m) else ""
@@ -735,7 +735,7 @@ fun MessageRow.bodySignature(): String = buildString {
 
 fun MessageRow.toReactionItem(): MessageReactions.Item {
     val skip = isSystemLine ||
-        msg.status == MsgStatus.SCHEDULED ||
+        msg.status == MsgStatus.SCHEDULED || msg.status == MsgStatus.SCHEDULE_MISSED ||
         msg.status == MsgStatus.NOTE ||
         com.shomer.messages.data.MmsStub.isStub(msg.body)
     return MessageReactions.Item(

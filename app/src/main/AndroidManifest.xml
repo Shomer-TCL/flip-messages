@@ -213,13 +213,16 @@
         <receiver
             android:name=".sms.SmsDeliverReceiver"
             android:exported="true"
-            android:directBootAware="true"
+            android:directBootAware="false"
             android:permission="android.permission.BROADCAST_SMS">
             <intent-filter>
                 <action android:name="android.provider.Telephony.SMS_DELIVER" />
             </intent-filter>
         </receiver>
 
+        <!-- Inbound receivers need credential-encrypted state. Do not accept
+             pre-unlock payloads that we cannot persist. AOSP radio defers
+             ordinary SMS and MMS WAP delivery until first unlock. -->
         <!-- 2) Incoming MMS WAP push: handled by OUR receiver, so the download
              request carries our config overrides (User-Agent). The engine's
              PushReceiver could only pass httpParams, which the platform does
@@ -229,7 +232,7 @@
         <receiver
             android:name=".sms.MmsPushReceiver"
             android:exported="true"
-            android:directBootAware="true"
+            android:directBootAware="false"
             android:permission="android.permission.BROADCAST_WAP_PUSH">
             <intent-filter>
                 <action android:name="android.provider.Telephony.WAP_PUSH_DELIVER" />

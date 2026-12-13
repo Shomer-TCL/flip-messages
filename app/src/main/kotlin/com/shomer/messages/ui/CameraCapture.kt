@@ -1,129 +1,185 @@
 package com.shomer.messages.ui
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
 import android.provider.MediaStore
-import androidx.appcompat.app.AlertDialog
+import androidx.activity.ComponentActivity
+import androidx.core.content.FileProvider
+import androidx.lifecycle.lifecycleScope
 import com.shomer.messages.R
 import com.shomer.messages.util.AttachLimits
 import java.io.File
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
-/**
- * Attach > Camera: a small in-app "Photo / Video" choice, then the phone's
- * own camera app (ACTION_IMAGE_CAPTURE / ACTION_VIDEO_CAPTURE) writing into
- * our staging folder through the FileProvider. No CAMERA permission is needed
- * for this intent route (and the app must NOT declare it: declaring it would
- * make the capture intents require it).
- *
- * The pending output file is kept in prefs, not in the activity, so a
- * result still lands if the phone killed D-SMS while the camera was open.
- */
-object CameraCapture {
-    const val REQ = 241
+/** One outstanding camera launch, owned by this particular Activity's saved state. */
+internal class CameraCapture {
+    companion object {
+        const val REQ = 241
+        private const val NAME = "camera_capture_name"
+        private const val OWNER = "camera_capture_owner"
+        private const val GRANTS = Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION
+        private fun staging(activity: Activity) = File(activity.filesDir, "parts/camera-pending")
+    }
 
-    private const val PREFS = "camera_capture"
-    private const val K_PATH = "path"
-    private const val K_MIME = "mime"
+    private var pending: CameraPending? = null
+    private var importing = false
 
-    /** Shows Photo / Video, then opens the camera. [pending] = staged items
-     *  (path, mime, name), for the 10-per-message and one-video limits. */
-    fun choose(activity: Activity, pending: List<Triple<String, String, String>>) {
-        if (pending.size >= AttachLimits.MAX_ITEMS) {
-            notice(activity, activity.getString(R.string.camera_full, AttachLimits.MAX_ITEMS)); return
+    fun save(state: Bundle) {
+        pending?.let {
+            state.putString(NAME, it.name)
+            state.putString(OWNER, it.owner)
         }
-        val labels = arrayOf(
-            activity.getString(R.string.attach_menu_photo),
-            activity.getString(R.string.attach_menu_video)
-        )
-        // same small centered pop-up as the Attach list; list rows click on key-up
-        val d = Dialogs.centeredItems(
+    }
+
+    fun restore(state: Bundle?) {
+        pending = state?.getString(NAME)?.let { CameraPending.validate(it, state.getString(OWNER).orEmpty()) }
+    }
+
+    fun abandon(activity: Activity) {
+        val captured = pending ?: return
+        pending = null
+        ownedFile(activity, captured)?.let { discard(activity, it) }
+    }
+
+    fun choose(activity: ComponentActivity, current: () -> List<Triple<String, String, String>>,
+               owner: () -> String?) {
+        if (pending != null || importing || owner() == null) return
+        if (current().size >= AttachLimits.MAX_ITEMS) {
+            notice(activity, activity.getString(R.string.camera_full, AttachLimits.MAX_ITEMS))
+            return
+        }
+        val labels = arrayOf(activity.getString(R.string.attach_menu_photo), activity.getString(R.string.attach_menu_video))
+        val picked = Dialogs.centeredItems(
             DsmsAlertBuilder(activity)
                 .setCustomTitle(Dialogs.title(activity, activity.getString(R.string.attach_menu_camera))),
             labels
         ) { which ->
-            if (which == 1 && pending.any { it.second.startsWith("video/") }) {
-                notice(activity, activity.getString(R.string.camera_one_video))
-            } else start(activity, video = which == 1)
+            val target = owner()
+            if (pending == null && !importing && target != null) {
+                if (which == 1 && current().any { it.second.startsWith("video/") }) {
+                    notice(activity, activity.getString(R.string.camera_one_video))
+                } else if (current().size < AttachLimits.MAX_ITEMS) {
+                    start(activity, video = which == 1, owner = target)
+                }
+            }
         }.create()
-        // final width BEFORE the first frame (no jump)
-        Dialogs.narrowToLabels(d, labels)
-        d.show()
+        Dialogs.narrowToLabels(picked, labels)
+        picked.show()
     }
 
-    private fun start(activity: Activity, video: Boolean) {
-        val out: File
-        val intent: Intent
+    private fun start(activity: Activity, video: Boolean, owner: String) {
+        var output: File? = null
         try {
-            val dir = File(activity.filesDir, "parts").apply { mkdirs() }
-            val stamp = java.text.SimpleDateFormat("MMdd-HHmmss", java.util.Locale.US)
-                .format(java.util.Date())
-            out = File(dir, (if (video) "Video_" else "Photo_") + stamp + (if (video) ".mp4" else ".jpg"))
-            val uri = androidx.core.content.FileProvider.getUriForFile(
-                activity, activity.packageName + ".fileprovider", out)
-            intent = Intent(if (video) MediaStore.ACTION_VIDEO_CAPTURE else MediaStore.ACTION_IMAGE_CAPTURE).apply {
+            val dir = staging(activity).apply { mkdirs() }
+            pruneAbandoned(activity, dir)
+            val file = File.createTempFile("capture_", if (video) ".mp4" else ".jpg", dir)
+            output = file
+            val capture = requireNotNull(CameraPending.validate(file.name, owner))
+            val uri = uri(activity, file)
+            val intent = Intent(if (video) MediaStore.ACTION_VIDEO_CAPTURE else MediaStore.ACTION_IMAGE_CAPTURE).apply {
                 putExtra(MediaStore.EXTRA_OUTPUT, uri)
-                // some camera apps only get access through the clip data
-                clipData = android.content.ClipData.newRawUri("output", uri)
-                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                clipData = ClipData.newRawUri("output", uri)
+                addFlags(GRANTS)
             }
-        } catch (_: Exception) {
-            notice(activity, activity.getString(R.string.camera_failed)); return
-        }
-        prefs(activity).edit()
-            .putString(K_PATH, out.absolutePath)
-            .putString(K_MIME, if (video) "video/mp4" else "image/jpeg")
-            .apply()
-        try {
+            pending = capture
             @Suppress("DEPRECATION")
             activity.startActivityForResult(intent, REQ)
         } catch (_: Exception) {
-            // ActivityNotFound (no camera app) or a camera app that refuses
-            clear(activity)
+            pending = null
+            output?.let { discard(activity, it) }
             notice(activity, activity.getString(R.string.camera_none))
         }
     }
 
-    /** Call from onActivityResult for [REQ]. [add] stages a ready file
-     *  (path, mime, name); [fromUri] stages a content uri through the normal
-     *  attach path (camera apps that ignore our output file and return a uri). */
-    fun onResult(
-        activity: Activity, resultCode: Int, data: Intent?,
-        pending: List<Triple<String, String, String>>,
-        add: (String, String, String) -> Unit,
-        fromUri: (Uri) -> Unit
-    ) {
-        val p = prefs(activity)
-        val path = p.getString(K_PATH, null)
-        val mime = p.getString(K_MIME, null) ?: "image/jpeg"
-        clear(activity)
-        val file = path?.let { File(it) }
-        val hasFile = file != null && file.exists() && file.length() > 0
+    fun onResult(activity: ComponentActivity, resultCode: Int, data: Intent?,
+                 current: () -> List<Triple<String, String, String>>, owner: () -> String?, prior: Job?,
+                 add: (String, String, String) -> Unit): Job? {
+        val captured = pending ?: return null // never fall back to an unrelated path or returned URI
+        pending = null
+        // The source is our exact grant. A missing/unexpected path cannot identify a launch.
+        val from = ownedFile(activity, captured) ?: return null
+        revoke(activity, from)
+        if (owner() != captured.owner || activity.isFinishing) { from.delete(); return null }
         if (resultCode != Activity.RESULT_OK) {
-            if (file != null && file.exists()) runCatching { file.delete() }
+            from.delete()
             notice(activity, activity.getString(R.string.camera_cancelled))
-            return
+            return null
         }
-        if (hasFile) {
-            if (AttachLimits.fits(activity, pending, mime, file!!.length())) {
-                add(file.absolutePath, mime, file.name)
+        val mime = if (captured.video) "video/mp4" else "image/jpeg"
+        val size = from.length()
+        if (size > 0) {
+            if (current().size < AttachLimits.MAX_ITEMS && AttachLimits.fits(activity, current(), mime, size)) {
+                val named = runCatching {
+                    val dest = File.createTempFile("attachment_", if (captured.video) ".mp4" else ".jpg", from.parentFile!!.parentFile)
+                    if (from.renameTo(dest)) dest else { dest.delete(); null }
+                }.getOrNull()
+                if (named != null) {
+                    add(named.absolutePath, mime, if (captured.video) "Video.mp4" else "Photo.jpg")
+                    return null
+                }
+                from.delete()
+                notice(activity, activity.getString(R.string.camera_failed))
             } else {
-                runCatching { file.delete() }
-                notice(activity, activity.getString(
-                    if (mime.startsWith("video/")) R.string.camera_one_video else R.string.camera_too_big))
+                from.delete()
+                notice(activity, activity.getString(if (captured.video) R.string.camera_one_video else R.string.camera_too_big))
             }
-            return
+            return null
         }
-        if (file != null && file.exists()) runCatching { file.delete() }
-        val uri = data?.data
-        if (uri != null) fromUri(uri)   // same limits apply there
-        else notice(activity, activity.getString(R.string.camera_failed))
+
+        from.delete()
+        val returned = data?.data?.takeIf { it.scheme == "content" && it.authority?.startsWith(activity.packageName) != true }
+        if (returned == null) { notice(activity, activity.getString(R.string.camera_failed)); return null }
+        importing = true
+        return activity.lifecycleScope.launch {
+            try {
+                prior?.join()
+                if (activity.isFinishing || owner() != captured.owner) return@launch
+                val part = ComposeAttachments.stage(activity, returned, current(), external = true)
+                if (part == null) { notice(activity, activity.getString(R.string.camera_failed)); return@launch }
+                if (!activity.isFinishing && owner() == captured.owner &&
+                    current().size < AttachLimits.MAX_ITEMS &&
+                    part.second.startsWith(if (captured.video) "video/" else "image/") &&
+                    AttachLimits.fits(activity, current(), part.second, File(part.first).length())) {
+                    add(part.first, part.second, part.third)
+                } else ComposeAttachments.ownedPart(activity, part.first)?.delete()
+            } finally { importing = false }
+        }
     }
 
-    private fun prefs(a: Activity) = a.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
-    private fun clear(a: Activity) { prefs(a).edit().clear().apply() }
+    private fun pruneAbandoned(activity: Activity, directory: File) {
+        // Accepted captures were moved out before they reached a draft; only
+        // the old staging grants are considered here.
+        val now = System.currentTimeMillis()
+        runCatching {
+            directory.listFiles().orEmpty().asSequence().mapNotNull { f ->
+                if (!CameraPending.expired(f.lastModified(), now)) null
+                else CameraPending.validate(f.name, "expired")?.let { ownedFile(activity, it) }
+            }.take(24).forEach { discard(activity, it) }
+        }
+    }
 
-    /** In-app styled message (title + accent line, OK). */
+    private fun ownedFile(activity: Activity, capture: CameraPending): File? = runCatching {
+        val dir = staging(activity).canonicalFile
+        val file = File(dir, capture.name)
+        file.takeIf { it.canonicalFile == it && it.isFile }
+    }.getOrNull()
+
+    private fun uri(activity: Activity, file: File) =
+        FileProvider.getUriForFile(activity, activity.packageName + ".fileprovider", file)
+
+    private fun revoke(activity: Activity, file: File) {
+        runCatching { activity.revokeUriPermission(uri(activity, file), GRANTS) }
+    }
+
+    private fun discard(activity: Activity, file: File) {
+        revoke(activity, file)
+        runCatching { file.delete() }
+    }
+
     private fun notice(activity: Activity, text: String) {
         if (activity.isFinishing) return
         runCatching {

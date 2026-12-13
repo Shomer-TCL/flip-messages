@@ -10,7 +10,9 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
+import coil.dispose
 import coil.load
+import coil.request.CachePolicy
 import coil.request.videoFrameMillis
 import com.shomer.messages.R
 import com.shomer.messages.data.PartEntity
@@ -100,7 +102,10 @@ class MediaViewerActivity : BaseActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                var firstEmission = true
                 repo.db.parts().mediaForConvo(convoId).collect { incoming ->
+                    val resumed = firstEmission
+                    firstEmission = false
                     if (isFinishing) return@collect
                     val wanted = currentPart()?.id ?: partId
                     val start = mediaPage(incoming.map { it.id }, wanted)
@@ -109,7 +114,12 @@ class MediaViewerActivity : BaseActivity() {
                         finish()
                         return@collect
                     }
-                    if (incoming == parts) return@collect
+                    if (incoming == parts) {
+                        // A file can be replaced without changing its row shape
+                        // while the viewer is stopped. Rebind from disk on restart.
+                        if (resumed) binding.pager.adapter?.notifyItemChanged(start)
+                        return@collect
+                    }
                     viewerDialog?.dismiss()
                     pagePress.cancel()
                     stopPlayback()
@@ -674,6 +684,8 @@ class MediaViewerActivity : BaseActivity() {
             }
             val img = holder.b.pageImage as ZoomImageView
             img.onChanged = null
+            img.dispose()
+            img.setImageDrawable(null)
             img.tag = null
             holder.b.pageVideo.tag = null
             holder.b.pagePlayBadge.tag = null
@@ -715,8 +727,11 @@ class MediaViewerActivity : BaseActivity() {
                         allowRgb565(false)
                         allowHardware(false)          // mipmaps need a normal bitmap
                         crossfade(false)
-                        // the thread's small thumbnail must not stand in
-                        memoryCacheKey("viewer:${p.id}:$maxPx")
+                        // A private attachment path/id may be reused or its bytes
+                        // replaced. Decode the actual file instead of keying a
+                        // cache on its mutable metadata or reusing a thumbnail.
+                        memoryCachePolicy(CachePolicy.DISABLED)
+                        diskCachePolicy(CachePolicy.DISABLED)
                         listener(onSuccess = { _, r ->
                             (r.drawable as? android.graphics.drawable.BitmapDrawable)?.let { bd ->
                                 bd.bitmap?.setHasMipMap(true)
@@ -738,6 +753,8 @@ class MediaViewerActivity : BaseActivity() {
                     img.fillAllowed = false
                     img.load(File(p.filePath)) {
                         videoFrameMillis(1000) // frame zero is often black
+                        memoryCachePolicy(CachePolicy.DISABLED)
+                        diskCachePolicy(CachePolicy.DISABLED)
                         crossfade(false)
                     }
                     // play badge on a DEDICATED overlay view, tagged so

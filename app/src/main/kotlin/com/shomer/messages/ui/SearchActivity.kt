@@ -7,7 +7,11 @@ import android.view.LayoutInflater
 import android.view.ViewGroup
 import android.view.View
 import androidx.core.widget.doAfterTextChanged
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.room.invalidationTrackerFlow
+import androidx.room.withTransaction
 import androidx.recyclerview.widget.RecyclerView
 import com.shomer.messages.R
 import com.shomer.messages.data.NotesChat
@@ -17,8 +21,6 @@ import com.shomer.messages.databinding.ActivitySearchBinding
 import com.shomer.messages.databinding.ItemSuggestionBinding
 import com.shomer.messages.util.Formatters
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -39,6 +41,20 @@ class SearchActivity : BaseActivity() {
     private var restoreResultId: Long? = null
     private var focusEpoch = 0L
     private var renderedSearch = false
+    private val searchPrefs get() = androidx.preference.PreferenceManager.getDefaultSharedPreferences(this)
+    private val notesListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "notes_chat") refreshVisibleResults()
+    }
+
+    private fun focusedResultId(): Long? = binding.resultList.focusedChild
+        ?.let(binding.resultList::getChildViewHolder)?.itemId?.takeUnless { it == RecyclerView.NO_ID }
+
+    private fun refreshVisibleResults() {
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        val term = lastSubmittedQuery ?: return
+        focusedResultId()?.let { restoreResultId = it }
+        run(term, keepRestore = true)
+    }
 
     private fun cancelResultFocus() {
         focusEpoch++
@@ -102,6 +118,13 @@ class SearchActivity : BaseActivity() {
         adapter = ResultAdapter { open(it) }
         binding.resultList.layoutManager = SteadyLinearLayoutManager(this)
         binding.resultList.adapter = adapter
+        // Do not let change/removal animation retain previously visible message text.
+        binding.resultList.itemAnimator = null
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                repo.db.invalidationTrackerFlow("conversations", "messages").collect { refreshVisibleResults() }
+            }
+        }
 
         binding.btnBack.setOnClickListener { finish() }
         binding.btnSearchGo.setOnClickListener {
@@ -146,6 +169,7 @@ class SearchActivity : BaseActivity() {
         openJob?.cancel()
         lastSubmittedQuery = null
         binding.emptyLabel.visibility = View.GONE
+        binding.resultList.visibility = View.INVISIBLE
         adapter.submit(emptyList(), emptyMap(), "")
     }
 
@@ -160,23 +184,27 @@ class SearchActivity : BaseActivity() {
         searchJob = lifecycleScope.launch {
             try {
                 val notesEnabled = NotesChat.enabled(this@SearchActivity)
-                val conversations = repo.db.conversations().all()
-                val titles = withContext(Dispatchers.Default) {
-                    conversations.asSequence()
+                val (combined, titles) = repo.db.withTransaction {
+                    val titles = repo.db.conversations().all().asSequence()
                         .filter { SearchScope.includes(it.hidden, NotesChat.isNotes(it), notesEnabled, hiddenOnly) }
                         .associate { it.id to it.displayTitle() }
+                    val fts = SearchScope.prefixQuery(term)
+                    val body = if (fts.isBlank()) emptyList() else repo.db.messages().search(fts, hiddenOnly)
+                    val convoRows = titles.asSequence()
+                        .filter { (_, title) -> title.contains(term, ignoreCase = true) }
+                        .map { (id, _) -> id }.take(100).toList().mapNotNull { id ->
+                            repo.db.messages().newest(id)?.let { SearchRow(it.id, id, it.body, it.date, it.isMine) }
+                        }
+                    SearchScope.visibleHits(convoRows + body, titles.keys, { it.convoId }, { it.id }) to titles
                 }
-                val fts = SearchScope.prefixQuery(term)
-                val body = if (fts.isBlank()) emptyList() else repo.db.messages().search(fts, hiddenOnly)
-                val convoRows = titles.asSequence().filter { (_, title) -> title.contains(term, ignoreCase = true) }
-                    .map { (id, _) -> id }.toList().mapNotNull { id ->
-                        repo.db.messages().newest(id)?.let { SearchRow(it.id, id, it.body, it.date, it.isMine) }
-                    }
-                val combined = withContext(Dispatchers.Default) {
-                    SearchScope.visibleHits(convoRows + body, titles.keys, { it.convoId }, { it.id })
+                if (!requests.isCurrent(generation) || binding.searchInput.text?.toString()?.trim() != term ||
+                    !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@launch
+                if (notesEnabled != NotesChat.enabled(this@SearchActivity)) {
+                    refreshVisibleResults()
+                    return@launch
                 }
-                if (!requests.isCurrent(generation) || binding.searchInput.text?.toString()?.trim() != term) return@launch
                 adapter.submit(combined, titles, term)
+                binding.resultList.visibility = View.VISIBLE
                 binding.emptyLabel.setText(R.string.no_results)
                 binding.emptyLabel.visibility = if (combined.isEmpty()) View.VISIBLE else View.GONE
                 renderedSearch = true
@@ -196,12 +224,15 @@ class SearchActivity : BaseActivity() {
     override fun onStop() {
         // A conversation can become hidden while its thread is open or the search is in Recents.
         hasStopped = true
+        searchPrefs.unregisterOnSharedPreferenceChangeListener(notesListener)
+        focusedResultId()?.let { restoreResultId = it }
         renderedSearch = false
         focusEpoch++
         requestResultsFocus = false
         requests.invalidate()
         searchJob?.cancel()
         openJob?.cancel()
+        binding.resultList.visibility = View.INVISIBLE
         adapter.submit(emptyList(), emptyMap(), "")
         binding.emptyLabel.visibility = View.GONE
         super.onStop()
@@ -209,6 +240,7 @@ class SearchActivity : BaseActivity() {
 
     override fun onStart() {
         super.onStart()
+        searchPrefs.registerOnSharedPreferenceChangeListener(notesListener)
         if (hasStopped) {
             hasStopped = false
             lastSubmittedQuery?.let { run(it, keepRestore = true) }
@@ -217,7 +249,7 @@ class SearchActivity : BaseActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         lastSubmittedQuery?.let { outState.putString("submitted_search", it) }
-        restoreResultId?.let { outState.putLong("focused_result_id", it) }
+        (focusedResultId() ?: restoreResultId)?.let { outState.putLong("focused_result_id", it) }
         super.onSaveInstanceState(outState)
     }
 
@@ -232,13 +264,23 @@ class SearchActivity : BaseActivity() {
 
     private fun open(row: SearchRow) {
         if (openJob?.isActive == true) return
+        val generation = requests.next()
         openJob = lifecycleScope.launch {
-            val conversation = repo.db.conversations().byId(row.convoId) ?: return@launch
-            if (!SearchScope.includes(conversation.hidden, NotesChat.isNotes(conversation), NotesChat.enabled(this@SearchActivity), hiddenOnly)) {
-                lastSubmittedQuery?.let { run(it) }
+            val allowed = try {
+                repo.db.withTransaction {
+                    val conversation = repo.db.conversations().byId(row.convoId) ?: return@withTransaction false
+                    if (!SearchScope.includes(conversation.hidden, NotesChat.isNotes(conversation),
+                            NotesChat.enabled(this@SearchActivity), hiddenOnly)) return@withTransaction false
+                    val message = repo.db.messages().visibleById(row.convoId, row.id) ?: return@withTransaction false
+                    message.body == row.body && message.date == row.date && message.isMine == row.isMine
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { false }
+            if (!requests.isCurrent(generation) || !hasWindowFocus()) return@launch
+            if (!allowed) {
+                refreshVisibleResults()
                 return@launch
             }
-            if (!hasWindowFocus()) return@launch
             restoreResultId = row.id
             startActivity(Intent(this@SearchActivity, ThreadActivity::class.java).apply {
                 putExtra(ThreadActivity.EXTRA_CONVO_ID, row.convoId)

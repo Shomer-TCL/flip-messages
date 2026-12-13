@@ -10,6 +10,8 @@ import androidx.lifecycle.lifecycleScope
 import com.shomer.messages.R
 import com.shomer.messages.util.Reminders
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import java.util.Calendar
 
@@ -20,15 +22,24 @@ import java.util.Calendar
 object RemindMe {
 
     /** Ask when, then save the reminder. messageId = -1 for the whole chat. */
-    fun pick(activity: Activity, convoId: Long, messageId: Long) {
+    fun pick(activity: ComponentActivity, convoId: Long, messageId: Long) {
         val now = Calendar.getInstance()
         val choices = ArrayList<Pair<String, () -> Unit>>()
-        val save = { at: Long ->
-            Reminders.add(activity, convoId, messageId, at)
-            val confirmed = activity.getString(R.string.remind_set_fmt, whenText(activity, at))
-            val notice = if (com.shomer.messages.util.AlarmTiming.isExactAvailable(activity)) confirmed
-                else "$confirmed\n${activity.getString(R.string.sched_inexact_warning)}"
-            Toast.makeText(activity, notice, Toast.LENGTH_LONG).show()
+        val save: (Long) -> Unit = { at ->
+            activity.lifecycleScope.launch {
+                val result = Reminders.add(activity, convoId, messageId, at)
+                val notice = when (result) {
+                    Reminders.SaveResult.SCHEDULED -> {
+                        val confirmed = activity.getString(R.string.remind_set_fmt, whenText(activity, at))
+                        if (com.shomer.messages.util.AlarmTiming.isExactAvailable(activity)) confirmed
+                        else "$confirmed\n${activity.getString(R.string.sched_inexact_warning)}"
+                    }
+                    Reminders.SaveResult.PENDING -> activity.getString(R.string.remind_saved_registration_pending)
+                    Reminders.SaveResult.STORAGE_UNCONFIRMED -> activity.getString(R.string.remind_storage_unconfirmed)
+                    Reminders.SaveResult.EXPIRED -> activity.getString(R.string.remind_time_expired)
+                }
+                if (!activity.isFinishing) Toast.makeText(activity, notice, Toast.LENGTH_LONG).show()
+            }
         }
         fun preset(label: Int, at: Long) {
             choices += activity.getString(label, timeText(activity, at)) to { save(at) }
@@ -57,7 +68,11 @@ object RemindMe {
     /** "Reminders" from the main menu: pending ones, soonest first. */
     fun showList(activity: ComponentActivity) {
         activity.lifecycleScope.launch {
-            val list = Reminders.all(activity)
+            val list = withContext(Dispatchers.IO) { runCatching { Reminders.all(activity) }.getOrNull() }
+            if (list == null) {
+                Toast.makeText(activity, R.string.remind_storage_unconfirmed, Toast.LENGTH_LONG).show()
+                return@launch
+            }
             val title = Dialogs.title(activity, activity.getString(R.string.reminders))
             if (list.isEmpty()) {
                 AlertDialog.Builder(activity).setCustomTitle(title)
@@ -70,7 +85,11 @@ object RemindMe {
             val labels = list.map { r ->
                 val preview = previewOrNull(activity, r)
                 val time = whenText(activity, r.at)
-                val whenLabel = if (r.at <= now) activity.getString(R.string.remind_overdue_fmt, time) else time
+                val whenLabel = when {
+                    r.at <= now -> activity.getString(R.string.remind_overdue_fmt, time)
+                    r.registrationPending -> activity.getString(R.string.remind_waiting_alarm_fmt, time)
+                    else -> time
+                }
                 val detail = preview?.let { "${it.title}: ${it.text.take(60)}" }
                     ?: activity.getString(R.string.remind_target_unavailable)
                 "$whenLabel\n$detail"
@@ -118,10 +137,30 @@ object RemindMe {
                 }
             }
         }
+        if (r.registrationPending && r.at > System.currentTimeMillis()) {
+            actions += R.string.remind_retry_schedule to {
+                activity.lifecycleScope.launch {
+                    val registered = Reminders.retryRegistration(activity, r.id)
+                    Toast.makeText(activity,
+                        if (registered) R.string.remind_registration_restored else R.string.remind_saved_registration_pending,
+                        Toast.LENGTH_SHORT).show()
+                    showList(activity)
+                }
+            }
+        }
         actions += R.string.remind_cancel to {
-            Reminders.cancel(activity, r.id)
-            Toast.makeText(activity, R.string.remind_cancelled, Toast.LENGTH_SHORT).show()
-            showList(activity)
+            activity.lifecycleScope.launch {
+                val cancelled = try {
+                    Reminders.cancel(activity, r.id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                Toast.makeText(activity, if (cancelled) R.string.remind_cancelled
+                    else R.string.remind_cancel_unconfirmed, Toast.LENGTH_SHORT).show()
+                showList(activity)
+            }
         }
         AlertDialog.Builder(activity)
             .setCustomTitle(Dialogs.title(activity, whenText(activity, r.at)))

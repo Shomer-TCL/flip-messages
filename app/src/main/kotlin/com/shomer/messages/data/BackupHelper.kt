@@ -91,6 +91,7 @@ object BackupHelper {
         }
         val msg = (t.message ?: "") + " " + (t.cause?.message ?: "")
         val res = when {
+            t is RestoreArchiveGraph.Changed -> com.shomer.messages.R.string.backup_changed_retry
             t is MissingMessageAttachment -> com.shomer.messages.R.string.backup_missing_attachment
             t is DraftBackup.Incomplete -> com.shomer.messages.R.string.backup_missing_draft_attachment
             t is com.shomer.messages.util.SettingsArchivePolicy.Invalid ->
@@ -146,8 +147,12 @@ object BackupHelper {
             val parsed = com.shomer.messages.util.SettingsBackup.readFromUri(context, uri)
                 ?: return Outcome(false, context.getString(
                     com.shomer.messages.R.string.err_not_settings_file))
-            com.shomer.messages.util.SettingsBackup.apply(context, parsed)
-            Outcome(true, null, settingsApplied = true)
+            val result = com.shomer.messages.util.SettingsBackup.apply(context, parsed)
+            val note = if (result.protected > 0) context.getString(
+                if (result.applied > 0) com.shomer.messages.R.string.restore_settings_applied_safe
+                else com.shomer.messages.R.string.restore_settings_only_protected
+            ) else null
+            Outcome(true, note, settingsApplied = result.applied > 0)
         } catch (e: Exception) {
             Outcome(false, reasonFor(context, e, reading = true))
         } catch (e: OutOfMemoryError) {
@@ -159,33 +164,9 @@ object BackupHelper {
 
     // ---------------------------------------------------------------- export
 
-    suspend fun export(
-        context: Context, uri: Uri, content: Content = Content.ALL,
-        progress: Progress = Progress { _, _ -> }
-    ): Outcome {
-        var staged: File? = null
-        return try {
-            // Validate every attachment before touching the selected
-            // destination. The picker may have selected an existing backup.
-            val complete = File.createTempFile("message_backup_", ".pending", context.cacheDir)
-            staged = complete
-            complete.outputStream().use { exportToStream(context, it, content, progress) }
-            val out = context.contentResolver.openOutputStream(uri, "wt")
-                ?: return Outcome(false, context.getString(com.shomer.messages.R.string.err_cant_write))
-            out.use { target -> complete.inputStream().use { it.copyTo(target) } }
-            Outcome(true)
-        } catch (e: Cancelled) {
-            throw e
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Outcome(false, reasonFor(context, e, reading = false))
-        } catch (e: OutOfMemoryError) {
-            Outcome(false, reasonFor(context, e, reading = false))
-        } finally {
-            staged?.delete()
-        }
-    }
+    // There is deliberately no arbitrary URI writer. A SAF result can point
+    // at an existing document and providers do not guarantee atomic replace.
+    // Exports use exportToDownloads/openNew, which publishes a new version.
 
     /** Thrown from a progress callback when the user pressed Cancel. */
     class Cancelled : Exception("cancelled")
@@ -290,6 +271,8 @@ object BackupHelper {
         val repo = Repo.get(context)
         progress.report(-1, null)
         val convos = repo.db.conversations().all()           // small: one row per chat
+        val conversationIds = convos.mapTo(HashSet()) { it.id }
+        val writtenMessageIds = HashSet<Long>()
         val keywords = repo.db.keywords().all()
         val prefs = com.shomer.messages.util.Prefs.get(context)
         val archivedDrafts = HashMap<Long, DraftBackup.Export>()
@@ -406,6 +389,12 @@ object BackupHelper {
             if (page.isEmpty()) break
             val pageSeen = ProviderMessageIdentity.backupSeen(context, page)
             for (m in page) {
+                // Do not publish an archive the reader would reject if a new
+                // conversation arrived after the conversation list was captured.
+                if (m.convoId !in conversationIds || !writtenMessageIds.add(m.id)) {
+                    throw RestoreArchiveGraph.Changed()
+                }
+                if (writtenMessageIds.size > RestoreArchiveGraph.MAX_MESSAGES) throw RestoreTooLarge()
                 w.beginObject()
                 w.name("id").value(m.id)
                 w.name("convoId").value(m.convoId)
@@ -447,7 +436,7 @@ object BackupHelper {
                 val page = repo.db.parts().pageAfter(lastId, PAGE)
                 if (page.isEmpty()) break
                 for (p in page) {
-                    if (!includeBackupPart(repo, p, content)) continue
+                    if (p.messageId !in writtenMessageIds) continue
                     w.beginObject()
                     w.name("messageId").value(p.messageId)
                     w.name("mimeType").value(p.mimeType)
@@ -527,7 +516,7 @@ object BackupHelper {
                 if (page.isEmpty()) break
                 for (p in page) {
                     tick()
-                    if (!includeBackupPart(repo, p, content)) continue
+                    if (p.messageId !in writtenMessageIds) continue
                     val name = AttachmentCompleteness.archiveEntry(p.id, File(p.filePath).name)
                     progress.report((done * 100L / total).toInt().coerceAtMost(100), p.fileName)
                     zip.putNextEntry(ZipEntry("parts/$name"))
@@ -553,11 +542,6 @@ object BackupHelper {
         }
         zip.finish()
         zip.flush()
-    }
-
-    private suspend fun includeBackupPart(repo: Repo, part: PartEntity, content: Content): Boolean {
-        val parent = repo.db.messages().byId(part.messageId) ?: return false
-        return content == Content.ALL || (content == Content.MMS && parent.isMms)
     }
 
     fun canRestoreMessages(context: Context): Boolean =
@@ -636,6 +620,7 @@ object BackupHelper {
             if (!draftStage.mkdir()) throw java.io.IOException("cannot stage drafts")
             val budget = RestoreBudget(checkCancelled = { if (cancelled()) throw Cancelled() })
             var sawData = false
+            val archiveSections = HashSet<String>()
 
             context.contentResolver.openInputStream(uri)?.use { raw ->
                 ZipInputStream(raw.buffered()).use { zip ->
@@ -656,12 +641,16 @@ object BackupHelper {
                             val r = JsonReader(InputStreamReader(expanded, Charsets.UTF_8))
                             r.beginObject()
                             while (r.hasNext()) {
-                                when (r.nextName()) {
+                                val section = r.nextName()
+                                if (section in RestoreArchiveGraph.identitySections && !archiveSections.add(section)) {
+                                    throw java.util.zip.ZipException("duplicate backup section")
+                                }
+                                when (section) {
                                     "conversations" -> {
                                         r.beginArray()
                                         while (r.hasNext()) {
                                             budget.record()
-                                            var id = 0L; var key = ""; var addrs = ""; var names = ""
+                                            var id: Long? = null; var key = ""; var addrs = ""; var names = ""
                                             var photo = ""; var isGroup = false; var mode = 0
                                             var snippet = ""; var sDate = 0L; var sMine = false; var unread = 0
                                             var pinned = false; var archived = false; var muted = false
@@ -670,7 +659,7 @@ object BackupHelper {
                                             var snapshot: DraftBackup.Snapshot? = null
                                             r.beginObject()
                                             while (r.hasNext()) when (r.nextName()) {
-                                                "id" -> id = r.nextLong()
+                                                "id" -> id = RestoreArchiveGraph.positiveId(id, r.nextLong())
                                                 "convoKey" -> key = r.nextString()
                                                 "addresses" -> addrs = r.nextString()
                                                 "cachedNames" -> names = r.nextString()
@@ -697,7 +686,7 @@ object BackupHelper {
                                                 else -> r.skipValue()
                                             }
                                             r.endObject()
-                                            convos.add(RConvo(id, ConversationEntity(
+                                            convos.add(RConvo(RestoreArchiveGraph.requiredId(id), ConversationEntity(
                                                 convoKey = key, addresses = addrs, cachedNames = names,
                                                 cachedPhotoUri = photo, isGroup = isGroup, groupMode = mode,
                                                 customName = customName,
@@ -717,7 +706,7 @@ object BackupHelper {
                                         r.beginArray()
                                         while (r.hasNext()) {
                                             budget.record()
-                                            var id = 0L; var convoId = 0L; var address = ""; var body = ""
+                                            var id: Long? = null; var convoId: Long? = null; var address = ""; var body = ""
                                             var date = 0L; var isMine = false; var status = 0; var read = true
                                             var locked = false; var deletedAt: Long? = null; var isMms = false
                                             var subId = -1; var scheduledAt: Long? = null; var blocked = false
@@ -726,8 +715,8 @@ object BackupHelper {
                                             var seen: Boolean? = null
                                             r.beginObject()
                                             while (r.hasNext()) when (r.nextName()) {
-                                                "id" -> id = r.nextLong()
-                                                "convoId" -> convoId = r.nextLong()
+                                                "id" -> id = RestoreArchiveGraph.positiveId(id, r.nextLong())
+                                                "convoId" -> convoId = RestoreArchiveGraph.positiveId(convoId, r.nextLong())
                                                 "address" -> address = r.nextString()
                                                 "body" -> body = r.nextString()
                                                 "date" -> date = r.nextLong()
@@ -747,7 +736,8 @@ object BackupHelper {
                                                 else -> r.skipValue()
                                             }
                                             r.endObject()
-                                            messages.add(RMsg(id, convoId, MessageEntity(
+                                            messages.add(RMsg(RestoreArchiveGraph.requiredId(id),
+                                                RestoreArchiveGraph.requiredId(convoId), MessageEntity(
                                                 convoId = 0, address = address, body = body, date = date,
                                                 isMine = isMine, status = status, read = read, locked = locked,
                                                 deletedAt = deletedAt, isMms = isMms, subId = subId,
@@ -762,18 +752,25 @@ object BackupHelper {
                                         r.beginArray()
                                         while (r.hasNext()) {
                                             budget.record()
-                                            var mid = 0L; var mime = ""; var name = ""; var stored = ""; var size = 0L
+                                            var mid: Long? = null; var mime = ""; var name = ""; var stored: String? = null; var size: Long? = null
                                             r.beginObject()
                                             while (r.hasNext()) when (r.nextName()) {
-                                                "messageId" -> mid = r.nextLong()
+                                                "messageId" -> mid = RestoreArchiveGraph.positiveId(mid, r.nextLong())
                                                 "mimeType" -> mime = r.nextString()
                                                 "fileName" -> name = r.nextString()
-                                                "storedName" -> stored = r.nextString()
-                                                "size" -> size = r.nextLong()
+                                                "storedName" -> {
+                                                    if (stored != null) throw java.util.zip.ZipException("duplicate part file key")
+                                                    stored = r.nextString()
+                                                }
+                                                "size" -> {
+                                                    if (size != null) throw java.util.zip.ZipException("duplicate part file size")
+                                                    size = r.nextLong()
+                                                }
                                                 else -> r.skipValue()
                                             }
                                             r.endObject()
-                                            parts.add(RestorePart(mid, mime, name, stored, size))
+                                            parts.add(RestorePart(RestoreArchiveGraph.requiredId(mid), mime, name,
+                                                stored ?: throw java.util.zip.ZipException("missing part file key"), size ?: 0L))
                                         }
                                         r.endArray()
                                     }
@@ -875,6 +872,11 @@ object BackupHelper {
                 return Outcome(false, context.getString(com.shomer.messages.R.string.err_empty_backup))
             }
             // Validate every declared file before any native or Room write.
+            RestoreArchiveGraph.validate(convos.asSequence().map { it.oldId },
+                messages.asSequence().map { it.oldId to it.oldConvoId },
+                parts.asSequence().map { RestoreArchiveGraph.Part(it.oldMessageId, it.storedName, it.size) },
+                stagedSize = { key -> File(stage, key).takeIf { it.isFile }?.length() },
+                cancelled = { if (cancelled()) throw Cancelled() })
             // Malformed draft data is not an excuse to silently restore text only.
             val draftEntries = HashSet<String>()
             for (draft in convos.asSequence().map { it.draft } + listOfNotNull(newDraft).asSequence()) {
@@ -1404,11 +1406,11 @@ object BackupHelper {
             ChangeBus.ping()
 
             // settings saved inside the backup (v3+)
-            var applied = false
-            settings?.let {
-                applied = try {
-                    com.shomer.messages.util.SettingsBackup.apply(context, it); true
-                } catch (_: Exception) { false }
+            val settingsResult = settings?.let {
+                try {
+                    com.shomer.messages.util.SettingsBackup.apply(context, it)
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                  catch (_: Exception) { null }
             }
             progress.report(100, null)
             val summary = context.getString(com.shomer.messages.R.string.restore_summary,
@@ -1417,13 +1419,17 @@ object BackupHelper {
                 "\n" + context.getString(com.shomer.messages.R.string.restore_drafts_summary,
                     draftsRestored, existingDraftsKept, draftsNotRestored)
             } else ""
-            val settingsSummary = if (settingsPresent && !applied) {
-                "\n" + context.getString(com.shomer.messages.R.string.restore_settings_skipped)
-            } else ""
+            val settingsSummary = when {
+                settingsPresent && settingsResult == null ->
+                    "\n" + context.getString(com.shomer.messages.R.string.restore_settings_skipped)
+                settingsResult != null && settingsResult.protected > 0 ->
+                    "\n" + context.getString(com.shomer.messages.R.string.restore_settings_protected)
+                else -> ""
+            }
             val importSummary = if (importResult.complete) "" else "\n" +
                 context.getString(com.shomer.messages.R.string.restore_incomplete_import)
             Outcome(importResult.complete, summary + draftSummary + settingsSummary + importSummary,
-                settingsApplied = applied)
+                settingsApplied = (settingsResult?.applied ?: 0) > 0)
         } catch (_: RestoreRoleLost) {
             restoreRoleRequired(context)
         } catch (_: RestoreStoreUnavailable) {

@@ -4,6 +4,20 @@ plugins {
     id("org.jetbrains.kotlin.kapt")
 }
 
+val releaseSigningNames = listOf(
+    "SIGNING_KEYSTORE_PATH", "SIGNING_KEYSTORE_PASSWORD", "SIGNING_KEY_ALIAS", "SIGNING_KEY_PASSWORD"
+)
+val releaseSigning = releaseSigningNames.associateWith { providers.environmentVariable(it).orNull }
+val hasReleaseSigning = releaseSigning.values.any { !it.isNullOrBlank() }
+if (hasReleaseSigning && releaseSigning.values.any { it.isNullOrBlank() }) {
+    throw GradleException("Release signing is incomplete. Set all four SIGNING_* values, or unset them all for an unsigned APK.")
+}
+val releaseStore = if (hasReleaseSigning) {
+    file(requireNotNull(releaseSigning.getValue("SIGNING_KEYSTORE_PATH"))).also {
+        if (!it.isFile || !it.canRead()) throw GradleException("The configured release keystore is not a readable file.")
+    }
+} else null
+
 android {
     namespace = "com.shomer.messages"
     compileSdk = 34
@@ -18,13 +32,12 @@ android {
     }
 
     signingConfigs {
-        create("release") {
-            val ksPath = System.getenv("SIGNING_KEYSTORE_PATH")
-            if (ksPath != null && file(ksPath).exists()) {
-                storeFile = file(ksPath)
-                storePassword = System.getenv("SIGNING_KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("SIGNING_KEY_ALIAS")
-                keyPassword = System.getenv("SIGNING_KEY_PASSWORD")
+        if (releaseStore != null) {
+            create("release") {
+                storeFile = releaseStore
+                storePassword = releaseSigning.getValue("SIGNING_KEYSTORE_PASSWORD")
+                keyAlias = releaseSigning.getValue("SIGNING_KEY_ALIAS")
+                keyPassword = releaseSigning.getValue("SIGNING_KEY_PASSWORD")
             }
         }
     }
@@ -32,8 +45,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            val ks = signingConfigs.getByName("release")
-            signingConfig = if (ks.storeFile != null) ks else signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
         }
         debug {
             applicationIdSuffix = ".debug"

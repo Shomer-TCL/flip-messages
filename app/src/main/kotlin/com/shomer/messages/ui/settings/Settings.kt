@@ -993,9 +993,9 @@ class SettingsActivity : BaseActivity() {
             val uri = data?.data ?: return
             if (resultCode != android.app.Activity.RESULT_OK) return
             when (requestCode) {
-                // 301 (system "save as") is no longer started; kept for a
-                // result that arrives after an app update
-                301 -> runBackupTask(exporting = true, uri = uri)
+                // A late result from an older version must never overwrite a document.
+                301 -> com.shomer.messages.ui.DsmsToast.makeText(requireContext(), R.string.backup_use_new_file,
+                    android.widget.Toast.LENGTH_LONG).show()
                 REQ_PICK_BACKUP -> confirmRestore(BackupHelper.FileKind.BACKUP, uri, displayName(uri))
                 REQ_PICK_SETTINGS -> confirmRestore(BackupHelper.FileKind.SETTINGS, uri, displayName(uri))
             }
@@ -1139,7 +1139,7 @@ class SettingsActivity : BaseActivity() {
                     .setTitle(R.string.restore_title)
                     .setView(com.shomer.messages.ui.Dialogs.scrollableMessageText(
                         requireActivity(), text))
-                    .setPositiveButton(R.string.restore) { _, _ -> runBackupTask(exporting = false, uri = uri) }
+                    .setPositiveButton(R.string.restore) { _, _ -> runRestoreTask(uri) }
                     .setNegativeButton(android.R.string.cancel, null)
                     .show()
             } else {
@@ -1166,7 +1166,7 @@ class SettingsActivity : BaseActivity() {
                     .setPositiveButton(android.R.string.ok, null)
                     .setOnDismissListener {
                         // rebuild the screen so theme / sizes / keys take effect
-                        if (out.ok && !act.isFinishing) act.recreate()
+                        if (out.settingsApplied && !act.isFinishing) act.recreate()
                     }
                     .show()
             }
@@ -1177,28 +1177,21 @@ class SettingsActivity : BaseActivity() {
             com.shomer.messages.ui.TaskDialogs.attach(requireActivity())
         }
 
-        private fun runBackupTask(exporting: Boolean, uri: android.net.Uri) {
+        private fun runRestoreTask(uri: android.net.Uri) {
             val ctx = requireContext()
             val bt = com.shomer.messages.util.BackgroundTasks
             if (bt.running) { attachTaskDialog(); return }
-            val okRes = if (exporting) R.string.backup_done else R.string.restore_done
-            val failRes = if (exporting) R.string.backup_failed else R.string.restore_failed
-            if (!bt.start(ctx, if (exporting) R.string.backing_up else R.string.restoring, okRes, failRes)) return
+            if (!bt.start(ctx, R.string.restoring, R.string.restore_done, R.string.restore_failed)) return
             bt.cancellable = true
             attachTaskDialog()
             bt.scope.launch {
-                val reporter = com.shomer.messages.data.BackupHelper.Progress { p, d ->
-                    if (exporting && bt.cancelRequested) throw BackupHelper.Cancelled()
-                    bt.report(p, d)
-                }
                 val out = try {
-                    if (exporting) BackupHelper.export(ctx.applicationContext, uri, BackupHelper.Content.ALL, reporter)
-                    else BackupHelper.restore(ctx.applicationContext, uri, reporter,
+                    BackupHelper.restore(ctx.applicationContext, uri, BackupHelper.Progress(bt::report),
                         cancelled = { bt.cancelRequested }, stopNotAllowed = { bt.cancellable = false })
-                } catch (e: BackupHelper.Cancelled) {
-                    BackupHelper.Outcome(true, ctx.getString(R.string.backup_cancelled), cancelled = true)
-                } catch (e: Throwable) {
-                    BackupHelper.Outcome(false, BackupHelper.reasonFor(ctx.applicationContext, e, reading = !exporting))
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    BackupHelper.Outcome(false, BackupHelper.reasonFor(ctx.applicationContext, e, reading = true))
                 }
                 bt.finish(out.ok, out.message, out.settingsApplied, out.cancelled)
             }

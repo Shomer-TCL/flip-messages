@@ -120,6 +120,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        cameraCapture.restore(savedInstanceState)
         binding = ActivityThreadBinding.inflate(layoutInflater)
         setContentView(binding.root)
         repo = Repo.get(this)
@@ -541,28 +542,33 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     private suspend fun copyParts(
         parts: List<com.shomer.messages.data.PartEntity>,
-        enforceOneMessageLimits: Boolean
+        forwardToken: String
     ): List<Triple<String, String, String>> = withContext(kotlinx.coroutines.Dispatchers.IO) {
-        val dir = File(filesDir, "parts").apply { mkdirs() }
         val files = ArrayList<Triple<String, String, String>>()
         try {
-            if (enforceOneMessageLimits && parts.size > com.shomer.messages.util.AttachLimits.MAX_ITEMS) {
+            if (parts.size > com.shomer.messages.util.AttachLimits.MAX_ITEMS) {
                 throw ForwardTooLarge()
             }
-            for (part in parts) {
-                val copy = File.createTempFile("fwd_", ".part", dir)
+            var remaining = ForwardHandoff.MAX_PART_BYTES
+            for ((index, part) in parts.withIndex()) {
+                if (remaining <= 0L || part.size > remaining) throw ForwardTooLarge()
+                val copy = ForwardHandoff.part(this@ThreadActivity, forwardToken, index)
+                if (!copy.createNewFile()) throw java.io.IOException("forward part already exists")
                 val size = try {
-                    copy.outputStream().use { repo.writeCompleteAttachment(part, it) }
+                    copy.outputStream().use { output ->
+                        val bounded = ForwardHandoff.boundedOutput(output, remaining) { ForwardTooLarge() }
+                        repo.writeCompleteAttachment(part, bounded)
+                    }
                 } catch (e: Throwable) {
                     copy.delete()
                     throw e
                 }
-                if (enforceOneMessageLimits &&
-                    !com.shomer.messages.util.AttachLimits.fits(this@ThreadActivity, files, part.mimeType, size)
+                if (!com.shomer.messages.util.AttachLimits.fits(this@ThreadActivity, files, part.mimeType, size)
                 ) {
                     copy.delete()
                     throw ForwardTooLarge()
                 }
+                remaining -= size
                 files.add(Triple(copy.absolutePath, part.mimeType, part.fileName))
             }
             files
@@ -576,6 +582,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         val res = when (e) {
             is com.shomer.messages.data.MissingMessageAttachment -> R.string.forward_missing_attachment
             is ForwardTooLarge -> R.string.forward_attachments_too_large
+            is ForwardHandoff.TooLarge -> R.string.forward_text_too_large
             else -> R.string.forward_not_queued
         }
         com.shomer.messages.ui.DsmsToast.makeText(this, res, Toast.LENGTH_LONG).show()
@@ -680,25 +687,28 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     /** Open a complete staged forward, or do not open a composer at all. */
     private fun forwardManyToNew(picked: List<MessageRow>, exit: Boolean = true) {
         lifecycleScope.launch {
+            val token = ForwardHandoff.newToken()
+            var launched = false
             try {
                 val sources = picked.map { currentForwardSource(it) }
-                val atts = copyParts(sources.flatMap { it.parts }, enforceOneMessageLimits = true)
-                val text = sources.map { it.msg.body.trim() }.filter { it.isNotEmpty() }.joinToString("\n\n")
-                try {
-                    startActivity(Intent(this@ThreadActivity, ComposeActivity::class.java)
-                        .putExtra("prefill_body", text)
-                        .putStringArrayListExtra(EXTRA_SHARED_PATHS, ArrayList(atts.map { it.first }))
-                        .putStringArrayListExtra(EXTRA_SHARED_MIMES, ArrayList(atts.map { it.second }))
-                        .putStringArrayListExtra(EXTRA_SHARED_NAMES, ArrayList(atts.map { it.third })))
-                } catch (e: Exception) {
-                    withContext(kotlinx.coroutines.Dispatchers.IO) { atts.forEach { File(it.first).delete() } }
-                    throw e
+                val text = buildString { sources.forEach { ForwardHandoff.appendBody(this, it.msg.body) } }
+                val atts = copyParts(sources.flatMap { it.parts }, token)
+                withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    ForwardHandoff.stage(applicationContext, token, ForwardHandoff.State(text, atts))
                 }
+                startActivity(Intent(this@ThreadActivity, ComposeActivity::class.java)
+                    .putExtra(ForwardHandoff.EXTRA_TOKEN, token))
+                launched = true
                 if (exit) exitSelection()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 reportForwardFailure(e)
+            } finally {
+                if (!launched) withContext(kotlinx.coroutines.NonCancellable + kotlinx.coroutines.Dispatchers.IO) {
+                    ForwardHandoff.abandon(applicationContext, token,
+                        (0 until com.shomer.messages.util.AttachLimits.MAX_ITEMS).map { ForwardHandoff.part(this@ThreadActivity, token, it) })
+                }
             }
         }
     }
@@ -859,6 +869,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        cameraCapture.save(outState)
         saveDraft()
         val viewport = currentViewport()
         val anchor = windowMessages.firstOrNull { it.id == viewport.viewportId }
@@ -1525,6 +1536,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     override fun onDestroy() {
+        if (isFinishing) cameraCapture.abandon(this)
         draftRunnable?.let(draftHandler::removeCallbacks)
         holdToRecord.cancel()
         super.onDestroy()
@@ -1999,7 +2011,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     // the phone's own Contacts and Music apps
                     // (our in-app lists only as a fallback when there is none)
                     // Camera: in-app Photo / Video choice, then the camera app
-                    1 -> CameraCapture.choose(this, pendingAttachments)
+                    1 -> cameraCapture.choose(this, { pendingAttachments }, ::cameraOwner)
                     2 -> pickContactAttachment()
                     3 -> pickAudioFromMusicApp()
                     4 -> pickFileAttachment()
@@ -2136,22 +2148,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
     }
 
-    private var cameraOutPath: String? = null
-
-    /** Full-resolution camera capture straight into attachment staging. */
-    private fun cameraImageIntent(): Intent? = try {
-        val dir = java.io.File(filesDir, "parts").apply { mkdirs() }
-        val out = java.io.File(dir, "cam_${System.currentTimeMillis()}.jpg")
-        cameraOutPath = out.absolutePath
-        val uri = androidx.core.content.FileProvider.getUriForFile(
-            this, "$packageName.fileprovider", out
-        )
-        Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE).apply {
-            putExtra(android.provider.MediaStore.EXTRA_OUTPUT, uri)
-            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-                Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-    } catch (_: Exception) { null }
+    private val cameraCapture = CameraCapture()
+    private fun cameraOwner(): String? = draftGeneration
+        ?.takeIf { convoId > 0 && prefs.storedDraft(convoId).generation == it }
+        ?.let { "thread:$convoId:$it" }
 
     /** Files: the system file picker directly (ACTION_OPEN_DOCUMENT goes
      *  straight to it; GET_CONTENT + chooser listed every app twice). If
@@ -2247,24 +2247,13 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             return
         }
         if (requestCode == CameraCapture.REQ) {
-            CameraCapture.onResult(this, resultCode, data, pendingAttachments,
-                add = { p, m, n -> addAttachment(p, m, n) },
-                fromUri = { deliverPicked(listOf(it)) })
+            cameraCapture.onResult(this, resultCode, data, { pendingAttachments }, ::cameraOwner, stagingJob) { p, m, n -> addAttachment(p, m, n) }?.let { stagingJob = it }
             return
         }
         if (requestCode == 201 && resultCode == RESULT_OK) {
             val uris = ArrayList<android.net.Uri>()
             uris.addAll(InAppPickers.resultUris(this, data))
-            if (uris.isEmpty()) {
-                // camera capture with EXTRA_OUTPUT returns no uri — the photo
-                // is already in our staging file
-                val cam = cameraOutPath?.let { java.io.File(it) }
-                cameraOutPath = null
-                if (cam != null && cam.exists() && cam.length() > 0) {
-                    addAttachment(cam.absolutePath, "image/jpeg", cam.name)
-                }
-                return
-            }
+            if (uris.isEmpty()) return
             val previous = stagingJob
             stagingJob = lifecycleScope.launch {
                 previous?.join()
@@ -2337,10 +2326,11 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     .show()
                 return
             }
-            MsgStatus.SCHEDULED -> {
+            MsgStatus.SCHEDULED, MsgStatus.SCHEDULE_MISSED -> {
                 val items = arrayOf(getString(R.string.send_now), getString(R.string.cancel_schedule),
                     getString(R.string.message_options))
                 DsmsAlertBuilder(this)
+                    .apply { if (m.status == MsgStatus.SCHEDULE_MISSED) setTitle(R.string.status_schedule_missed) }
                     .setItems(items) { _, which ->
                         when (which) {
                             0 -> lifecycleScope.launch { repo.sendScheduledNow(m.id) }
@@ -2690,7 +2680,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 }
             }
             MsgStatus.CANCELED, MsgStatus.SEND_INTERRUPTED -> items += getString(R.string.resend) to { lifecycleScope.launch { repo.retry(m.id) } }
-            MsgStatus.SCHEDULED -> {
+            MsgStatus.SCHEDULED, MsgStatus.SCHEDULE_MISSED -> {
                 items += getString(R.string.send_now) to { lifecycleScope.launch { repo.sendScheduledNow(m.id) } }
                 items += getString(R.string.cancel_schedule) to { lifecycleScope.launch { repo.cancelScheduled(m.id) } }
             }

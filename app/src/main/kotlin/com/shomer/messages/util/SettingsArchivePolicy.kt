@@ -58,6 +58,14 @@ internal object SettingsArchivePolicy {
         else -> null
     }
 
+    /** Backups may contain these values, but importing them is not consent
+     * to delete old data, send automatic replies, or change carrier traffic. */
+    fun mustChooseOnDevice(key: String): Boolean = key.startsWith("ar_") || key in setOf(
+        "auto_delete_old", "auto_delete_keep", "bin_retention", "auto_download_mms",
+        "delivery_reports", "request_read_reports", "respond_delivery", "respond_read_reports_opt_in",
+        "mms_client_profile", "mms_custom_ua", "mms_custom_uaprof"
+    )
+
     fun validates(key: String, value: Any): Boolean = when (type(key)) {
         "b" -> value is Boolean
         "ss" -> value is Set<*> && value.size <= MAX_SET &&

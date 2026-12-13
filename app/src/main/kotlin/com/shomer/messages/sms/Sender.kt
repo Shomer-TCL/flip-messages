@@ -374,6 +374,7 @@ object Sender {
         MsgStatus.FAILED -> context.getString(com.shomer.messages.R.string.status_failed)
         MsgStatus.CANCELED -> context.getString(com.shomer.messages.R.string.status_canceled)
         MsgStatus.SCHEDULED -> context.getString(com.shomer.messages.R.string.status_scheduled)
+        MsgStatus.SCHEDULE_MISSED -> context.getString(R.string.status_schedule_missed)
         MsgStatus.READ_BY_RECIPIENT -> context.getString(com.shomer.messages.R.string.status_read)
         else -> ""
     }

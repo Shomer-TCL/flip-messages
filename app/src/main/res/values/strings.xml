@@ -771,7 +771,7 @@
     <string name="settings_saved">Settings saved.</string>
     <string name="settings_saved_to">Settings saved to %1$s</string>
     <string name="settings_restored">Settings restored.</string>
-    <string name="restore_settings_confirm">Put back the settings from %1$s? Your current settings will be replaced.</string>
+    <string name="restore_settings_confirm">Put back the settings from %1$s? Automatic deletion, auto-reply, and carrier options on this device will not change.</string>
     <string name="restore_confirm_file">Restore from %1$s? Settings saved in it will also be put back.</string>
     <string name="backup_what">Back up what?</string>
     <string name="backup_sms_only">SMS only</string>

@@ -16,7 +16,9 @@ class ThreadDraftWiringTest {
         assertTrue(source.contains("binding.composeInput.setSelection(stored.start, stored.end)"))
         assertTrue(source.contains("DraftPrompt.decode(stored.attachments)"))
         assertFalse(Regex("composeInput\\.setText\\(\\s*[^)]*\\.draft\\b").containsMatchIn(source))
-        assertTrue(Regex("onSaveInstanceState[^\\n]*\\n\\s*saveDraft\\(\\)").containsMatchIn(source))
+        val saveState = source.substringAfter("override fun onSaveInstanceState(outState: Bundle) {", "")
+            .substringBefore("super.onSaveInstanceState(outState)", "")
+        assertTrue("draft must save before the platform state", "saveDraft()" in saveState)
 
         val xml = DocumentBuilderFactory.newInstance().apply {
             setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)

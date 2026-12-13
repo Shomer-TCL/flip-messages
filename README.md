@@ -43,13 +43,14 @@ state. See [backup format and limits](docs/BACKUP-FORMAT.md#restore-phases).
 Needs JDK 17 and the Android SDK.
 
 ```
-./gradlew assembleRelease        # app/build/outputs/apk/release/app-release.apk
+./gradlew assembleRelease        # app-release-unsigned.apk when no release key is configured
 ./gradlew assembleDebug          # app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Release signing reads `SIGNING_KEYSTORE_PATH`, `SIGNING_KEYSTORE_PASSWORD`,
-`SIGNING_KEY_ALIAS` and `SIGNING_KEY_PASSWORD` from the environment; without them the
-release build is signed with the debug key. The app has no in-app updater; Shomer
+Set all four environment variables for a signed release: `SIGNING_KEYSTORE_PATH`,
+`SIGNING_KEYSTORE_PASSWORD`, `SIGNING_KEY_ALIAS`, and `SIGNING_KEY_PASSWORD`.
+With none set, the release APK is unsigned. An incomplete configuration fails
+rather than signing with the debug key. The app has no in-app updater; Shomer
 updates come from the phone's own updater.
 
 Design notes from upstream are in `docs/`.

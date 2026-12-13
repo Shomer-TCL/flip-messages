@@ -50,6 +50,9 @@ class ComposeActivity : BaseActivity() {
     private var choosingNumber = false
     private var usesNewDraft = false
     private var newDraftGeneration: Long? = null
+    private var forwardToken: String? = null
+    private var forwardOwner: String? = null
+    private var discardForward = false
     private val supportedExternalActions = setOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE, Intent.ACTION_SENDTO, Intent.ACTION_VIEW)
     private val newDraftState by lazy { getSharedPreferences("new_message_draft", MODE_PRIVATE) }
     /** HOLD OK/center in the message box: record a voice note; release attaches it. */
@@ -70,6 +73,7 @@ class ComposeActivity : BaseActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        cameraCapture.restore(savedInstanceState)
         if (!com.shomer.messages.util.UserStorage.isUnlocked(this) ||
             (externalEntry && intent.action !in supportedExternalActions)) {
             finish()
@@ -164,38 +168,75 @@ class ComposeActivity : BaseActivity() {
             }
         }
 
-        usesNewDraft = savedInstanceState?.getBoolean("uses_new_draft")
-            ?: (!externalEntry && intent.action == null && !intent.hasExtra("prefill_body") &&
-                !intent.hasExtra(ThreadActivity.EXTRA_SHARED_PATHS))
-        if (usesNewDraft) {
-            newDraftGeneration = savedInstanceState?.takeIf { it.containsKey("new_draft_generation") }
-                ?.getLong("new_draft_generation") ?: prefs.storedDraft(NEW_DRAFT_ID).generation
-        }
-        if (savedInstanceState == null) {
-            handleIncomingIntent()
-            if (usesNewDraft && recipients.isEmpty() && binding.bodyInput.text.isNullOrBlank() && pendingAttachments.isEmpty()) {
-                val p = Prefs.get(this)
-                val draft = p.storedDraft(NEW_DRAFT_ID)
-                newDraftGeneration = draft.generation
-                binding.bodyInput.setText(draft.text)
-                binding.bodyInput.setSelection(draft.start, draft.end)
-                pendingAttachments.addAll(DraftPrompt.decode(draft.attachments))
-                val legacy = draft.recipients == null && draft.generation == 0L
-                val committed = draft.recipients ?: if (legacy) newDraftState.getString("recipients", "").orEmpty() else ""
-                committed.split('|').filterTo(recipients) { isValidRecipient(it) }
-                groupMode = draft.groupMode ?: if (legacy) newDraftState.getInt("group_mode", groupMode) else groupMode
-                if (draft.recipientQuery.isNotBlank()) {
-                    binding.recipientInput.setText(draft.recipientQuery)
-                    binding.recipientInput.setSelection(draft.recipientQuery.length)
-                }
+        forwardToken = if (!externalEntry && intent.action == null) intent.getStringExtra(ForwardHandoff.EXTRA_TOKEN) else null
+        if (forwardToken != null) {
+            // TextView's automatic saved state includes its complete editable text.
+            // The forward snapshot belongs in app-private storage, not a Bundle.
+            binding.bodyInput.isSaveEnabled = false
+            binding.bodyInput.isSaveFromParentEnabled = false
+            binding.recipientInput.isSaveEnabled = false
+            binding.recipientInput.isSaveFromParentEnabled = false
+            binding.bodyInput.filters = binding.bodyInput.filters + android.text.InputFilter.LengthFilter(ForwardHandoff.MAX_TEXT)
+            binding.recipientInput.filters = binding.recipientInput.filters + android.text.InputFilter.LengthFilter(2048)
+            val opened = runCatching {
+                ForwardHandoff.open(this, requireNotNull(forwardToken), savedInstanceState?.getString("forward_owner"))
+            }.getOrNull()
+            if (opened == null) {
+                draftDone = true
+                toastShort(R.string.forward_handoff_unavailable)
+                finish()
+                return
             }
+            forwardOwner = opened.first
+            val state = opened.second
+            if (state.attachments.any { ComposeAttachments.ownedPart(this, it.first)?.length()?.let { n -> n > 0 } != true }) {
+                draftDone = true
+                toastShort(R.string.forward_missing_attachment)
+                finish()
+                return
+            }
+            binding.bodyInput.setText(state.text)
+            binding.bodyInput.setSelection(state.start.coerceIn(0, state.text.length),
+                state.end.coerceIn(0, state.text.length))
+            pendingAttachments.addAll(state.attachments)
+            state.recipients.filterTo(recipients, ::isValidRecipient)
+            binding.recipientInput.setText(state.query)
+            binding.recipientInput.setSelection(state.query.length)
+            if (state.mode == GroupMode.GROUP_MMS || state.mode == GroupMode.BROADCAST) groupMode = state.mode
         } else {
-            savedInstanceState.getStringArrayList("recipients")?.let { recipients.addAll(it) }
-            pendingAttachments.addAll(DraftPrompt.decode(savedInstanceState.getString("attachments").orEmpty()))
-            groupMode = savedInstanceState.getInt("group_mode", groupMode)
-            externalShareFinished = savedInstanceState.getBoolean("share_finished")
-            savedInstanceState.getStringArrayList("handled_share_uris")?.let(handledShareUris::addAll)
-            if (externalEntry && isShareIntent() && !externalShareFinished) handleIncomingIntent(restoreShare = true)
+            usesNewDraft = savedInstanceState?.getBoolean("uses_new_draft")
+                ?: (!externalEntry && intent.action == null &&
+                    !intent.hasExtra(ThreadActivity.EXTRA_SHARED_PATHS))
+            if (usesNewDraft) {
+                newDraftGeneration = savedInstanceState?.takeIf { it.containsKey("new_draft_generation") }
+                    ?.getLong("new_draft_generation") ?: prefs.storedDraft(NEW_DRAFT_ID).generation
+            }
+            if (savedInstanceState == null) {
+                handleIncomingIntent()
+                if (usesNewDraft && recipients.isEmpty() && binding.bodyInput.text.isNullOrBlank() && pendingAttachments.isEmpty()) {
+                    val p = Prefs.get(this)
+                    val draft = p.storedDraft(NEW_DRAFT_ID)
+                    newDraftGeneration = draft.generation
+                    binding.bodyInput.setText(draft.text)
+                    binding.bodyInput.setSelection(draft.start, draft.end)
+                    pendingAttachments.addAll(DraftPrompt.decode(draft.attachments))
+                    val legacy = draft.recipients == null && draft.generation == 0L
+                    val committed = draft.recipients ?: if (legacy) newDraftState.getString("recipients", "").orEmpty() else ""
+                    committed.split('|').filterTo(recipients) { isValidRecipient(it) }
+                    groupMode = draft.groupMode ?: if (legacy) newDraftState.getInt("group_mode", groupMode) else groupMode
+                    if (draft.recipientQuery.isNotBlank()) {
+                        binding.recipientInput.setText(draft.recipientQuery)
+                        binding.recipientInput.setSelection(draft.recipientQuery.length)
+                    }
+                }
+            } else {
+                savedInstanceState.getStringArrayList("recipients")?.let { recipients.addAll(it) }
+                pendingAttachments.addAll(DraftPrompt.decode(savedInstanceState.getString("attachments").orEmpty()))
+                groupMode = savedInstanceState.getInt("group_mode", groupMode)
+                externalShareFinished = savedInstanceState.getBoolean("share_finished")
+                savedInstanceState.getStringArrayList("handled_share_uris")?.let(handledShareUris::addAll)
+                if (externalEntry && isShareIntent() && !externalShareFinished) handleIncomingIntent(restoreShare = true)
+            }
         }
         if (pendingAttachments.isNotEmpty()) updateAttachChip()
         // a plain "New message" opens as ONE pick screen: the
@@ -357,39 +398,6 @@ class ComposeActivity : BaseActivity() {
             }
             if (!restoreShare) (intent.getStringExtra(Intent.EXTRA_TEXT)
                 ?: intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())?.let { binding.bodyInput.setText(it) }
-            if (!externalEntry) intent.getStringExtra("prefill_body")?.let { binding.bodyInput.setText(it) }
-            // forwarded from a thread (several messages): files already copied
-            if (!externalEntry) intent.getStringArrayListExtra(ThreadActivity.EXTRA_SHARED_PATHS)?.let { paths ->
-                val mimes = intent.getStringArrayListExtra(ThreadActivity.EXTRA_SHARED_MIMES)
-                val names = intent.getStringArrayListExtra(ThreadActivity.EXTRA_SHARED_NAMES)
-                val complete = ArrayList<Triple<String, String, String>>()
-                val allPresent = paths.mapIndexed { i, path ->
-                    val f = ComposeAttachments.ownedPart(this, path)
-                    val mime = mimes?.getOrNull(i) ?: "application/octet-stream"
-                    if (f == null || f.length() <= 0L ||
-                        !com.shomer.messages.util.AttachLimits.fits(this, pendingAttachments + complete, mime, f.length())
-                    ) false else {
-                        complete.add(Triple(f.absolutePath, mime, names?.getOrNull(i) ?: f.name))
-                        true
-                    }
-                }.all { it }
-                // Consume internal handoff once; never change external share behavior.
-                intent.removeExtra(ThreadActivity.EXTRA_SHARED_PATHS)
-                intent.removeExtra(ThreadActivity.EXTRA_SHARED_MIMES)
-                intent.removeExtra(ThreadActivity.EXTRA_SHARED_NAMES)
-                intent.removeExtra("prefill_body")
-                if (!allPresent) {
-                    for (path in paths) ComposeAttachments.ownedPart(this, path)
-                        ?.takeIf { it.name.startsWith("fwd_") }?.delete()
-                    binding.bodyInput.setText("")
-                    DsmsToast.makeText(this, R.string.forward_missing_attachment, android.widget.Toast.LENGTH_LONG).show()
-                    finish()
-                    return
-                }
-                pendingAttachments.addAll(complete)
-                updateAttachChip()
-            }
-
             // shared FROM other apps (gallery etc.): stage the media as attachments
             val streams = ArrayList<Uri>()
             if (intent.action == Intent.ACTION_SEND) {
@@ -701,7 +709,7 @@ class ComposeActivity : BaseActivity() {
                     // the phone's own Contacts and Music apps
                     // (our in-app lists only as a fallback when there is none)
                     // Camera: in-app Photo / Video choice, then the camera app
-                    1 -> CameraCapture.choose(this, pendingAttachments)
+                    1 -> cameraCapture.choose(this, { pendingAttachments }, ::cameraOwner)
                     2 -> pickContactAttachment()
                     3 -> pickAudioFromMusicApp()
                     4 -> pickFileAttachment()
@@ -826,22 +834,9 @@ class ComposeActivity : BaseActivity() {
         }
     }
 
-    private var cameraOutPath: String? = null
-
-    /** Full-resolution camera capture straight into attachment staging. */
-    private fun cameraImageIntent(): Intent? = try {
-        val dir = java.io.File(filesDir, "parts").apply { mkdirs() }
-        val out = java.io.File(dir, "cam_${System.currentTimeMillis()}.jpg")
-        cameraOutPath = out.absolutePath
-        val uri = androidx.core.content.FileProvider.getUriForFile(
-            this, "$packageName.fileprovider", out
-        )
-        Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE).apply {
-            putExtra(android.provider.MediaStore.EXTRA_OUTPUT, uri)
-            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-                Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-    } catch (_: Exception) { null }
+    private val cameraCapture = CameraCapture()
+    private fun cameraOwner(): String? = if (draftDone) null else if (!usesNewDraft) "transient-compose"
+    else newDraftGeneration?.takeIf { prefs.storedDraft(NEW_DRAFT_ID).generation == it }?.let { "new:$it" }
 
     /** Files: the system file picker directly (ACTION_OPEN_DOCUMENT goes
      *  straight to it; GET_CONTENT + chooser listed every app twice). If
@@ -1111,7 +1106,13 @@ class ComposeActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        if (isFinishing) cameraCapture.abandon(this)
         holdToRecord.cancel()
+        val token = forwardToken
+        if (token != null && forwardOwner != null) {
+            ForwardHandoff.close(this, token, forget = isFinishing && draftDone)
+            if (discardForward) pendingAttachments.forEach { ComposeAttachments.ownedPart(this, it.first)?.delete() }
+        }
         super.onDestroy()
     }
 
@@ -1122,23 +1123,13 @@ class ComposeActivity : BaseActivity() {
             return
         }
         if (requestCode == CameraCapture.REQ) {
-            CameraCapture.onResult(this, resultCode, data, pendingAttachments,
-                add = { p, m, n -> pendingAttachments.add(Triple(p, m, n)); updateAttachChip() },
-                fromUri = { stageIncomingUris(listOf(it)) })
+            cameraCapture.onResult(this, resultCode, data, { pendingAttachments }, ::cameraOwner, stagingJob) { p, m, n -> pendingAttachments.add(Triple(p, m, n)); updateAttachChip() }?.let { stagingJob = it }
             return
         }
         if (requestCode != 211 || resultCode != RESULT_OK) return
         val uris = ArrayList<Uri>()
         uris.addAll(InAppPickers.resultUris(this, data))
-        if (uris.isEmpty()) {
-            val cam = cameraOutPath?.let { java.io.File(it) }
-            cameraOutPath = null
-            if (cam != null && cam.exists() && cam.length() > 0) {
-                pendingAttachments.add(Triple(cam.absolutePath, "image/jpeg", cam.name))
-                updateAttachChip()
-            }
-            return
-        }
+        if (uris.isEmpty()) return
         stageIncomingUris(uris)
     }
 
@@ -1263,6 +1254,28 @@ class ComposeActivity : BaseActivity() {
 
     private fun goBack() {
         if (submitting) return
+        if (forwardToken != null && !draftDone) {
+            val keep = hasUnsent()
+            val body = binding.bodyInput.text?.toString().orEmpty()
+            val store = Prefs.get(this)
+            if (keep && !store.installDraftIfEmpty(NEW_DRAFT_ID, body,
+                    DraftPrompt.encode(pendingAttachments), binding.bodyInput.selectionStart,
+                    binding.bodyInput.selectionEnd, recipients.distinct().joinToString("|"),
+                    binding.recipientInput.text?.toString()?.trim().orEmpty(), groupMode, durable = true)) {
+                if (!store.storedDraft(NEW_DRAFT_ID).hasContent) {
+                    toastShort(R.string.forward_handoff_not_saved)
+                    return
+                }
+                DsmsAlertBuilder(this).setMessage(R.string.forward_keep_other_draft)
+                    .setPositiveButton(R.string.remove) { _, _ ->
+                        discardForward = true
+                        draftDone = true
+                        goBack()
+                    }.setNegativeButton(android.R.string.cancel, null).show()
+                return
+            }
+            draftDone = true
+        }
         if (isTaskRoot) {
             startActivity(Intent(this, MainActivity::class.java))
         }
@@ -1329,7 +1342,26 @@ class ComposeActivity : BaseActivity() {
         goBack()
     }
 
+    private fun checkpointForward() {
+        val token = forwardToken ?: return
+        val owner = forwardOwner ?: return
+        if (draftDone || !::binding.isInitialized) return
+        val state = ForwardHandoff.State(binding.bodyInput.text?.toString().orEmpty(),
+            pendingAttachments.toList(), recipients.toList(), binding.recipientInput.text?.toString().orEmpty(),
+            groupMode, binding.bodyInput.selectionStart, binding.bodyInput.selectionEnd)
+        if (!runCatching { ForwardHandoff.save(this, token, owner, state) }.getOrDefault(false)) {
+            toastShort(R.string.forward_handoff_not_saved)
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
+        cameraCapture.save(outState)
+        if (forwardToken != null) {
+            checkpointForward()
+            forwardOwner?.let { outState.putString("forward_owner", it) }
+            super.onSaveInstanceState(outState)
+            return
+        }
         // The old instance must not publish another attachment after taking
         // the snapshot. Cancellation removes the unfinished temporary copy.
         if (externalEntry && isShareIntent() && externalShareJob?.isActive == true && !externalShareFinished) {
@@ -1360,7 +1392,9 @@ class ComposeActivity : BaseActivity() {
     override fun onPause() {
         cancelSuggestionFocus()
         holdToRecord.cancel()
-        if (!isChangingConfigurations) saveNewDraft()
+        if (forwardToken == null) {
+            if (!isChangingConfigurations) saveNewDraft()
+        } else checkpointForward()
         super.onPause()
     }
 

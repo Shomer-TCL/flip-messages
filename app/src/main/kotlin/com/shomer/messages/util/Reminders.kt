@@ -20,6 +20,8 @@ import com.shomer.messages.notify.NotificationHelper
 import com.shomer.messages.notify.MessageNotificationKeys
 import com.shomer.messages.ui.ThreadActivity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -41,7 +43,8 @@ object Reminders {
         val convoId: Long,
         /** -1 = the chat as a whole */
         val messageId: Long,
-        val at: Long
+        val at: Long,
+        val registrationPending: Boolean = false
     )
 
     private const val FILE = "reminders"
@@ -54,80 +57,141 @@ object Reminders {
     @Synchronized
     fun all(context: Context): List<Reminder> {
         val raw = sp(context).getString(KEY, null) ?: return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).map { i ->
-                val o = arr.getJSONObject(i)
-                Reminder(
-                    o.getLong("id"), o.getLong("convo"), o.optLong("msg", -1L),
-                    o.getLong("at")
-                )
-            }.sortedBy { it.at }
-        } catch (_: Exception) {
-            emptyList()
-        }
+        val arr = JSONArray(raw)
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            Reminder(
+                o.getLong("id"), o.getLong("convo"), o.optLong("msg", -1L),
+                o.getLong("at"), o.optBoolean("registrationPending", false)
+            )
+        }.sortedBy { it.at }
     }
 
-    @Synchronized
-    private fun save(context: Context, list: List<Reminder>) {
+    enum class SaveResult { SCHEDULED, PENDING, STORAGE_UNCONFIRMED, EXPIRED }
+
+    /** Caller holds this object's monitor. Use commit so a success can be confirmed. */
+    private fun save(context: Context, list: List<Reminder>): Boolean {
+        val p = sp(context)
+        val previous = p.getString(KEY, null)
         val arr = JSONArray()
         list.forEach { r ->
             arr.put(JSONObject()
                 .put("id", r.id).put("convo", r.convoId).put("msg", r.messageId)
-                .put("at", r.at))
+                .put("at", r.at).put("registrationPending", r.registrationPending))
         }
-        sp(context).edit().putString(KEY, arr.toString()).apply()
+        if (p.edit().putString(KEY, arr.toString()).commit()) return true
+        // A failed commit can still alter the in-memory preference map.
+        // Restore the previous view; the caller still reports uncertainty.
+        val restore = p.edit()
+        if (previous == null) restore.remove(KEY) else restore.putString(KEY, previous)
+        restore.commit()
+        return false
     }
 
-    @Synchronized
-    fun add(context: Context, convoId: Long, messageId: Long, at: Long): Reminder {
-        val list = all(context)
-        var id = System.currentTimeMillis()
-        while (list.any { it.id == id }) id++
-        val r = Reminder(id, convoId, messageId, at)
-        save(context, list + r)
-        setAlarm(context, r)
-        DiagLog.log(context, "remind", "set id=$id convo=$convoId msg=$messageId at=$at")
-        return r
+    suspend fun add(context: Context, convoId: Long, messageId: Long, at: Long): SaveResult =
+        withContext(Dispatchers.IO) {
+            synchronized(this@Reminders) {
+                try {
+                    if (at <= System.currentTimeMillis()) return@synchronized SaveResult.EXPIRED
+                    val list = all(context)
+                    var id: Long
+                    do { id = java.util.UUID.randomUUID().mostSignificantBits and Long.MAX_VALUE }
+                    while (id == 0L || list.any { it.id == id })
+                    val reminder = Reminder(id, convoId, messageId, at, registrationPending = true)
+                    // Write-ahead state survives death both before and after registering with Android.
+                    if (!save(context, list + reminder)) return@synchronized SaveResult.STORAGE_UNCONFIRMED
+                    val registered = try {
+                        register(context, reminder)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (registered) SaveResult.SCHEDULED else SaveResult.PENDING
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    SaveResult.STORAGE_UNCONFIRMED
+                }
+            }
+        }
+
+    suspend fun cancel(context: Context, id: Long): Boolean = withContext(Dispatchers.IO) {
+        synchronized(this@Reminders) {
+            val list = all(context)
+            val stillPending = list.any { it.id == id }
+            if (stillPending && !save(context, list.filterNot { it.id == id })) return@synchronized false
+            // A previously queued callback is harmless after the durable row is gone.
+            runCatching {
+                val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                am.cancel(alarmPi(context, id))
+            }
+            val key = MessageNotificationKeys.reminder(id)
+            runCatching { NotificationManagerCompat.from(context).cancel(key.tag, key.id) }
+            true
+        }
     }
 
-    @Synchronized
-    fun cancel(context: Context, id: Long) {
-        val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        am.cancel(alarmPi(context, id))
-        val key = MessageNotificationKeys.reminder(id)
-        NotificationManagerCompat.from(context).cancel(key.tag, key.id)
-        save(context, all(context).filterNot { it.id == id })
-    }
-
-    /** Boot, app update and app start: reschedule future alarms and try overdue ones. */
+    /** Boot, app update and app start: defer disk and AlarmManager work off the UI thread. */
     fun rescheduleAll(context: Context) {
-        val now = System.currentTimeMillis()
-        // Give overdue reminders a fresh AlarmManager delivery after boot/update,
-        // so the receiver's goAsync lease keeps the process alive for the lookup.
-        all(context).forEach { setAlarm(context, it, maxOf(it.at, now + 1_000L)) }
+        val app = context.applicationContext
+        Repo.get(app).scope.launch {
+            val now = System.currentTimeMillis()
+            val list = runCatching { all(app) }.getOrNull() ?: return@launch
+            list.forEach { retryRegistration(app, it.id, maxOf(it.at, now + 1_000L)) }
+        }
     }
 
-    internal fun rescheduleFuture(context: Context) {
+    internal suspend fun rescheduleFuture(context: Context) = withContext(Dispatchers.IO) {
+        val list = runCatching { all(context) }.getOrNull() ?: return@withContext
         val now = System.currentTimeMillis()
-        all(context).filter { it.at > now }.forEach { setAlarm(context, it) }
+        list.filter { it.at > now }.forEach { retryRegistration(context, it.id) }
     }
 
-    /** Called on foreground resume too, e.g. after the user changes notification permissions. */
+    /** Called on foreground resume after storage, platform, or notification permissions recover. */
     fun retryOverdue(context: Context) {
         val app = context.applicationContext
-        val ids = all(app).filter { it.at <= System.currentTimeMillis() }.map { it.id }
-        if (ids.isNotEmpty()) Repo.get(app).scope.launch { ids.forEach { fire(app, it) } }
+        Repo.get(app).scope.launch {
+            val list = runCatching { all(app) }.getOrNull() ?: return@launch
+            val now = System.currentTimeMillis()
+            list.forEach {
+                if (it.at <= now) fire(app, it.id)
+                else if (it.registrationPending) retryRegistration(app, it.id)
+            }
+        }
+    }
+
+    suspend fun retryRegistration(context: Context, id: Long, scheduledAt: Long? = null): Boolean =
+        withContext(Dispatchers.IO) {
+            synchronized(this@Reminders) {
+                try {
+                    val r = all(context).firstOrNull { it.id == id } ?: return@synchronized false
+                    register(context, r, scheduledAt ?: r.at)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        }
+
+    /** Preserve the write-ahead row on an AlarmManager failure. */
+    private fun register(context: Context, r: Reminder, at: Long = r.at): Boolean {
+        val list = all(context)
+        val pending = r.copy(registrationPending = true)
+        if (r != pending && !save(context, list.map { if (it.id == r.id) pending else it })) return false
+        if (!runCatching { setAlarm(context, r, at) }.isSuccess) return false
+        return save(context, list.map { if (it.id == r.id) r.copy(registrationPending = false) else it })
     }
 
     /**
      * Do not consume an alarm merely because it fired. Android can reject/suppress the
      * notification without an exception. Keep the original due time for manual recovery.
      */
-    suspend fun fire(context: Context, id: Long): Boolean {
-        val r = all(context).firstOrNull { it.id == id } ?: return false
-        if (r.at > System.currentTimeMillis()) return false
-        return try {
+    suspend fun fire(context: Context, id: Long): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val r = all(context).firstOrNull { it.id == id } ?: return@withContext false
+            if (r.at > System.currentTimeMillis()) return@withContext false
             NotificationHelper.shadeAction(context, r.convoId) {
                 if (visiblePreview(context, r) == null) false else postAndConsume(context, r)
             } ?: false
@@ -143,10 +207,9 @@ object Reminders {
     private fun postAndConsume(context: Context, r: Reminder): Boolean {
         val list = all(context)
         // A concurrent cancel or another delivery already consumed this reminder.
-        if (r !in list) return false
+        if (list.none { it.copy(registrationPending = r.registrationPending) == r }) return false
         if (!notify(context, r)) return false
-        save(context, list.filterNot { it.id == r.id })
-        return true
+        return save(context, list.filterNot { it.id == r.id })
     }
 
     data class Preview(val title: String, val text: String)
@@ -256,6 +319,7 @@ object Reminders {
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(pi)
             .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)

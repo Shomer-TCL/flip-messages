@@ -284,7 +284,8 @@ class Repo private constructor(private val context: Context) {
         parts: List<PartEntity>,
         convo: ConversationEntity?
     ): MessageReactions.Item {
-        val skip = m.status == MsgStatus.SCHEDULED || m.status == MsgStatus.NOTE ||
+        val skip = m.status == MsgStatus.SCHEDULED || m.status == MsgStatus.SCHEDULE_MISSED ||
+            m.status == MsgStatus.NOTE ||
             MmsStub.isStub(m.body)
         return MessageReactions.Item(
             id = m.id,
@@ -735,7 +736,9 @@ class Repo private constructor(private val context: Context) {
         if (repairOnly && !RepairImportPolicy.isCompletedMms(mType, msgBox)) return@withContext null
         if (mType == 130) {
             if (carrierCopies.any { it.type == 132 }) return@withContext null
-            if (!forceStub && Prefs.get(context).autoDownloadMms && MmsPushReceiver.startAutomatic(context, mmsId)) {
+            // Opening a bulk import/restore is authorization for local reads only.
+            if (!bulk && !forceStub && Prefs.get(context).autoDownloadMms &&
+                MmsPushReceiver.startAutomatic(context, mmsId)) {
                 return@withContext null
             }
             // No active download: show the same tappable row as manual mode,
@@ -2480,12 +2483,22 @@ class Repo private constructor(private val context: Context) {
 
     private suspend fun claimScheduledSend(messageId: Long, sendNow: Boolean) {
         outgoingRecovery.await()
-        val now = System.currentTimeMillis()
         var blockedConvo: Long? = null
         val scheduled = db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction null
-            if (m.status != MsgStatus.SCHEDULED || m.scheduledAt == null || (!sendNow && m.scheduledAt > now)) {
+            val at = m.scheduledAt ?: return@withTransaction null
+            val now = System.currentTimeMillis()
+            val earliest = ScheduledDelivery.earliestAutomatic(now)
+            if (m.status != MsgStatus.SCHEDULED && !(sendNow && m.status == MsgStatus.SCHEDULE_MISSED)) {
                 return@withTransaction null
+            }
+            if (!sendNow) when (ScheduledDelivery.decision(at, now)) {
+                ScheduledDelivery.Decision.WAIT -> return@withTransaction null
+                ScheduledDelivery.Decision.HOLD -> {
+                    if (db.messages().holdMissedSchedule(messageId, earliest) == 1) blockedConvo = m.convoId
+                    return@withTransaction null
+                }
+                ScheduledDelivery.Decision.SEND -> Unit
             }
             val convo = db.conversations().byId(m.convoId) ?: return@withTransaction null
             if (NotesChat.isNotes(convo)) return@withTransaction null
@@ -2500,7 +2513,14 @@ class Repo private constructor(private val context: Context) {
             }
             // Mode, recipients, line and SMS/MMS choice were frozen when accepted.
             val asMms = m.isMms
-            if (db.messages().claimScheduled(messageId, now, addresses.joinToString("|"), asMms, sendNow) == 0) {
+            // Read the clock again after checking the SIM, which can block on its provider.
+            val claimTime = System.currentTimeMillis()
+            val claimEarliest = ScheduledDelivery.earliestAutomatic(claimTime)
+            if (!sendNow && ScheduledDelivery.decision(at, claimTime) == ScheduledDelivery.Decision.HOLD) {
+                if (db.messages().holdMissedSchedule(messageId, claimEarliest) == 1) blockedConvo = m.convoId
+                return@withTransaction null
+            }
+            if (db.messages().claimScheduled(messageId, claimTime, addresses.joinToString("|"), asMms, sendNow, claimEarliest) == 0) {
                 return@withTransaction null
             }
             if (convo.isGroup) {
@@ -2906,13 +2926,13 @@ class Repo private constructor(private val context: Context) {
         val smsComplete = scanPhoneStore {
             checkCancelled()
             val cursor = resolver.query(
-                Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID, Telephony.Sms.READ),
+                Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID),
                 null, null, "${Telephony.Sms.DATE} ASC"
             ) ?: error("Phone SMS store is unavailable")
             cursor.use { c ->
                 while (c.moveToNext()) {
                     checkCancelled()
-                    importProviderSms(c.getLong(0), c.getInt(1) == 1, repairOnly, liveSync = false)
+                    importProviderSms(c.getLong(0), repairOnly, liveSync = false)
                     step(50)
                 }
             }
@@ -2963,10 +2983,17 @@ class Repo private constructor(private val context: Context) {
         scope.launch { syncMutex.withLock { syncRecentPass() } }
     }
 
-    private suspend fun importProviderSms(id: Long, read: Boolean, repairOnly: Boolean, liveSync: Boolean): Long? =
+    private suspend fun importProviderSms(id: Long, repairOnly: Boolean, liveSync: Boolean): Long? =
         smsInsertMutex.withLock {
-            val row = (if (liveSync) ProviderMessageIdentity.read(context, false, id)
-                else ProviderMessageIdentity.readForImport(context, false, id)) ?: return@withLock null
+            val native = try {
+                ProviderMessageIdentity.readSmsForImport(context, id)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!liveSync) throw e
+                null
+            } ?: return@withLock null
+            val row = native.identity
             if (linkedProviderRow(row) != null ||
                 com.shomer.messages.util.BroadcastCopies.suppressed(context, row) ||
                 com.shomer.messages.util.BroadcastCopies.messageIdFor(context, row) != null) return@withLock null
@@ -2992,7 +3019,7 @@ class Repo private constructor(private val context: Context) {
             val convo = getOrCreateConversation(listOf(address))
             val localId = db.messages().insert(MessageEntity(
                 convoId = convo.id, address = address, body = body, date = date, isMine = mine,
-                status = status, read = read || mine, blockedByKeyword = !mine && matchesKeyword(body, address),
+                status = status, read = native.read || mine, blockedByKeyword = !mine && matchesKeyword(body, address),
                 subId = row.line, telephonyId = id, telephonyIsMms = false, providerFingerprint = row.fingerprint
             ))
             if (liveSync) extractElements(localId, body)
@@ -3005,12 +3032,12 @@ class Repo private constructor(private val context: Context) {
             val cutoff = System.currentTimeMillis() - 48 * 3600_000L
             try {
                 val changed = mutableSetOf<Long>()
-                resolver.query(Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID, Telephony.Sms.READ),
+                resolver.query(Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID),
                     "${Telephony.Sms.DATE} > ?", arrayOf(cutoff.toString()), null
                 )?.use { c ->
                     while (c.moveToNext()) {
                         kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                        importProviderSms(c.getLong(0), c.getInt(1) == 1, repairOnly = false, liveSync = true)
+                        importProviderSms(c.getLong(0), repairOnly = false, liveSync = true)
                             ?.let { changed += it }
                     }
                 }

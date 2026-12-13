@@ -14,8 +14,8 @@ import java.nio.ByteBuffer
  * limit. MediaCodec surface-to-surface transcode — the decoder renders
  * straight onto the encoder's input surface (the buffer queue scales to the
  * encoder's size), H.264 at a bitrate computed from the target size and the
- * clip's duration. AAC audio is passed through untouched; other audio codecs
- * are dropped (logged) rather than transcoded.
+ * clip's duration. AAC may be copied; other audio is transcoded when supported.
+ * If audio cannot be preserved, the caller keeps the original.
  *
  * Every step logs under "video-compress". ANY failure returns null and the
  * caller proceeds exactly as before — the engine can only improve outcomes,
@@ -53,8 +53,7 @@ object VideoCompressor {
             .coerceAtMost(ABSOLUTE_MAX_SEC)
 
     /** The limit for THIS phone and THIS clip, nothing guessed: the byte cap
-     *  comes from the device's own carrier MMS config, the audio share from
-     *  the clip's real AAC bitrate (or zero when audio would be dropped). */
+     *  comes from the device's own carrier MMS config. */
     fun maxDurationSecFor(context: Context, src: File): Long {
         // audio no longer bounds the length: when passthrough doesn't fit
         // the budget the track is transcoded down to AUDIO_TRANSCODE_BPS,
@@ -65,7 +64,7 @@ object VideoCompressor {
     /** Decode the source audio track to PCM and re-encode as low-bitrate
      *  AAC-LC. Returns the encoder's output format plus every encoded sample
      *  buffered in memory (a 3-minute track at 24 kbps is ~540 KB), or null
-     *  on any failure — the caller drops audio rather than failing the send.
+     *  on any failure; the caller must retain the original rather than drop audio.
      *  Buffering first is what lets the muxer receive the REAL encoder
      *  format before it starts. */
     private fun transcodeAudio(
@@ -180,7 +179,7 @@ object VideoCompressor {
             }
             val f = outFormat ?: return null
             extractor.unselectTrack(track)
-            return f to samples
+            return if (samples.isEmpty()) null else f to samples
         } catch (e: Exception) {
             return null
         } finally {
@@ -193,7 +192,8 @@ object VideoCompressor {
      *  from every track, start aligned to the previous sync frame so the clip
      *  begins on a decodable frame. Returns null on any failure. */
     fun trim(context: Context, src: File, startMs: Long, durMs: Long): File? {
-        val out = File(context.cacheDir, "vt_${System.currentTimeMillis()}.mp4")
+        val out = VideoOutputPolicy.reserve(context.cacheDir, "vt_") ?: return null
+        var complete = false
         var extractor: MediaExtractor? = null
         var muxer: MediaMuxer? = null
         try {
@@ -209,21 +209,31 @@ object VideoCompressor {
                 if (rot != 0) muxer.setOrientationHint(rot)
             } catch (_: Exception) {}
             val trackMap = HashMap<Int, Int>()
+            val audioTracks = mutableSetOf<Int>()
+            val videoTracks = mutableSetOf<Int>()
             for (i in 0 until extractor.trackCount) {
                 val f = extractor.getTrackFormat(i)
-                val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
-                if (mime.startsWith("video/") || mime == MediaFormat.MIMETYPE_AUDIO_AAC) {
+                val mime = f.getString(MediaFormat.KEY_MIME) ?: return null
+                if (mime.startsWith("audio/")) {
+                    // This is stream copy into MP4, not a transcode. If any audio
+                    // can't be written, keep the original instead of muting it.
+                    if (mime != MediaFormat.MIMETYPE_AUDIO_AAC) return null
+                    audioTracks.add(i)
+                }
+                if (mime.startsWith("video/")) videoTracks.add(i)
+                if (i in videoTracks || i in audioTracks) {
                     trackMap[i] = muxer.addTrack(f)
                     extractor.selectTrack(i)
                 }
             }
-            if (trackMap.isEmpty()) return null
+            if (videoTracks.isEmpty()) return null
             muxer.start()
             extractor.seekTo(startMs * 1000, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             val endUs = (startMs + durMs) * 1000
             val buf = ByteBuffer.allocate(1 shl 20)
             val info = MediaCodec.BufferInfo()
             var baseUs = -1L
+            val tracksWritten = mutableSetOf<Int>()
             while (true) {
                 val n = extractor.readSampleData(buf, 0)
                 if (n < 0) break
@@ -233,21 +243,27 @@ object VideoCompressor {
                 info.set(0, n, t - baseUs,
                     if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0)
                         MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
-                trackMap[extractor.sampleTrackIndex]?.let { muxer.writeSampleData(it, buf, info) }
+                val track = extractor.sampleTrackIndex
+                if (n > 0) trackMap[track]?.let {
+                    muxer.writeSampleData(it, buf, info)
+                    tracksWritten.add(track)
+                }
                 extractor.advance()
             }
+            if (videoTracks.none { it in tracksWritten } || !tracksWritten.containsAll(audioTracks)) return null
             muxer.stop()
             DiagLog.log(context, "video-compress",
                 "trimmed ${src.length() / 1024}KB -> ${out.length() / 1024}KB " +
                     "(start=${startMs / 1000}s dur=${durMs / 1000}s)")
-            return if (out.length() > 0) out else { out.delete(); null }
+            complete = out.length() > 0
+            return out.takeIf { complete }
         } catch (e: Exception) {
             DiagLog.log(context, "video-compress", "trim failed: ${e.message}")
-            out.delete()
             return null
         } finally {
             try { muxer?.release() } catch (_: Exception) {}
             try { extractor?.release() } catch (_: Exception) {}
+            if (!complete) out.delete()
         }
     }
 
@@ -266,7 +282,7 @@ object VideoCompressor {
                     "over target — one retry at ${(scale * 100).toInt()}% bitrate")
                 first.delete()
                 compressAttempt(context, src, targetBytes, scale)
-                    ?.takeIf { it.length() <= targetBytes }
+                    ?.let { retry -> VideoOutputPolicy.keepWithinBudget(retry, targetBytes) }
                     .also { if (it == null) DiagLog.log(context, "video-compress",
                         "retry still over — using original path") }
             }
@@ -276,7 +292,8 @@ object VideoCompressor {
     private fun compressAttempt(
         context: Context, src: File, targetBytes: Long, bpsScale: Double?
     ): File? {
-        val out = File(context.cacheDir, "vc_${System.currentTimeMillis()}.mp4")
+        val out = VideoOutputPolicy.reserve(context.cacheDir, "vc_") ?: return null
+        var complete = false
         var extractor: MediaExtractor? = null
         var audioExtractor: MediaExtractor? = null
         var decoder: MediaCodec? = null
@@ -341,8 +358,11 @@ object VideoCompressor {
             audioExtractor = MediaExtractor().apply { setDataSource(src.absolutePath) }
             for (i in 0 until audioExtractor.trackCount) {
                 val f = audioExtractor.getTrackFormat(i)
-                val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
+                val mime = f.getString(MediaFormat.KEY_MIME) ?: return null
                 if (mime.startsWith("audio/")) {
+                    // Multi-track audio cannot be preserved by this single-audio
+                    // pipeline. Do not silently drop alternate tracks.
+                    if (audioSrcTrack >= 0) return null
                     audioSrcTrack = i; audioFormat = f
                     val br = try { f.getInteger(MediaFormat.KEY_BIT_RATE) } catch (_: Exception) { 128_000 }
                     val passBytes = br.toLong() * durationUs / 8_000_000L
@@ -352,7 +372,6 @@ object VideoCompressor {
                         audioTranscode = true
                         audioBytes = AUDIO_TRANSCODE_BPS.toLong() * durationUs / 8_000_000L
                     }
-                    break
                 }
             }
             var videoBps = (((targetBytes - audioBytes) * 8 * 1_000_000L / durationUs) * 9 / 10)
@@ -380,8 +399,8 @@ object VideoCompressor {
                     audioSamples = res.second
                 } else {
                     DiagLog.log(context, "video-compress",
-                        "audio transcode failed — audio dropped")
-                    audioSrcTrack = -1
+                        "audio transcode failed — keeping original")
+                    return null
                 }
             }
 
@@ -421,6 +440,7 @@ object VideoCompressor {
             var extractorDone = false
             var decoderDone = false
             var encoderDone = false
+            var videoWritten = false
             val deadline = System.currentTimeMillis() + 120_000  // hard stop: 2 min
             while (!encoderDone) {
                 if (System.currentTimeMillis() > deadline) throw IllegalStateException("transcode timeout")
@@ -474,6 +494,7 @@ object VideoCompressor {
                             bufInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
                         ) {
                             muxer.writeSampleData(muxVideoTrack, buf, bufInfo)
+                            videoWritten = true
                         }
                         val eos = bufInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                         encoder.releaseOutputBuffer(encIdx, false)
@@ -481,12 +502,14 @@ object VideoCompressor {
                     }
                 }
             }
+            var audioWritten = false
             // transcoded audio: the buffered samples land now
             if (muxAudioTrack >= 0 && muxerStarted && audioSamples != null) {
                 val info = MediaCodec.BufferInfo()
                 for ((bytes, meta) in audioSamples) {
                     info.set(0, bytes.size, meta.presentationTimeUs, meta.flags)
                     muxer.writeSampleData(muxAudioTrack, ByteBuffer.wrap(bytes), info)
+                    audioWritten = true
                 }
             }
             // audio passthrough after video (sample interleaving is handled by
@@ -501,17 +524,21 @@ object VideoCompressor {
                     ainfo.set(0, n, audioExtractor.sampleTime,
                         if (audioExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0)
                             MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
-                    muxer.writeSampleData(muxAudioTrack, abuf, ainfo)
+                    if (n > 0) {
+                        muxer.writeSampleData(muxAudioTrack, abuf, ainfo)
+                        audioWritten = true
+                    }
                     audioExtractor.advance()
                 }
             }
+            if (!videoWritten || !VideoOutputPolicy.sourceAudioPreserved(audioSrcTrack >= 0, audioWritten)) return null
             muxer.stop()
             DiagLog.log(context, "video-compress",
                 "done: ${out.length() / 1024}KB (target ${targetBytes / 1024}KB)")
-            return if (out.length() > 0) out else { out.delete(); null }
+            complete = out.length() > 0
+            return out.takeIf { complete }
         } catch (e: Exception) {
             DiagLog.log(context, "video-compress", "failed: ${e.message} — sending original path")
-            out.delete()
             return null
         } finally {
             try { decoder?.stop(); decoder?.release() } catch (_: Exception) {}
@@ -521,6 +548,7 @@ object VideoCompressor {
             try { inputSurfaceGl?.release() } catch (_: Exception) {}
             try { extractor?.release() } catch (_: Exception) {}
             try { audioExtractor?.release() } catch (_: Exception) {}
+            if (!complete) out.delete()
         }
     }
 }

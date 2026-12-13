@@ -24,4 +24,14 @@ class SettingsArchivePolicyTest {
             assertNull(key, SettingsArchivePolicy.type(key))
         }
     }
+    @Test fun restoresAppearanceButCannotEnableBackgroundBehavior() {
+        for (key in listOf("auto_delete_old", "auto_delete_keep", "bin_retention", "ar_enabled",
+                "ar_schedules", "ar_msg_1", "ar_off_1", "request_read_reports", "respond_read_reports_opt_in",
+                "delivery_reports", "auto_download_mms", "mms_client_profile")) {
+            assertTrue(key, SettingsArchivePolicy.mustChooseOnDevice(key))
+        }
+        for (key in listOf("theme", "accent", "show_search_bar", "msg_text_size", "blocked_numbers")) {
+            assertFalse(key, SettingsArchivePolicy.mustChooseOnDevice(key))
+        }
+    }
 }

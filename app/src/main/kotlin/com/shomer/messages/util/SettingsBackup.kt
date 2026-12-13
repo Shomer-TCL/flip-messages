@@ -181,12 +181,19 @@ object SettingsBackup {
     }
 
     /** Validate everything before editing. If Android's disk commit fails, restore the local view. */
-    fun apply(context: Context, parsed: Parsed): Int {
+    data class ApplyResult(val applied: Int, val protected: Int)
+
+    fun apply(context: Context, parsed: Parsed): ApplyResult {
         val prefs = sp(context)
         val old = prefs.all
         val changes = LinkedHashMap<String, Any>()
+        var protected = 0
         for ((key, value) in parsed.values) {
             if (SettingsArchivePolicy.type(key) == null) continue
+            if (SettingsArchivePolicy.mustChooseOnDevice(key)) {
+                protected++
+                continue
+            }
             if (!SettingsArchivePolicy.validates(key, value) || isLocalPath(context, value)) {
                 throw SettingsArchivePolicy.Invalid()
             }
@@ -195,7 +202,7 @@ object SettingsBackup {
                     (value as Set<*>).filterIsInstance<String>()
             } else value
         }
-        if (changes.isEmpty()) return 0
+        if (changes.isEmpty()) return ApplyResult(0, protected)
         val editor = prefs.edit()
         changes.forEach { (key, value) -> put(editor, key, value) }
         if (!editor.commit()) {
@@ -216,7 +223,7 @@ object SettingsBackup {
             com.shomer.messages.ui.ThemeUtils.bumpThemeGeneration()
             runCatching { com.shomer.messages.ui.ThemeUtils.applyNightModeValue(theme) }
         }
-        return changes.size
+        return ApplyResult(changes.size, protected)
     }
 
     /** Reads settings from a picked file: a settings .json, or a message

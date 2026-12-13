@@ -62,6 +62,39 @@ internal object ProviderMessageIdentity {
         }
     }
 
+    /** The locator, stable SMS identity and mutable read flags are taken from one row.
+     *  READ/SEEN are deliberately not included in the identity fingerprint or mutation guard. */
+    internal data class SmsImportRow(val identity: Snapshot, val read: Boolean, val seen: Boolean?)
+
+    internal fun readSmsForImport(context: Context, id: Long): SmsImportRow? {
+        if (id <= 0) return null
+        fun query(keys: Array<String>, includeSeen: Boolean): SmsImportRow? {
+            val flags = if (includeSeen) arrayOf("_id", "read", "seen") else arrayOf("_id", "read")
+            val cursor = context.contentResolver.query(uri(false, id), flags + keys, null, null, null)
+                ?: error("Phone SMS store returned no row cursor")
+            return cursor.use {
+                if (!it.moveToFirst() || it.isNull(0) || it.getLong(0) != id) return@use null
+                val identity = Snapshot(id, false, keys.mapIndexed { i, key ->
+                    key to it.getString(flags.size + i)
+                }.toMap())
+                SmsImportRow(identity, !it.isNull(1) && it.getInt(1) != 0,
+                    if (includeSeen && !it.isNull(2)) it.getInt(2) != 0 else null)
+            }
+        }
+        val legacy = sms.filterNot { it == "sub_id" || it == "date_sent" }.toTypedArray()
+        return try {
+            query(sms, includeSeen = true)
+        } catch (_: IllegalArgumentException) {
+            // Some OEM providers omit SEEN, subscription or sent-time columns.
+            // Keep all identity fields whenever only SEEN is unsupported.
+            try { query(sms, includeSeen = false) }
+            catch (_: IllegalArgumentException) {
+                try { query(legacy, includeSeen = true) }
+                catch (_: IllegalArgumentException) { query(legacy, includeSeen = false) }
+            }
+        }
+    }
+
     /** Return SEEN only when the provider row still identifies this backup record. */
     fun backupSeen(context: Context, messages: List<MessageEntity>): Map<Long, Boolean> {
         val verified = messages.filter { it.telephonyId != null && it.providerFingerprint != null }
