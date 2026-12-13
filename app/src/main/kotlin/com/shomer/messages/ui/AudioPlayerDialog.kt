@@ -6,9 +6,15 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
-import android.media.MediaPlayer
-import android.os.Handler
-import android.os.Looper
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioManager
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -88,10 +94,10 @@ object AudioPlayerDialog {
         val accent = ThemeUtils.accentColor(activity)
         val onAccent = ThemeUtils.onColor(accent)
         val grey = ThemeUtils.attrColor(activity, R.attr.dsmsTextDisabled, R.color.dialog_text_disabled)
-        var player: MediaPlayer? = null
-        var prepared = false
-        var failed = false
-        val handler = Handler(Looper.getMainLooper())
+        var playback = AudioPlaybackSession.Snapshot()
+        var playRequested = false
+        var changingRoute = false
+        var closed = false
         val prefs = com.shomer.messages.util.Prefs.get(activity)
         var earpiece = prefs.voiceEarpiece
         var dialogRef: AlertDialog? = null
@@ -164,17 +170,12 @@ object AudioPlayerDialog {
             val s = (ms / 1000).coerceAtLeast(0)
             return String.format("%d:%02d", s / 60, s % 60)
         }
-        fun isPlaying() = try { player?.isPlaying == true } catch (_: Exception) { false }
+        fun isPlaying() = playback.playing
 
         fun refreshTime() {
-            val mp = player ?: return
-            if (!prepared) return
-            try {
-                val d = mp.duration.coerceAtLeast(1)
-                val p = mp.currentPosition
-                elapsed.text = fmt(p); total.text = fmt(mp.duration)
-                bar.fraction = p.toFloat() / d
-            } catch (_: Exception) {}
+            elapsed.text = fmt(playback.position)
+            total.text = if (playback.preparing) "--:--" else fmt(playback.duration)
+            bar.fraction = playback.position.toFloat() / playback.duration.coerceAtLeast(1)
         }
 
         lateinit var togglePlay: () -> Unit
@@ -190,7 +191,11 @@ object AudioPlayerDialog {
                 if (earpiece) setColor(accent) else setStroke(dp(1), grey)
             }
             val left = activity.getString(if (earpiece) R.string.player_ear_key_on else R.string.player_ear_key_off)
-            val mid = activity.getString(if (isPlaying()) R.string.player_pause_key else R.string.player_play_key)
+            val mid = activity.getString(when {
+                playRequested -> R.string.player_pause_key
+                playback.preparing -> R.string.player_loading_key
+                else -> R.string.player_play_key
+            })
             val right = activity.getString(R.string.softkey_options)
             ownBar.apply {
                 softLeft.text = left; softCenter.text = mid; softRight.text = right
@@ -198,116 +203,71 @@ object AudioPlayerDialog {
             }
         }
 
-        lateinit var tick: Runnable
-        tick = Runnable {
-            refreshTime()
-            if (isPlaying()) handler.postDelayed(tick, 250)
-        }
-
-        // earpiece routing: call-style audio (voice communication) with the
-        // speakerphone off; the phone's previous audio mode is restored after
-        val am = activity.getSystemService(android.content.Context.AUDIO_SERVICE) as android.media.AudioManager
-        val oldMode = am.mode
-        val oldSpeaker = am.isSpeakerphoneOn
-        val oldVolumeStream = activity.volumeControlStream
-        var routed = false
-        fun applyRoute() {
-            try {
-                if (earpiece) {
-                    am.mode = android.media.AudioManager.MODE_IN_COMMUNICATION
-                    @Suppress("DEPRECATION")
-                    am.isSpeakerphoneOn = false
-                    activity.volumeControlStream = android.media.AudioManager.STREAM_VOICE_CALL
-                    routed = true
-                } else if (routed) {
-                    am.mode = oldMode
-                    @Suppress("DEPRECATION")
-                    am.isSpeakerphoneOn = oldSpeaker
-                    activity.volumeControlStream = oldVolumeStream
-                    routed = false
-                }
-            } catch (_: Exception) {}
-        }
-
-        fun preparePlayer(): Boolean {
-            if (prepared) return true
-            if (failed) return false
-            return try {
-                val mp = MediaPlayer()
-                applyRoute()
-                mp.setAudioAttributes(android.media.AudioAttributes.Builder()
-                    .setUsage(if (earpiece) android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION
-                        else android.media.AudioAttributes.USAGE_MEDIA)
-                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build())
-                // setDataSource(FileDescriptor) makes the decoder read the
-                // container magic instead of keying off the .qcp extension —
-                // Qualcomm devices decode QCELP in hardware this way even when
-                // an extension-based open would be refused.
-                java.io.FileInputStream(File(path)).use { fis -> mp.setDataSource(fis.fd) }
-                mp.prepare()
-                mp.setOnCompletionListener {
-                    try { mp.seekTo(0) } catch (_: Exception) {}
-                    refreshTime(); refreshUi()
-                }
-                player = mp
-                prepared = true
-                refreshTime()
-                true
-            } catch (e: Exception) {
-                failed = true
-                try { player?.release() } catch (_: Exception) {}
-                player = null
-                // a voice note that can't play closes the player
-                // and says so in a themed pop-up (Open with… still offered)
-                val d = dialogRef
-                if (d != null && !activity.isFinishing) {
-                    d.dismiss()
-                    DsmsAlertBuilder(activity)
-                        .setMessage(R.string.player_cant_play_msg)
-                        .setPositiveButton(android.R.string.ok, null)
-                        .setNeutralButton(R.string.player_open_with) { _, _ -> onOpenExternal() }
-                        .show()
-                }
-                false
+        lateinit var session: AudioPlaybackSession
+        lateinit var focus: AudioDialogFocus
+        fun pausePlayback() {
+            playRequested = false
+            session.play(false) {
+                if (!playRequested && !changingRoute) focus.end()
             }
+            refreshUi()
+        }
+
+        fun showFailure() {
+            if (closed || dialogRef?.isShowing != true) return
+            dialogRef?.dismiss()
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                DsmsAlertBuilder(activity)
+                    .setMessage(R.string.player_cant_play_msg)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .setNeutralButton(R.string.player_open_with) { _, _ -> onOpenExternal() }
+                    .show()
+            }
+        }
+
+        session = AudioPlaybackSession(path, report = { state ->
+            if (!closed && dialogRef?.isShowing == true) {
+                playback = state
+                refreshTime()
+                refreshUi()
+            }
+        }, finished = { failed ->
+            if (failed) showFailure() else if (!closed) pausePlayback()
+        })
+        focus = AudioDialogFocus(activity, ::pausePlayback)
+
+        fun startWithFocus() {
+            if (focus.request(earpiece)) session.play(true)
+            else {
+                playRequested = false
+                DsmsToast.makeText(activity, R.string.player_focus_unavailable,
+                    android.widget.Toast.LENGTH_SHORT).show()
+            }
+            refreshUi()
         }
 
         togglePlay = {
-            if (preparePlayer()) {
-                val mp = player
-                if (mp != null) {
-                    if (mp.isPlaying) mp.pause() else { mp.start(); handler.post(tick) }
-                    refreshUi()
-                }
+            if (playRequested) pausePlayback()
+            else {
+                playRequested = true
+                if (!changingRoute) startWithFocus() else refreshUi()
             }
         }
 
-        fun seek(deltaMs: Int) {
-            if (!preparePlayer()) return
-            val mp = player ?: return
-            try {
-                val to = (mp.currentPosition + deltaMs).coerceIn(0, mp.duration)
-                mp.seekTo(to)
-            } catch (_: Exception) {}
-            refreshTime()
-        }
+        fun seek(deltaMs: Int) { session.seek(deltaMs) }
 
         toggleEar = {
             earpiece = !earpiece
-            prefs.voiceEarpiece = earpiece   // same switch as in Settings
-            // the output can only change on a new player: rebuild it at the
-            // same position, keep playing if it was playing
-            val mp = player
-            val pos = try { mp?.currentPosition ?: 0 } catch (_: Exception) { 0 }
-            val wasPlaying = isPlaying()
-            try { mp?.stop() } catch (_: Exception) {}
-            try { mp?.release() } catch (_: Exception) {}
-            player = null; prepared = false
-            if (!earpiece) applyRoute()
-            if (preparePlayer()) {
-                try { player?.seekTo(pos) } catch (_: Exception) {}
-                if (wasPlaying) { player?.start(); handler.post(tick) }
+            prefs.voiceEarpiece = earpiece
+            // Never restore the speaker route while the old decoder is still
+            // audible. A switch or close invalidates a queued decoder callback.
+            changingRoute = true
+            session.open(earpiece) {
+                if (!closed) {
+                    focus.end()
+                    changingRoute = false
+                    if (playRequested) startWithFocus()
+                }
             }
             refreshUi()
         }
@@ -402,32 +362,47 @@ object AudioPlayerDialog {
             true
         }
 
-        dialog.setOnDismissListener {
+        val noisy = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && !closed) pausePlayback()
+            }
+        }
+        val lifecycle = (activity as? LifecycleOwner)?.lifecycle
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && !closed) pausePlayback()
+            if (event == Lifecycle.Event.ON_DESTROY) dialog.dismiss()
+        }
+        var noisyRegistered = false
+        fun dispose() {
+            if (closed) return
+            closed = true
             optionsRef?.dismiss()
-            handler.removeCallbacksAndMessages(null)
-            try { player?.stop() } catch (_: Exception) {}
-            try { player?.release() } catch (_: Exception) {}
-            player = null
-            earpiece = false; applyRoute()   // give the phone its audio mode back
+            lifecycle?.removeObserver(lifecycleObserver)
+            if (noisyRegistered) runCatching { activity.unregisterReceiver(noisy) }
+            session.close { focus.end() }
         }
+        dialog.setOnDismissListener { dispose() }
 
-        // prepare before showing: the times are final when it appears
-        preparePlayer()
+        refreshTime()
         refreshUi()
-        if (failed) {
-            earpiece = false; applyRoute()
-            DsmsAlertBuilder(activity)
-                .setMessage(R.string.player_cant_play_msg)
-                .setPositiveButton(android.R.string.ok, null)
-                .setNeutralButton(R.string.player_open_with) { _, _ -> onOpenExternal() }
-                .show()
-            return
-        }
         // Final bounds before the first frame; bar sits above the physical keys.
         dialog.window?.setGravity(Gravity.BOTTOM)
         dialog.window?.setLayout((activity.resources.displayMetrics.widthPixels * 0.96f).toInt(),
             ViewGroup.LayoutParams.WRAP_CONTENT)
-        dialog.show()
+        try {
+            dialog.show()
+            lifecycle?.addObserver(lifecycleObserver)
+            noisyRegistered = runCatching {
+                ContextCompat.registerReceiver(activity, noisy,
+                    IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED)
+                true
+            }.getOrDefault(false)
+            session.open(earpiece)
+        } catch (e: RuntimeException) {
+            runCatching { dialog.dismiss() }
+            dispose()
+            if (e !is android.view.WindowManager.BadTokenException) throw e
+        }
     }
 
     /** Standard dialog polish runs first; suppress drawing until its fitted width

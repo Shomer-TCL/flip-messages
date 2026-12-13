@@ -36,6 +36,10 @@ object MsgStatus {
     const val SEND_UNCONFIRMED = 11
     const val SEND_INTERRUPTED = 12
     const val SCHEDULE_MISSED = 13
+    const val SCHEDULE_ALARM_FAILED = 14
+
+    fun isPendingSchedule(status: Int): Boolean =
+        status == SCHEDULED || status == SCHEDULE_MISSED || status == SCHEDULE_ALARM_FAILED
 }
 
 // Canonical eligibility for opening a message or one of its attachments in a conversation.
@@ -675,7 +679,7 @@ interface MessageDao {
     @Query("""UPDATE messages SET status = 1, scheduledAt = NULL, date = :date,
         address = :recipients, isMms = :mms WHERE id = :id
         AND isMine = 1 AND deletedAt IS NULL AND scheduledAt IS NOT NULL
-        AND ((:sendNow AND status IN (6, 13)) OR
+        AND ((:sendNow AND status IN (6, 13, 14)) OR
             (status = 6 AND scheduledAt BETWEEN :earliest AND :date))""")
     suspend fun claimScheduled(id: Long, date: Long, recipients: String, mms: Boolean, sendNow: Boolean, earliest: Long): Int
 
@@ -687,7 +691,19 @@ interface MessageDao {
         AND isMine = 1 AND deletedAt IS NULL AND scheduledAt IS NOT NULL AND scheduledAt < :earliest""")
     suspend fun holdMissedSchedule(id: Long, earliest: Long): Int
 
-    @Query("DELETE FROM messages WHERE id = :id AND status IN (6, 13) AND isMine = 1 AND deletedAt IS NULL")
+    @Query("""UPDATE messages SET status = 14 WHERE id = :id AND status = 6
+        AND isMine = 1 AND deletedAt IS NULL AND scheduledAt = :at""")
+    suspend fun markScheduleAlarmFailed(id: Long, at: Long): Int
+
+    @Query("""UPDATE messages SET status = 6 WHERE id = :id AND status = 14
+        AND isMine = 1 AND deletedAt IS NULL AND scheduledAt = :at AND scheduledAt > :now""")
+    suspend fun restoreScheduleAlarm(id: Long, at: Long, now: Long): Int
+
+    @Query("""UPDATE messages SET status = 13 WHERE id = :id AND status = 14
+        AND isMine = 1 AND deletedAt IS NULL AND scheduledAt = :at AND scheduledAt <= :now""")
+    suspend fun holdUnarmedSchedule(id: Long, at: Long, now: Long): Int
+
+    @Query("DELETE FROM messages WHERE id = :id AND status IN (6, 13, 14) AND isMine = 1 AND deletedAt IS NULL")
     suspend fun deleteScheduled(id: Long): Int
 
     @Query("""UPDATE messages SET status = 1, dispatchToken = '', date = :date

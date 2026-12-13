@@ -11,7 +11,16 @@ internal class UiRequestGate {
 
 internal object SearchScope {
     private val ftsToken = Regex("[\\p{L}\\p{N}\\p{M}]+")
-    fun prefixQuery(query: String): String = ftsToken.findAll(query).joinToString(" ") { "\"${it.value}*\"" }
+    const val MAX_QUERY_CHARS = 512
+    const val MAX_QUERY_TERMS = 32
+
+    /** Reject the whole query rather than silently searching a truncated phrase. */
+    fun prefixQuery(query: String): String? {
+        if (query.length > MAX_QUERY_CHARS) return null
+        val terms = ftsToken.findAll(query).take(MAX_QUERY_TERMS + 1).toList()
+        if (terms.size > MAX_QUERY_TERMS) return null
+        return terms.joinToString(" ") { "\"${it.value}*\"" }
+    }
 
     fun includes(hidden: Boolean, notes: Boolean, notesEnabled: Boolean, hiddenOnly: Boolean = false): Boolean =
         hidden == hiddenOnly && (!notes || notesEnabled)

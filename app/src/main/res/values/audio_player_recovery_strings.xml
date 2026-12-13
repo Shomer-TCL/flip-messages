@@ -1,0 +1,4 @@
+<resources>
+    <string name="player_loading_key">Loading…</string>
+    <string name="player_focus_unavailable">Audio is in use. Try again when it’s available.</string>
+</resources>

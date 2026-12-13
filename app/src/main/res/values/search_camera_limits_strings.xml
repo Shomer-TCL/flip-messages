@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="search_query_limit">Search up to %1$d characters and %2$d words at a time.</string>
+    <string name="camera_storage_limit">Cannot attach this capture. It may be too large or storage may be low.</string>
+</resources>

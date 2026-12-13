@@ -1,4 +1,5 @@
 <resources>
+    <string name="backup_archive_too_large">This backup would be too large to restore. No new backup was saved. Try backing up SMS and MMS separately.</string>
     <string name="restore_archive_too_large">This backup is too large to restore on this device.</string>
     <string name="restore_already_running">A restore is already running.</string>
     <string name="restore_cancelled_rows">Restore stopped. %1$d messages added.</string>

@@ -458,7 +458,7 @@ class MediaViewerActivity : BaseActivity() {
                 activeVideoPartId = -1L
                 activeMediaPlayer = null
                 updateMediaSoftkeys()
-                openWithSystemPlayer(p)
+                showInAppVideoFailure()
                 true
             }
             activeVideoPartId = p.id
@@ -466,8 +466,13 @@ class MediaViewerActivity : BaseActivity() {
             updateMediaSoftkeys(forcePlaying = true)
             startProgressTicker()
         } catch (_: Exception) {
-            openWithSystemPlayer(p)
+            showInAppVideoFailure()
         }
+    }
+
+    private fun showInAppVideoFailure() {
+        stopPlayback()
+        DsmsToast.makeText(this, R.string.video_in_app_playback_failed, android.widget.Toast.LENGTH_LONG).show()
     }
 
     /** Skip a bit on a tap; hold for continuous fast-forward / rewind. */
@@ -505,10 +510,11 @@ class MediaViewerActivity : BaseActivity() {
                 val uri = androidx.core.content.FileProvider.getUriForFile(
                     this@MediaViewerActivity, "$packageName.fileprovider", File(p.filePath)
                 )
-                startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                val view = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
                     setDataAndType(uri, p.mimeType)
                     addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                })
+                }
+                startActivity(android.content.Intent.createChooser(view, getString(R.string.open_with_system)))
             } catch (_: Exception) {
                 unavailable()
             }

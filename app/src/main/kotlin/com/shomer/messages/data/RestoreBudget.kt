@@ -2,6 +2,7 @@ package com.shomer.messages.data
 
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal class RestoreTooLarge : IOException()
@@ -12,7 +13,7 @@ internal class RestoreGate {
     fun leave() = restoring.set(false)
 }
 
-/** Counts expanded bytes, including ignored and manifest entries. */
+/** Counts ZIP entries, expanded bytes and loaded records, symmetrically on export and restore. */
 internal class RestoreBudget(
     private val maxBytes: Long = 512L * 1024 * 1024,
     private val maxEntries: Int = 20_000,
@@ -28,38 +29,63 @@ internal class RestoreBudget(
         if (++records > maxRecords) throw RestoreTooLarge()
     }
 
-    fun entry(source: InputStream, maxEntryBytes: Long): InputStream {
+    private fun beginEntry(limit: Long): Entry {
         checkCancelled()
         if (++entries > maxEntries) throw RestoreTooLarge()
+        return Entry(limit)
+    }
+
+    private inner class Entry(private val limit: Long) {
+        private var used = 0L
+        val remaining: Long get() = minOf(limit - used, maxBytes - bytes)
+
+        fun account(amount: Int) {
+            if (amount.toLong() > remaining) throw RestoreTooLarge()
+            used += amount
+            bytes += amount
+        }
+    }
+
+    fun entry(source: InputStream, maxEntryBytes: Long): InputStream {
+        val entry = beginEntry(maxEntryBytes)
         return object : InputStream() {
-            private var entryBytes = 0L
-
-            private fun request(count: Int): Int {
-                checkCancelled()
-                // Read at most one byte past the limit so exact-limit entries can end at EOF.
-                return minOf(count.toLong(), minOf(maxEntryBytes - entryBytes, maxBytes - bytes) + 1)
-                    .coerceAtLeast(1).toInt()
-            }
-
             override fun read(): Int {
                 checkCancelled()
                 val value = source.read()
-                if (value >= 0) account(1)
+                if (value >= 0) entry.account(1)
                 return value
             }
 
             override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
                 if (length == 0) return 0
-                return source.read(buffer, offset, request(length)).also {
-                    if (it > 0) account(it)
+                checkCancelled()
+                // Read at most one byte past the limit so exact-limit entries can end at EOF.
+                val request = minOf(length.toLong(), entry.remaining + 1).coerceAtLeast(1).toInt()
+                return source.read(buffer, offset, request).also {
+                    if (it > 0) entry.account(it)
                 }
             }
+        }
+    }
 
-            private fun account(amount: Int) {
-                entryBytes += amount
-                bytes += amount
-                if (entryBytes > maxEntryBytes || bytes > maxBytes) throw RestoreTooLarge()
+    /** Count bytes before deflation and before writing the over-budget buffer. */
+    fun entryOutput(destination: OutputStream, maxEntryBytes: Long): OutputStream {
+        val entry = beginEntry(maxEntryBytes)
+        return object : OutputStream() {
+            override fun write(value: Int) {
+                checkCancelled()
+                entry.account(1)
+                destination.write(value)
             }
+
+            override fun write(buffer: ByteArray, offset: Int, length: Int) {
+                require(offset >= 0 && length >= 0 && offset <= buffer.size - length)
+                checkCancelled()
+                entry.account(length)
+                destination.write(buffer, offset, length)
+            }
+
+            override fun flush() = destination.flush()
         }
     }
 }

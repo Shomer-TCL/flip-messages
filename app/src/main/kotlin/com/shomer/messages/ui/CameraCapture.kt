@@ -12,7 +12,13 @@ import androidx.lifecycle.lifecycleScope
 import com.shomer.messages.R
 import com.shomer.messages.util.AttachLimits
 import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
 /** One outstanding camera launch, owned by this particular Activity's saved state. */
@@ -21,6 +27,7 @@ internal class CameraCapture {
         const val REQ = 241
         private const val NAME = "camera_capture_name"
         private const val OWNER = "camera_capture_owner"
+        private const val VIDEO_DURATION_SECONDS = 300
         private const val GRANTS = Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION
         private fun staging(activity: Activity) = File(activity.filesDir, "parts/camera-pending")
     }
@@ -63,7 +70,7 @@ internal class CameraCapture {
                 if (which == 1 && current().any { it.second.startsWith("video/") }) {
                     notice(activity, activity.getString(R.string.camera_one_video))
                 } else if (current().size < AttachLimits.MAX_ITEMS) {
-                    start(activity, video = which == 1, owner = target)
+                    start(activity, video = which == 1, owner = target, current = current())
                 }
             }
         }.create()
@@ -71,17 +78,26 @@ internal class CameraCapture {
         picked.show()
     }
 
-    private fun start(activity: Activity, video: Boolean, owner: String) {
+    private fun start(activity: Activity, video: Boolean, owner: String, current: List<Triple<String, String, String>>) {
         var output: File? = null
         try {
             val dir = staging(activity).apply { mkdirs() }
             pruneAbandoned(activity, dir)
+            val room = AttachmentStagingBudget.available(stagedBytes(current), dir.usableSpace)
+            if (room == 0L) {
+                notice(activity, activity.getString(R.string.camera_storage_limit))
+                return
+            }
             val file = File.createTempFile("capture_", if (video) ".mp4" else ".jpg", dir)
             output = file
             val capture = requireNotNull(CameraPending.validate(file.name, owner))
             val uri = uri(activity, file)
             val intent = Intent(if (video) MediaStore.ACTION_VIDEO_CAPTURE else MediaStore.ACTION_IMAGE_CAPTURE).apply {
                 putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                // Limits are requests to an external activity; enforce the byte
+                // budget ourselves before adopting its returned data.
+                putExtra(MediaStore.EXTRA_SIZE_LIMIT, room)
+                if (video) putExtra(MediaStore.EXTRA_DURATION_LIMIT, VIDEO_DURATION_SECONDS)
                 clipData = ClipData.newRawUri("output", uri)
                 addFlags(GRANTS)
             }
@@ -109,46 +125,81 @@ internal class CameraCapture {
             notice(activity, activity.getString(R.string.camera_cancelled))
             return null
         }
-        val mime = if (captured.video) "video/mp4" else "image/jpeg"
-        val size = from.length()
-        if (size > 0) {
-            if (current().size < AttachLimits.MAX_ITEMS && AttachLimits.fits(activity, current(), mime, size)) {
-                val named = runCatching {
-                    val dest = File.createTempFile("attachment_", if (captured.video) ".mp4" else ".jpg", from.parentFile!!.parentFile)
-                    if (from.renameTo(dest)) dest else { dest.delete(); null }
-                }.getOrNull()
-                if (named != null) {
-                    add(named.absolutePath, mime, if (captured.video) "Video.mp4" else "Photo.jpg")
-                    return null
-                }
-                from.delete()
-                notice(activity, activity.getString(R.string.camera_failed))
-            } else {
-                from.delete()
-                notice(activity, activity.getString(if (captured.video) R.string.camera_one_video else R.string.camera_too_big))
-            }
-            return null
-        }
-
-        from.delete()
-        val returned = data?.data?.takeIf { it.scheme == "content" && it.authority?.startsWith(activity.packageName) != true }
-        if (returned == null) { notice(activity, activity.getString(R.string.camera_failed)); return null }
         importing = true
-        return activity.lifecycleScope.launch {
+        return activity.lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var dest: File? = null
+            var adopted = false
             try {
                 prior?.join()
                 if (activity.isFinishing || owner() != captured.owner) return@launch
-                val part = ComposeAttachments.stage(activity, returned, current(), external = true)
-                if (part == null) { notice(activity, activity.getString(R.string.camera_failed)); return@launch }
+                val mime = if (captured.video) "video/mp4" else "image/jpeg"
+                val size = from.length()
+                val part = if (size > 0L) {
+                    val attachments = current().toList()
+                    if (!AttachLimits.fits(activity, attachments, mime, size)) {
+                        notice(activity, activity.getString(
+                            if (captured.video) R.string.camera_one_video else R.string.camera_too_big))
+                        return@launch
+                    }
+                    val copied = withContext(Dispatchers.IO) {
+                        val dir = from.parentFile!!.parentFile!!
+                        val staged = stagedBytes(attachments)
+                        val free = dir.usableSpace
+                        if (!AttachmentStagingBudget.acceptsOutput(size, staged, free)) return@withContext null
+                        val limit = AttachmentStagingBudget.available(staged, free)
+                        // Copy to a distinct inode: revoking an Intent grant cannot
+                        // close a file descriptor the external camera left open.
+                        val file = File.createTempFile("attachment_", if (captured.video) ".mp4" else ".jpg", dir)
+                        dest = file
+                        val work = currentCoroutineContext()
+                        val count = from.inputStream().use { input ->
+                            file.outputStream().use { output -> copyWithinLimit(input, output, limit) { work.ensureActive() } }
+                        }
+                        if (count <= 0L) return@withContext null
+                        Triple(file.absolutePath, mime, if (captured.video) "Video.mp4" else "Photo.jpg")
+                    }
+                    if (copied == null) {
+                        notice(activity, activity.getString(R.string.camera_storage_limit))
+                        return@launch
+                    }
+                    copied
+                } else {
+                    // Some cameras return a URI instead of using the target grant.
+                    // This still goes through the normal byte-bounded staging path.
+                    val returned = data?.data?.takeIf {
+                        it.scheme == "content" && it.authority?.startsWith(activity.packageName) != true
+                    }
+                    if (returned == null) {
+                        notice(activity, activity.getString(R.string.camera_failed))
+                        return@launch
+                    }
+                    ComposeAttachments.stage(activity, returned, current(), external = true)
+                        ?.also { dest = ComposeAttachments.ownedPart(activity, it.first) }
+                        ?: run {
+                            notice(activity, activity.getString(R.string.camera_storage_limit))
+                            return@launch
+                        }
+                }
                 if (!activity.isFinishing && owner() == captured.owner &&
-                    current().size < AttachLimits.MAX_ITEMS &&
                     part.second.startsWith(if (captured.video) "video/" else "image/") &&
                     AttachLimits.fits(activity, current(), part.second, File(part.first).length())) {
                     add(part.first, part.second, part.third)
-                } else ComposeAttachments.ownedPart(activity, part.first)?.delete()
-            } finally { importing = false }
+                    adopted = true
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                notice(activity, activity.getString(R.string.camera_failed))
+            } finally {
+                from.delete()
+                if (!adopted) dest?.delete()
+                importing = false
+            }
         }
     }
+
+    private fun stagedBytes(attachments: List<Triple<String, String, String>>): Long =
+        attachments.sumOf { File(it.first).length() }.coerceAtLeast(0L)
 
     private fun pruneAbandoned(activity: Activity, directory: File) {
         // Accepted captures were moved out before they reached a draft; only

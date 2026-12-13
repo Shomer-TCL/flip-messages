@@ -99,6 +99,7 @@ class App : Application(), ImageLoaderFactory {
         com.shomer.messages.data.Repo.get(this).let { repo ->
             repo.backfillPartDims()
             com.shomer.messages.ui.ForwardHandoff.pruneLater(this, repo)
+            com.shomer.messages.ui.ThreadShareHandoff.pruneLater(this, repo)
         }
         com.shomer.messages.util.MmsUserAgent.applyToConfig(this)
         // pre-0.9.41 conversations stored "[Photo]"-style snippets; recompute

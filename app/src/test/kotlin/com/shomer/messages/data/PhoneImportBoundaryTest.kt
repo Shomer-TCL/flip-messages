@@ -37,8 +37,34 @@ class PhoneImportBoundaryTest {
         assertTrue(lookup.contains("""arrayOf("_id", "read", "seen")"""))
         assertTrue(lookup.contains("flags + keys"))
         assertTrue(lookup.contains("it.getLong(0) != id"))
-        assertTrue(lookup.contains("Snapshot(id, false, keys.mapIndexed"))
-        assertTrue(lookup.contains("SmsImportRow(identity,"))
+        assertTrue(lookup.contains("Snapshot(id, isMms, keys.mapIndexed"))
+        assertTrue(lookup.contains("ImportRow(identity,"))
+    }
+
+    @Test fun mmsImportReadsFlagsWithIdentityAndRechecksParentBeforePublishing() {
+        val repo = mainFile("kotlin/com/shomer/messages/data/Repo.kt").readText()
+        val ingest = repo.substringAfter("private suspend fun ingestMmsLocked(")
+            .substringBefore("private data class RawPart")
+        assertTrue(ingest.contains("ProviderMessageIdentity.readMmsForImport(context, mmsId)"))
+        assertFalse(ingest.contains("arrayOf(\"m_type\", \"msg_box\", \"read\")"))
+        assertTrue(ingest.contains("read = isMine || readAtSnapshot"))
+        assertTrue(ingest.indexOf("if (current != snapshot)") in 0 until ingest.indexOf("db.messages().insert(fixed)"))
+        val identity = mainFile("kotlin/com/shomer/messages/data/ProviderMessageIdentity.kt").readText()
+        assertTrue(identity.substringAfter("internal fun readMmsForImport").substringBefore("internal fun readSmsForImport")
+            .contains("readWithFlags(context, true, id)"))
+    }
+
+    @Test fun mmsNoticePinsIdentityThroughItsSingleClaim() {
+        val repo = mainFile("kotlin/com/shomer/messages/data/Repo.kt").readText()
+        val notice = repo.substringAfter("suspend fun notePersistedIncomingMms(")
+            .substringBefore("/** Record a number")
+        assertFalse(notice.contains("context.contentResolver.query"))
+        assertTrue(notice.contains("expectedFingerprint = fingerprint"))
+        assertTrue(notice.contains("it.providerFingerprint == fingerprint"))
+        assertTrue(notice.indexOf("if (current != source)") in 0 until notice.indexOf("claimIncomingNotice"))
+        val ingest = repo.substringAfter("private suspend fun ingestMmsLocked(")
+        assertTrue(ingest.indexOf("snapshot.fingerprint != expectedFingerprint") in
+            0 until ingest.indexOf("linkedProviderRow(snapshot)"))
     }
 
     private fun mainFile(path: String): File {

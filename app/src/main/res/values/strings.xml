@@ -458,6 +458,7 @@
     <string name="reimport_done">Chat repair complete</string>
     <string name="reimport_failed">Could not finish repairing chats. Existing chats were not cleared.</string>
     <string name="open_with_system">Open with system player</string>
+    <string name="video_in_app_playback_failed">This video cannot play in Messages. Use Open with system player to choose another app.</string>
 
     <!-- v0.9.1 additions -->
     <string name="participants_title">Participants (%1$d)</string>

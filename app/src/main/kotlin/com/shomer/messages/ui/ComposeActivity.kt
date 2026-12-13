@@ -205,8 +205,7 @@ class ComposeActivity : BaseActivity() {
             if (state.mode == GroupMode.GROUP_MMS || state.mode == GroupMode.BROADCAST) groupMode = state.mode
         } else {
             usesNewDraft = savedInstanceState?.getBoolean("uses_new_draft")
-                ?: (!externalEntry && intent.action == null &&
-                    !intent.hasExtra(ThreadActivity.EXTRA_SHARED_PATHS))
+                ?: (!externalEntry && intent.action == null)
             if (usesNewDraft) {
                 newDraftGeneration = savedInstanceState?.takeIf { it.containsKey("new_draft_generation") }
                     ?.getLong("new_draft_generation") ?: prefs.storedDraft(NEW_DRAFT_ID).generation
@@ -281,7 +280,7 @@ class ComposeActivity : BaseActivity() {
             // stay here: type a number / pick a contact as before
             onNew = { binding.recipientInput.requestFocus() },
             onCancel = { cancelShare() },
-        ) { c -> shareInto(c.id) }
+        ) { c -> shareInto(c) }
     }
 
     private fun cancelShare() {
@@ -293,24 +292,56 @@ class ComposeActivity : BaseActivity() {
         finish()
     }
 
-    /** Open the chosen chat with the shared text + (already copied and
-     *  limit-checked) attachments waiting in its compose box. */
-    private fun shareInto(convoId: Long) {
+    /** Only transfer ownership after a named private handoff and a successful launch. */
+    private fun shareInto(picked: com.shomer.messages.data.ConversationEntity) {
         if (submitting) return
         submitting = true
+        binding.bodyInput.isEnabled = false
         lifecycleScope.launch {
-            stagingJob?.join()
-            val att = ArrayList(pendingAttachments)
-            pendingAttachments.clear()        // the thread owns the files now
-            draftDone = true
-            val text = binding.bodyInput.text?.toString().orEmpty()
-            startActivity(Intent(this@ComposeActivity, ThreadActivity::class.java)
-                .putExtra(ThreadActivity.EXTRA_CONVO_ID, convoId)
-                .putExtra(ThreadActivity.EXTRA_SHARED_TEXT, text)
-                .putStringArrayListExtra(ThreadActivity.EXTRA_SHARED_PATHS, ArrayList(att.map { it.first }))
-                .putStringArrayListExtra(ThreadActivity.EXTRA_SHARED_MIMES, ArrayList(att.map { it.second }))
-                .putStringArrayListExtra(ThreadActivity.EXTRA_SHARED_NAMES, ArrayList(att.map { it.third })))
-            finish()
+            try {
+                stagingJob?.join()
+                val att = pendingAttachments.toList()
+                val text = binding.bodyInput.text?.toString().orEmpty()
+                val convoId = picked.id
+                val target = repo.db.conversations().byId(convoId)
+                    ?.takeIf { ThreadShareHandoff.sameDestination(picked, it) } ?: throw ThreadShareHandoff.Unavailable()
+                val share = ThreadShareHandoff.stage(this@ComposeActivity, target, text, att)
+                try {
+                    startActivity(Intent(this@ComposeActivity, ThreadActivity::class.java)
+                        .putExtra(ThreadActivity.EXTRA_CONVO_ID, convoId)
+                        .putExtra(ThreadShareHandoff.EXTRA_TOKEN, share.token))
+                } catch (e: Exception) {
+                    // A failed launch leaves the original composer untouched.
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        ThreadShareHandoff.discard(applicationContext, convoId, share)
+                    }
+                    throw e
+                }
+                draftDone = true
+                pendingAttachments.clear()
+                val app = applicationContext
+                repo.scope.launch {
+                    val prefs = Prefs.get(app)
+                    for (attachment in att) {
+                        val file = ComposeAttachments.ownedPart(app, attachment.first) ?: continue
+                        if (repo.db.parts().countByPath(file.absolutePath) == 0) {
+                            prefs.ifNoDraftPartReference(file.absolutePath) { file.delete() }
+                        }
+                    }
+                }
+                finish()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: ThreadShareHandoff.AlreadyPending) {
+                toastShort(R.string.thread_share_already_pending)
+            } catch (_: ThreadShareHandoff.TooLarge) {
+                toastShort(R.string.thread_share_too_large)
+            } catch (_: Exception) {
+                toastShort(R.string.thread_share_not_sent)
+            } finally {
+                binding.bodyInput.isEnabled = true
+                submitting = false
+            }
         }
     }
 

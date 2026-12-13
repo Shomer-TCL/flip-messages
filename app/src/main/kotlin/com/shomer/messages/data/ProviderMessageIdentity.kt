@@ -62,32 +62,39 @@ internal object ProviderMessageIdentity {
         }
     }
 
-    /** The locator, stable SMS identity and mutable read flags are taken from one row.
+    /** The locator, stable message identity and mutable read flags are taken from one row.
      *  READ/SEEN are deliberately not included in the identity fingerprint or mutation guard. */
-    internal data class SmsImportRow(val identity: Snapshot, val read: Boolean, val seen: Boolean?)
+    internal data class ImportRow(val identity: Snapshot, val read: Boolean, val seen: Boolean?)
 
-    internal fun readSmsForImport(context: Context, id: Long): SmsImportRow? {
+    internal fun readMmsForImport(context: Context, id: Long): ImportRow? =
+        readWithFlags(context, true, id)
+
+    internal fun readSmsForImport(context: Context, id: Long): ImportRow? =
+        readWithFlags(context, false, id)
+
+    private fun readWithFlags(context: Context, isMms: Boolean, id: Long): ImportRow? {
         if (id <= 0) return null
-        fun query(keys: Array<String>, includeSeen: Boolean): SmsImportRow? {
+        fun query(keys: Array<String>, includeSeen: Boolean): ImportRow? {
             val flags = if (includeSeen) arrayOf("_id", "read", "seen") else arrayOf("_id", "read")
-            val cursor = context.contentResolver.query(uri(false, id), flags + keys, null, null, null)
-                ?: error("Phone SMS store returned no row cursor")
+            val cursor = context.contentResolver.query(uri(isMms, id), flags + keys, null, null, null)
+                ?: error("Phone store returned no message cursor")
             return cursor.use {
                 if (!it.moveToFirst() || it.isNull(0) || it.getLong(0) != id) return@use null
-                val identity = Snapshot(id, false, keys.mapIndexed { i, key ->
+                val identity = Snapshot(id, isMms, keys.mapIndexed { i, key ->
                     key to it.getString(flags.size + i)
                 }.toMap())
-                SmsImportRow(identity, !it.isNull(1) && it.getInt(1) != 0,
+                ImportRow(identity, !it.isNull(1) && it.getInt(1) != 0,
                     if (includeSeen && !it.isNull(2)) it.getInt(2) != 0 else null)
             }
         }
-        val legacy = sms.filterNot { it == "sub_id" || it == "date_sent" }.toTypedArray()
+        val schema = if (isMms) mms else sms
+        val legacy = schema.filterNot { it == "sub_id" || it == "date_sent" }.toTypedArray()
         return try {
-            query(sms, includeSeen = true)
+            query(schema, includeSeen = true)
         } catch (_: IllegalArgumentException) {
             // Some OEM providers omit SEEN, subscription or sent-time columns.
             // Keep all identity fields whenever only SEEN is unsupported.
-            try { query(sms, includeSeen = false) }
+            try { query(schema, includeSeen = false) }
             catch (_: IllegalArgumentException) {
                 try { query(legacy, includeSeen = true) }
                 catch (_: IllegalArgumentException) { query(legacy, includeSeen = false) }

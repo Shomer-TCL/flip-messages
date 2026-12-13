@@ -13,10 +13,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 internal object ComposeAttachments {
-    private const val MAX_SOURCE_BYTES = 48L * 1024 * 1024
-    private const val MAX_DRAFT_BYTES = 64L * 1024 * 1024
-    private const val RESERVED_FREE_BYTES = 8L * 1024 * 1024
-
     fun ownedPart(context: Context, path: String): File? = runCatching {
         val parts = File(context.filesDir, "parts").canonicalFile
         val file = File(path).canonicalFile
@@ -41,7 +37,7 @@ internal object ComposeAttachments {
                         mime.startsWith("audio/") || mime in setOf("text/vcard", "text/x-vcard"))) return@withContext null
                 val dir = File(context.filesDir, "parts").apply { mkdirs() }
                 val stagedSize = current.sumOf { File(it.first).length() }.coerceAtLeast(0)
-                val available = minOf(MAX_SOURCE_BYTES, MAX_DRAFT_BYTES - stagedSize, dir.usableSpace - RESERVED_FREE_BYTES)
+                val available = AttachmentStagingBudget.available(stagedSize, dir.usableSpace)
                 if (available <= 0 || !AttachLimits.fits(context, current, mime, 0)) return@withContext null
                 val limit = if (mime.startsWith("video/") || (mime.startsWith("image/") && mime != "image/gif")) {
                     // Photos and videos can be compressed after staging.

@@ -2,6 +2,8 @@ package com.shomer.messages.ui
 
 import android.content.Intent
 import android.os.Bundle
+import android.text.InputFilter
+import android.view.WindowManager
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.ViewGroup
@@ -110,7 +112,15 @@ class SearchActivity : BaseActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (hiddenOnly) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         binding = ActivitySearchBinding.inflate(layoutInflater)
+        binding.searchInput.filters = binding.searchInput.filters + InputFilter { source, start, end, dest, dstart, dend ->
+            if (dest.length.toLong() - (dend - dstart) + (end - start) > SearchScope.MAX_QUERY_CHARS &&
+                end > start) {
+                DsmsToast.makeText(this, searchLimitMessage(), android.widget.Toast.LENGTH_SHORT).show()
+                dest.subSequence(dstart, dend)
+            } else null
+        }
         setContentView(binding.root)
         if (hiddenOnly) binding.searchInput.setHint(R.string.search_hidden_chats)
         repo = Repo.get(this)
@@ -128,10 +138,10 @@ class SearchActivity : BaseActivity() {
 
         binding.btnBack.setOnClickListener { finish() }
         binding.btnSearchGo.setOnClickListener {
-            run(binding.searchInput.text?.toString()?.trim().orEmpty())
+            run(binding.searchInput.text?.toString().orEmpty())
         }
         binding.searchInput.setOnEditorActionListener { v, _, _ ->
-            run(v.text?.toString()?.trim().orEmpty())
+            run(v.text?.toString().orEmpty())
             true
         }
 
@@ -139,7 +149,7 @@ class SearchActivity : BaseActivity() {
             it.set(
                 getString(R.string.back), null, getString(R.string.menu_search),
                 onLeft = { finish() },
-                onRight = { run(binding.searchInput.text?.toString()?.trim().orEmpty()) }
+                onRight = { run(binding.searchInput.text?.toString().orEmpty()) }
             )
         }
 
@@ -153,7 +163,7 @@ class SearchActivity : BaseActivity() {
         if (savedInstanceState == null) {
             val initial = intent.getStringExtra("query").orEmpty()
             if (initial.isNotBlank()) {
-                binding.searchInput.setText(initial)
+                if (initial.length <= SearchScope.MAX_QUERY_CHARS) binding.searchInput.setText(initial)
                 run(initial)
             } else {
                 binding.searchInput.requestFocus()
@@ -173,8 +183,17 @@ class SearchActivity : BaseActivity() {
         adapter.submit(emptyList(), emptyMap(), "")
     }
 
+    private fun searchLimitMessage(): String =
+        getString(R.string.search_query_limit, SearchScope.MAX_QUERY_CHARS, SearchScope.MAX_QUERY_TERMS)
+
     private fun run(query: String, keepRestore: Boolean = false) {
         clearResults(keepRestore)
+        val fts = SearchScope.prefixQuery(query)
+        if (fts == null) {
+            binding.emptyLabel.text = searchLimitMessage()
+            binding.emptyLabel.visibility = View.VISIBLE
+            return
+        }
         val term = query.trim()
         if (term.isEmpty()) return
         lastSubmittedQuery = term
@@ -188,7 +207,6 @@ class SearchActivity : BaseActivity() {
                     val titles = repo.db.conversations().all().asSequence()
                         .filter { SearchScope.includes(it.hidden, NotesChat.isNotes(it), notesEnabled, hiddenOnly) }
                         .associate { it.id to it.displayTitle() }
-                    val fts = SearchScope.prefixQuery(term)
                     val body = if (fts.isBlank()) emptyList() else repo.db.messages().search(fts, hiddenOnly)
                     val convoRows = titles.asSequence()
                         .filter { (_, title) -> title.contains(term, ignoreCase = true) }

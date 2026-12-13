@@ -50,12 +50,6 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     companion object {
         const val EXTRA_CONVO_ID = "convo_id"
-        /** Shared from another app via the share target: text and
-         *  already-copied attachment files (paths/mimes/names, same order). */
-        const val EXTRA_SHARED_TEXT = "shared_text"
-        const val EXTRA_SHARED_PATHS = "shared_paths"
-        const val EXTRA_SHARED_MIMES = "shared_mimes"
-        const val EXTRA_SHARED_NAMES = "shared_names"
         /** Pause between forwarded messages (and between chats). */
         const val FORWARD_GAP_MS = 1000L
         private const val REQ_CHAT_BG = 207
@@ -317,8 +311,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             binding.msgList.adapter = adapter
             applyChatBackground()
             // shared/forwarded content means the user wants to send: open at the box
-            val hadShared = intent.hasExtra(EXTRA_SHARED_TEXT) || intent.hasExtra(EXTRA_SHARED_PATHS)
-            applySharedContent()
+            val shareToken = intent.getStringExtra(ThreadShareHandoff.EXTRA_TOKEN)
+            val hadShared = shareToken != null
+            intent.removeExtra(ThreadShareHandoff.EXTRA_TOKEN)
+            if (hadShared) applySharedContent(c, shareToken)
 
             // find the first unread BEFORE anything can mark it read,
             // so the "New messages" line and the landing spot are right.
@@ -1885,36 +1881,79 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
     }
 
-    /** Puts text/attachments shared from another app into the compose box.
-     *  Runs once: the extras are removed so a recreate doesn't add them twice. */
-    private fun applySharedContent() {
-        val text = intent.getStringExtra(EXTRA_SHARED_TEXT)
-        val paths = intent.getStringArrayListExtra(EXTRA_SHARED_PATHS)
-        val mimes = intent.getStringArrayListExtra(EXTRA_SHARED_MIMES)
-        val names = intent.getStringArrayListExtra(EXTRA_SHARED_NAMES)
-        listOf(EXTRA_SHARED_TEXT, EXTRA_SHARED_PATHS, EXTRA_SHARED_MIMES, EXTRA_SHARED_NAMES)
-            .forEach { intent.removeExtra(it) }
-        if (!text.isNullOrBlank()) {
-            val cur = binding.composeInput.text?.toString().orEmpty()
-            val joined = if (cur.isBlank()) text else cur.trimEnd() + "\n" + text
-            binding.composeInput.setText(joined)
-            binding.composeInput.setSelection(joined.length)
+    /** Overflow never enters a draft piecemeal. It stays available under Thread options. */
+    private fun applySharedContent(c: ConversationEntity, token: String? = null) {
+        lifecycleScope.launch {
+            val current = repo.db.conversations().byId(c.id) ?: return@launch
+            val share = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                ThreadShareHandoff.pending(this@ThreadActivity, current, token)
+            }
+            if (share == null) {
+                DsmsToast.makeText(this@ThreadActivity, R.string.thread_share_unavailable, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            if (isFinishing || isDestroyed) return@launch
+            val busy = submitting || hasUnsent() || stagingJob?.isActive == true || prefs.storedDraft(c.id).hasContent
+            val dialog = DsmsAlertBuilder(this@ThreadActivity)
+                .setTitle(R.string.thread_share_pending)
+                .setMessage(if (busy) R.string.thread_share_waiting_draft else R.string.thread_share_can_load)
+                .setNegativeButton(R.string.thread_share_keep_pending, null)
+                .setNeutralButton(R.string.draft_discard_item) { _, _ ->
+                    DsmsAlertBuilder(this@ThreadActivity).destructive()
+                        .setMessage(R.string.thread_share_discard_confirm)
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(R.string.draft_discard_item) { _, _ ->
+                            lifecycleScope.launch {
+                                val discarded = withContext(NonCancellable + kotlinx.coroutines.Dispatchers.IO) {
+                                    ThreadShareHandoff.discard(applicationContext, c.id, share)
+                                }
+                                if (!discarded) DsmsToast.makeText(this@ThreadActivity,
+                                    R.string.thread_share_still_pending, Toast.LENGTH_LONG).show()
+                            }
+                        }.show()
+                }
+            if (!busy) dialog.setPositiveButton(R.string.thread_share_load) { _, _ -> loadThreadShare(c, share) }
+            dialog.show()
         }
-        if (paths.isNullOrEmpty()) return
-        var skipped = 0
-        paths.forEachIndexed { i, path ->
-            val f = ComposeAttachments.ownedPart(this, path) ?: run { skipped++; return@forEachIndexed }
-            val mime = mimes?.getOrNull(i) ?: "application/octet-stream"
-            val name = names?.getOrNull(i) ?: f.name
-            if (!f.exists() || f.length() <= 0) { skipped++; return@forEachIndexed }
-            if (pendingAttachments.size >= com.shomer.messages.util.AttachLimits.MAX_ITEMS ||
-                !com.shomer.messages.util.AttachLimits.fits(this, pendingAttachments, mime, f.length())
-            ) { runCatching { f.delete() }; skipped++; return@forEachIndexed }
-            addAttachment(path, mime, name)
+    }
+
+    private fun loadThreadShare(c: ConversationEntity, share: ThreadShareHandoff.Pending) {
+        if (submitting || hasUnsent() || stagingJob?.isActive == true) {
+            DsmsToast.makeText(this, R.string.thread_share_waiting_draft, Toast.LENGTH_LONG).show()
+            return
         }
-        if (skipped > 0) com.shomer.messages.ui.DsmsToast.makeText(
-            this, getString(R.string.attach_skipped, skipped), Toast.LENGTH_LONG
-        ).show()
+        submitting = true
+        binding.composeInput.isEnabled = false
+        lifecycleScope.launch {
+            try {
+                val generation = draftGeneration ?: return@launch
+                val next = withContext(NonCancellable + kotlinx.coroutines.Dispatchers.IO) {
+                    if (!ThreadShareHandoff.fits(applicationContext, share.parts)) null
+                    else repo.db.withTransaction {
+                        val latest = repo.db.conversations().byId(c.id) ?: return@withTransaction null
+                        val valid = ThreadShareHandoff.pending(applicationContext, latest, share.token)
+                        if (valid?.raw != share.raw) null
+                        else prefs.adoptThreadShare(c.id, share.raw, generation, share.text, DraftPrompt.encode(share.parts))
+                    }
+                }
+                if (next == null) {
+                    DsmsToast.makeText(this@ThreadActivity, R.string.thread_share_still_pending, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                draftGeneration = next
+                binding.composeInput.setText(share.text)
+                binding.composeInput.setSelection(share.text.length)
+                pendingAttachments.addAll(share.parts)
+                updateAttachmentChip()
+                repo.scope.launch { repo.refreshDraftPreview(c.id) }
+                binding.composeInput.isEnabled = true
+                submitting = false
+                enterComposeMode()
+            } finally {
+                submitting = false
+                binding.composeInput.isEnabled = true
+            }
+        }
     }
 
     private fun addRecordedAttachment(path: String, mime: String, name: String) {
@@ -2326,17 +2365,21 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     .show()
                 return
             }
-            MsgStatus.SCHEDULED, MsgStatus.SCHEDULE_MISSED -> {
-                val items = arrayOf(getString(R.string.send_now), getString(R.string.cancel_schedule),
-                    getString(R.string.message_options))
+            MsgStatus.SCHEDULED, MsgStatus.SCHEDULE_MISSED, MsgStatus.SCHEDULE_ALARM_FAILED -> {
+                val items = mutableListOf<Pair<Int, () -> Unit>>()
+                if (m.status == MsgStatus.SCHEDULE_ALARM_FAILED) {
+                    items += R.string.schedule_retry_alarm to { retryScheduledAlarm(m.id) }
+                }
+                items += R.string.send_now to { lifecycleScope.launch { repo.sendScheduledNow(m.id) } }
+                items += R.string.cancel_schedule to { lifecycleScope.launch { repo.cancelScheduled(m.id) } }
+                items += R.string.message_options to { holdMessage(row) }
                 DsmsAlertBuilder(this)
-                    .apply { if (m.status == MsgStatus.SCHEDULE_MISSED) setTitle(R.string.status_schedule_missed) }
-                    .setItems(items) { _, which ->
-                        when (which) {
-                            0 -> lifecycleScope.launch { repo.sendScheduledNow(m.id) }
-                            1 -> lifecycleScope.launch { repo.cancelScheduled(m.id) }
-                            2 -> holdMessage(row)
-                        }
+                    .apply {
+                        if (m.status == MsgStatus.SCHEDULE_MISSED) setTitle(R.string.status_schedule_missed)
+                        if (m.status == MsgStatus.SCHEDULE_ALARM_FAILED) setTitle(R.string.status_schedule_alarm_failed)
+                    }
+                    .setItems(items.map { getString(it.first) }.toTypedArray()) { _, which ->
+                        items[which].second()
                     }.show()
                 return
             }
@@ -2652,6 +2695,18 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
     }
 
+    private fun retryScheduledAlarm(id: Long) {
+        lifecycleScope.launch {
+            val result = repo.retryScheduleAlarm(id)
+            val text = when (result) {
+                Repo.ScheduleAlarmRetry.REGISTERED -> R.string.status_scheduled
+                Repo.ScheduleAlarmRetry.PAST_DUE -> R.string.status_schedule_missed
+                Repo.ScheduleAlarmRetry.UNAVAILABLE -> R.string.schedule_alarm_retry_failed
+            }
+            DsmsToast.makeText(this@ThreadActivity, text, Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun holdMessage(row: MessageRow) {
         if (row.isSystemLine) return
         if (selecting) { selectionActionsDialog(); return }
@@ -2680,7 +2735,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 }
             }
             MsgStatus.CANCELED, MsgStatus.SEND_INTERRUPTED -> items += getString(R.string.resend) to { lifecycleScope.launch { repo.retry(m.id) } }
-            MsgStatus.SCHEDULED, MsgStatus.SCHEDULE_MISSED -> {
+            MsgStatus.SCHEDULED, MsgStatus.SCHEDULE_MISSED, MsgStatus.SCHEDULE_ALARM_FAILED -> {
+                if (m.status == MsgStatus.SCHEDULE_ALARM_FAILED) {
+                    items += getString(R.string.schedule_retry_alarm) to { retryScheduledAlarm(m.id) }
+                }
                 items += getString(R.string.send_now) to { lifecycleScope.launch { repo.sendScheduledNow(m.id) } }
                 items += getString(R.string.cancel_schedule) to { lifecycleScope.launch { repo.cancelScheduled(m.id) } }
             }
@@ -2958,6 +3016,9 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             try { repo.db.messages().mediaCountForConvo(c.id) > 0 } catch (_: Exception) { true }
         }
         val items = ArrayList<Pair<String, () -> Unit>>()
+        if (prefs.pendingThreadShare(c.id) != null) {
+            items += getString(R.string.thread_share_pending) to { applySharedContent(c) }
+        }
         // drafts first (Back is backspace while typing, so it can't ask)
         if (hasUnsent()) {
             items += getString(R.string.draft_save_exit) to { saveDraftAndExit() }

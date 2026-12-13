@@ -28,10 +28,16 @@ class InboxScheduleAndViewportWiringTest {
             .substringBefore("Intent.ACTION_BOOT_COMPLETED")
         assertTrue(grant.contains("AlarmTiming.isExactAvailable(context)"))
         assertTrue(grant.contains("repo.rescheduleFutureAlarms()"))
-        val method = repo.substringAfter("internal suspend fun rescheduleFutureAlarms()")
-            .substringBefore("private fun setAlarm")
-        assertTrue(method.contains("if (at > now) setAlarm"))
-        assertTrue(!method.contains("fireScheduled"))
+        val entry = repo.substringAfter("internal suspend fun rescheduleFutureAlarms()")
+            .substringBefore("private suspend fun rearmSchedules")
+        assertTrue(entry.contains("rearmSchedules(futureOnly = true)"))
+        assertTrue(!entry.contains("fireScheduled"))
+        val rearm = repo.substringAfter("private suspend fun rearmSchedules")
+            .substringBefore("enum class ScheduleAlarmRetry")
+        assertTrue(rearm.contains("if (!futureOnly) fireScheduled(m.id)"))
+        assertTrue(rearm.contains("(futureOnly && at <= System.currentTimeMillis())"))
+        assertTrue(rearm.contains("setAlarm(m.id, at)"))
+        assertTrue(rearm.split("fireScheduled(").size == 2)
     }
 
     @Test fun statePrefersExactVisibleThreadAnchorOverOldLaunchIntent() {

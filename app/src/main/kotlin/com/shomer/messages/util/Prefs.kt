@@ -187,6 +187,49 @@ class Prefs(context: Context) {
             sp.getInt("draft_group_mode_$convoId", -1).takeIf { it >= 0 })
     }
 
+    internal fun pendingThreadShare(id: Long): String? = synchronized(draftGuard) {
+        sp.getString("thread_share_$id", null)
+    }
+
+    /** At most one pending share per destination. Never replace a previous delivery. */
+    internal fun stageThreadShare(id: Long, payload: String): Boolean = synchronized(draftGuard) {
+        val key = "thread_share_$id"
+        if (sp.contains(key) || sp.all.keys.count { it.startsWith("thread_share_") } >= 4) return@synchronized false
+        if (sp.edit().putString(key, payload).commit()) true
+        else { sp.edit().remove(key).commit(); false }
+    }
+
+    internal fun clearThreadShare(id: Long, expected: String): Boolean = synchronized(draftGuard) {
+        val key = "thread_share_$id"
+        if (sp.getString(key, null) != expected) return@synchronized false
+        if (sp.edit().remove(key).commit()) true
+        else { sp.edit().putString(key, expected).commit(); false }
+    }
+
+    /** Commit ownership and the draft in the same write. Reopening cannot insert a second copy. */
+    internal fun adoptThreadShare(
+        id: Long, expected: String, generation: Long, text: String, attachments: String
+    ): Long? = synchronized(draftGuard) {
+        val key = "thread_share_$id"
+        val old = storedDraft(id)
+        if (sp.getString(key, null) != expected || old.generation != generation || old.hasContent) return@synchronized null
+        val next = generation + 1
+        val editor = sp.edit().remove(key).putLong("draft_generation_$id", next)
+            .putString("draft_$id", text).putString("draft_att_$id", attachments)
+            .putInt("draft_start_$id", text.length).putInt("draft_end_$id", text.length)
+        if (editor.commit()) next else {
+            sp.edit().putString(key, expected).putLong("draft_generation_$id", generation)
+                .putString("draft_$id", old.text).putString("draft_att_$id", old.attachments)
+                .putInt("draft_start_$id", old.start).putInt("draft_end_$id", old.end).commit()
+            null
+        }
+    }
+
+    internal fun isThreadShareStaged(token: String): Boolean = synchronized(draftGuard) {
+        sp.all.any { (k, v) -> k.startsWith("thread_share_") && v is String &&
+            v.startsWith(token + ":") }
+    }
+
     /** The compression cleanup may act only while no stored draft names the exact file. */
     internal fun ifNoDraftPartReference(path: String, action: () -> Boolean): Boolean =
         synchronized(draftGuard) {

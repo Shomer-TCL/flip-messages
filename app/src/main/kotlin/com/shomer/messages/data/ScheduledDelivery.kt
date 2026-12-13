@@ -6,6 +6,16 @@ internal object ScheduledDelivery {
 
     enum class Decision { WAIT, SEND, HOLD }
 
+    /** Alarm/provider failures are local to one message. Cancellation still ends the sweep. */
+    suspend fun <T> eachIsolated(entries: Iterable<T>, onFailure: (T, Exception) -> Unit,
+                                 handle: suspend (T) -> Unit) {
+        for (entry in entries) {
+            try { handle(entry) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { onFailure(entry, e) }
+        }
+    }
+
     fun earliestAutomatic(now: Long): Long = now - GRACE_MILLIS
 
     fun decision(at: Long, now: Long): Decision = when {
