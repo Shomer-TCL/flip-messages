@@ -69,15 +69,8 @@ object QuickReplies {
     /** Drop the picked reply into the field at the cursor, space-separated. */
     fun insert(field: EditText, text: String) {
         val cur = field.text?.toString() ?: ""
-        val at = field.selectionEnd.coerceIn(0, cur.length)
-        val before = cur.substring(0, at)
-        val after = cur.substring(at)
-        val sep = when {
-            before.isEmpty() -> ""
-            before.endsWith(" ") || before.endsWith("\n") -> ""
-            else -> " "
-        }
-        field.setText(before + sep + text + after)
-        field.setSelection((before + sep + text).length)
+        val inserted = quickReplyInsertion(cur, field.selectionEnd, text)
+        field.setText(inserted.text)
+        field.setSelection(inserted.caret)
     }
 }
