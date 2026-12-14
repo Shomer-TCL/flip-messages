@@ -97,6 +97,10 @@ class SettingsSearchActivity : BaseActivity() {
                     return v
                 }
             }
+            // The shared layout already supplies a localized message for no results.
+            b.emptyLabel.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
+            list.visibility = if (shown.isEmpty()) View.GONE else View.VISIBLE
+            if (shown.isEmpty() && focusResults) b.searchInput.requestFocus()
             if (shown.isNotEmpty() && focusResults) {
                 val position = shown.indexOfFirst { it.key == restoreKey }.coerceAtLeast(0)
                 list.requestFocus()
