@@ -1544,8 +1544,9 @@ class ComposeActivity : BaseActivity() {
             onRecord = { recordAudioAttachment() },
             extra = if (!hasUnsent()) emptyList() else listOf(
                 getString(R.string.draft_save_exit) to {
-                    if (!privateStandaloneEditor || saveExternalAsDraft()) {
-                        if (!privateStandaloneEditor) saveNewDraft()
+                    if (forwardToken != null && !privateStandaloneEditor) {
+                        goBack()
+                    } else if (if (privateStandaloneEditor) saveExternalAsDraft() else saveNewDraftOrNotify()) {
                         draftDone = true; goBack()
                     }
                 },
@@ -1614,6 +1615,11 @@ class ComposeActivity : BaseActivity() {
             }
             draftDone = true
         }
+        if (!privateStandaloneEditor && forwardToken == null && !draftDone && !pickMode &&
+            ::binding.isInitialized && hasUnsent()) {
+            if (!saveNewDraftOrNotify()) return
+            draftDone = true
+        }
         if (isTaskRoot) {
             startActivity(Intent(this, MainActivity::class.java))
         }
@@ -1648,19 +1654,19 @@ class ComposeActivity : BaseActivity() {
         return saved
     }
 
-    private fun saveNewDraft() {
-        if (privateStandaloneEditor || admissionHeld || draftDone || pickMode || !::binding.isInitialized) return
+    private fun saveNewDraft(): Boolean {
+        if (privateStandaloneEditor || admissionHeld || draftDone || pickMode || !::binding.isInitialized) return false
         if (externalEntry && isFinishing && !transferredAdmissionDraft) {
             // External content never replaces an unrelated New Message draft.
-            return
+            return false
         }
-        if (!usesNewDraft && !hasUnsent()) return
+        if (!usesNewDraft && !hasUnsent()) return false
         val body = binding.bodyInput.text?.toString().orEmpty()
         val atts = pendingAttachments.toList()
         val prefs = Prefs.get(this)
-        val generation = newDraftGeneration ?: return
-        val baseline = regularEditorBaseline?.takeIf { it.generation == generation } ?: return
-        if (!usesNewDraft || regularEditorLease != generation) return
+        val generation = newDraftGeneration ?: return false
+        val baseline = regularEditorBaseline?.takeIf { it.generation == generation } ?: return false
+        if (!usesNewDraft || regularEditorLease != generation) return false
         val keep = body.isNotBlank() || atts.isNotEmpty()
         // A query belongs in the query box after restore; only explicitly committed chips are recipients.
         val next = Prefs.StoredDraft(body, DraftPrompt.encode(atts),
@@ -1669,9 +1675,18 @@ class ComposeActivity : BaseActivity() {
             if (keep) recipients.distinct().joinToString("|") else "",
             if (keep) binding.recipientInput.text?.toString()?.trim().orEmpty() else "", groupMode)
         if (!prefs.saveDraftSnapshot(NEW_DRAFT_ID, generation, next.text, next.attachments,
-                next.start, next.end, next.recipients, next.recipientQuery, next.groupMode, expected = baseline)) return
+                next.start, next.end, next.recipients, next.recipientQuery, next.groupMode, expected = baseline)) return false
         regularEditorBaseline = next
         newDraftState.edit().clear().apply()
+        return true
+    }
+
+    private fun saveNewDraftOrNotify(): Boolean {
+        val saved = saveNewDraft()
+        if (!saved && ::binding.isInitialized && !draftDone && !pickMode && !admissionHeld && hasUnsent()) {
+            toastShort(R.string.compose_regular_draft_save_failed)
+        }
+        return saved
     }
 
     private fun clearNewDraft() {
@@ -1790,7 +1805,7 @@ class ComposeActivity : BaseActivity() {
         }
         regularEditorBaseline?.let { outState.putString(REGULAR_DRAFT_BASELINE, it.baselineHash()) }
         if (transferredAdmissionDraft && !admissionHeld && ::binding.isInitialized) {
-            saveNewDraft()
+            saveNewDraftOrNotify()
             regularEditorBaseline?.let { outState.putString(REGULAR_DRAFT_BASELINE, it.baselineHash()) }
             outState.putBoolean("uses_new_draft", true)
             newDraftGeneration?.let { outState.putLong("new_draft_generation", it) }
@@ -1846,7 +1861,7 @@ class ComposeActivity : BaseActivity() {
         if (forwardToken == null) {
             if (privateStandaloneEditor && detachedRegularDraft && !draftDone && !admissionHeld &&
                 ::binding.isInitialized && hasUnsent()) checkpointStandalone()
-            if (!isChangingConfigurations && !privateStandaloneEditor) saveNewDraft()
+            if (!isChangingConfigurations && !privateStandaloneEditor) saveNewDraftOrNotify()
         } else checkpointForward()
         super.onPause()
     }
