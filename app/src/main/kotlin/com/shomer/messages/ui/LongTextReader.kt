@@ -51,7 +51,15 @@ object LongTextReader {
         val line = { tv.lineHeight.coerceAtLeast(dp(16)) }
         val page = { (scroll.height - line()).coerceAtLeast(line()) }
 
+        val releaseGate = ReaderReleaseGate()
         dialog.setOnKeyListener { _, keyCode, ev ->
+            fun release(): Boolean {
+                val key = KeypadPressIdentity(keyCode, ev.deviceId, ev.downTime)
+                if (ev.action == KeyEvent.ACTION_DOWN) releaseGate.down(key, ev.repeatCount)
+                return ev.action == KeyEvent.ACTION_UP && releaseGate.up(
+                    key, ev.isCanceled, dialog.window?.decorView?.hasWindowFocus() == true,
+                )
+            }
             when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
                     if (ev.action == KeyEvent.ACTION_DOWN) {
@@ -63,25 +71,25 @@ object LongTextReader {
                 }
                 KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_4, KeyEvent.KEYCODE_2,
                 KeyEvent.KEYCODE_PAGE_UP -> {
-                    if (ev.action == KeyEvent.ACTION_UP) scroll.smoothScrollBy(0, -page())
+                    if (release()) scroll.smoothScrollBy(0, -page())
                     true
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_6, KeyEvent.KEYCODE_8,
                 KeyEvent.KEYCODE_PAGE_DOWN -> {
-                    if (ev.action == KeyEvent.ACTION_UP) scroll.smoothScrollBy(0, page())
+                    if (release()) scroll.smoothScrollBy(0, page())
                     true
                 }
                 KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_MOVE_HOME -> {
-                    if (ev.action == KeyEvent.ACTION_UP) scroll.fullScroll(ScrollView.FOCUS_UP)
+                    if (release()) scroll.fullScroll(ScrollView.FOCUS_UP)
                     true
                 }
                 KeyEvent.KEYCODE_7, KeyEvent.KEYCODE_MOVE_END -> {
-                    if (ev.action == KeyEvent.ACTION_UP) scroll.fullScroll(ScrollView.FOCUS_DOWN)
+                    if (release()) scroll.fullScroll(ScrollView.FOCUS_DOWN)
                     true
                 }
                 // OK closes the reader (on key-up)
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                    if (ev.action == KeyEvent.ACTION_UP && ev.repeatCount == 0) dialog.dismiss()
+                    if (release()) dialog.dismiss()
                     true
                 }
                 else -> {
@@ -91,7 +99,7 @@ object LongTextReader {
                         (keyCode != KeyEvent.KEYCODE_BACK &&
                             (keyCode == prefs.softkeyLeftCode || keyCode == prefs.softkeyRightCode))
                     if (linksKey && onOk != null) {
-                        if (ev.action == KeyEvent.ACTION_UP && ev.repeatCount == 0) onOk.invoke()
+                        if (release()) onOk.invoke()
                         true
                     } else false   // BACK closes (default)
                 }

@@ -5,3 +5,20 @@ internal data class KeypadPressIdentity(val code: Int, val device: Int, val down
     fun acceptsRelease(code: Int, device: Int, downTime: Long, canceled: Boolean): Boolean =
         !canceled && this.code == code && this.device == device && this.downTime == downTime
 }
+
+/** A reader command runs on the matching release, never on a canceled or stray UP. */
+internal class ReaderReleaseGate {
+    private var owner: KeypadPressIdentity? = null
+
+    fun down(key: KeypadPressIdentity, repeatCount: Int) {
+        if (repeatCount == 0) owner = key
+    }
+
+    fun up(key: KeypadPressIdentity, canceled: Boolean, focused: Boolean): Boolean {
+        val pending = owner ?: return false
+        // A late release from an older key must not steal the newer press.
+        if (!pending.acceptsRelease(key.code, key.device, key.downTime, canceled = false)) return false
+        owner = null
+        return !canceled && focused
+    }
+}
