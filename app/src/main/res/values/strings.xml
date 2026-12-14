@@ -887,4 +887,16 @@
     <string name="send_interrupted">Not sent</string>
     <string name="send_unconfirmed_explanation">The phone couldn’t confirm this send. It won’t retry automatically because the message may already have gone through.</string>
     <string name="share_checkpoint_unavailable">Could not save or reopen this share. Your other drafts were not changed.</string>
+    <string name="compose_admission_pending">Saving your message. Please wait.</string>
+    <string name="compose_admission_accepted">This message was already saved. Check the conversation.</string>
+    <string name="compose_admission_draft_kept">This message was not queued. The draft is kept.</string>
+    <string name="compose_admission_unknown">Could not confirm whether this message was queued. The draft is kept. Do not send it again until you check the conversation.</string>
+    <string name="compose_admission_inspect">Inspect chat and keep draft</string>
+    <string name="compose_admission_chat_unavailable">This conversation is unavailable. The draft is still kept.</string>
+    <string name="compose_admission_draft_restored">Not queued. Your draft is ready to edit.</string>
+    <string name="compose_independent_draft_kept">Another draft is already saved. This draft is kept here.</string>
+    <string name="compose_admission_legacy_review">This older draft was restored. Its send status is unknown, so it will not send again.</string>
+    <string name="compose_legacy_keep_warning">The earlier send could not be verified. Only keep this as an editable draft after checking the conversation for a copy. Nothing will be sent now.</string>
+    <string name="compose_legacy_keep_draft">Keep as draft</string>
+    <string name="compose_rejected_storage_held">Draft is still kept. Save or discard another restored draft, then reopen this editor to try recovery again.</string>
 </resources>

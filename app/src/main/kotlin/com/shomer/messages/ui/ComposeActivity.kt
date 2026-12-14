@@ -23,16 +23,68 @@ import com.shomer.messages.util.PhoneUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private const val ADMISSION_SESSION = "compose.admission_session"
+private const val ADMISSION_TOKEN = "compose.admission_token"
+private const val ADMISSION_HELD = "compose.admission_held"
+private const val REGULAR_DRAFT_BASELINE = "compose.regular_draft_baseline"
+private const val ADMISSION_TRANSFERRED = "compose.admission_transferred"
+private const val ADMISSION_DETACHED = "compose.admission_detached"
+private const val LEGACY_EXTERNAL_FENCE = "compose.legacy_external_fence"
+private const val LEGACY_EXTERNAL_PARTS_OK = "compose.legacy_external_parts_ok"
+private val liveRegularEditors = ComposeRegularEditors()
+private val livePrivateEditors = ComposePrivateEditors()
+
 class ComposeActivity : BaseActivity() {
     private val externalEntry get() = intent.getBooleanExtra(EXTRA_PUBLIC_ENTRY, false)
-    private val privateExternalShare get() = externalEntry && isShareIntent()
+    private var transferredAdmissionDraft = false
+    private var detachedRegularDraft = false
+    private var regularEditorLease: Long? = null
+    private var regularEditorBaseline: Prefs.StoredDraft? = null
+    private var legacyExternalRecovery = false
+    private var legacyExternalFence = false
+    private var legacyPartsComplete = true
+    private val privateStandaloneEditor get() =
+        (externalEntry || detachedRegularDraft) && !transferredAdmissionDraft
+    private val privateExternalShare get() = privateStandaloneEditor && externalEntry && isShareIntent()
     private var externalCheckpoint: String? = null
+    private val privateEditorInstance = Any()
+    private var privateEditorLease: String? = null
+    private var refusedPrivateEditor = false
+
+    private fun claimPrivateEditor(session: String): Boolean {
+        if (!livePrivateEditors.claim(session, privateEditorInstance)) return false
+        val previous = privateEditorLease
+        privateEditorLease = session
+        if (previous != null && previous != session) livePrivateEditors.release(previous, privateEditorInstance)
+        return true
+    }
+
+    private fun releasePrivateEditor() {
+        privateEditorLease?.let { livePrivateEditors.release(it, privateEditorInstance) }
+        privateEditorLease = null
+    }
+
+    private fun ownsPrivateEditor(owner: ComposeAdmissionJournal.Owner): Boolean =
+        owner.kind != ComposeAdmissionJournal.Kind.EXTERNAL ||
+            privateEditorLease == owner.checkpoint && livePrivateEditors.owns(owner.checkpoint, privateEditorInstance)
     private var needsShareTarget = false
+    private var admissionSession = ForwardHandoff.newToken()
+    private var admissionToken: String? = null
+    private var admissionOwner: ComposeAdmissionJournal.Owner? = null
+    private val admissionJournal by lazy { PrivateComposeAdmissionStore.journal(applicationContext) }
+    private val admissionEditors by lazy { ComposeAdmissionEditor(applicationContext, admissionJournal) }
+    private var admissionHeld = false
+    private var admissionDestination: Long? = null
+    private var originalEditorLoaded = false
+    private var admissionObserver: kotlinx.coroutines.Job? = null
 
     private lateinit var binding: ActivityComposeBinding
     private lateinit var repo: Repo
@@ -77,6 +129,7 @@ class ComposeActivity : BaseActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        transferredAdmissionDraft = savedInstanceState?.getBoolean(ADMISSION_TRANSFERRED) == true
         cameraCapture.restore(savedInstanceState)
         if (!com.shomer.messages.util.UserStorage.isUnlocked(this) ||
             (externalEntry && intent.action !in supportedExternalActions)) {
@@ -89,8 +142,34 @@ class ComposeActivity : BaseActivity() {
         // inflating the compose layout — inflating first showed the new-message
         // screen for a split second before the thread opened.
         if (routeDialerHandoffEarly()) return
+        admissionSession = savedInstanceState?.getString(ADMISSION_SESSION) ?: admissionSession
+        detachedRegularDraft = savedInstanceState?.getBoolean(ADMISSION_DETACHED) == true
+        val candidateRegular = !externalEntry && intent.action == null &&
+            intent.getStringExtra(ForwardHandoff.EXTRA_TOKEN) == null
+        var convertedSavedSibling = false
+        if ((candidateRegular || transferredAdmissionDraft) && !detachedRegularDraft &&
+            savedInstanceState?.getString(ADMISSION_TOKEN) == null &&
+            savedInstanceState?.getBoolean(ADMISSION_HELD) != true) {
+            val baseline = prefs.storedDraft(NEW_DRAFT_ID)
+            val generation = savedInstanceState?.takeIf { it.containsKey("new_draft_generation") }
+                ?.getLong("new_draft_generation") ?: baseline.generation
+            val savedBaseline = savedInstanceState?.getString(REGULAR_DRAFT_BASELINE)
+            val verified = savedInstanceState == null ||
+                generation == baseline.generation && savedBaseline == baseline.baselineHash()
+            if (verified && liveRegularEditors.attach(generation, admissionSession)) {
+                regularEditorLease = generation
+                regularEditorBaseline = baseline
+            } else if (!transferredAdmissionDraft) {
+                detachedRegularDraft = true
+                convertedSavedSibling = savedInstanceState != null
+            }
+        }
+        legacyExternalRecovery = convertedSavedSibling || (privateStandaloneEditor && externalEntry &&
+            !isShareIntent() && savedInstanceState != null && !savedInstanceState.containsKey(ADMISSION_SESSION))
+        legacyExternalFence = legacyExternalRecovery || savedInstanceState?.getBoolean(LEGACY_EXTERNAL_FENCE) == true
+        legacyPartsComplete = savedInstanceState?.getBoolean(LEGACY_EXTERNAL_PARTS_OK, true) ?: true
         binding = ActivityComposeBinding.inflate(layoutInflater)
-        if (privateExternalShare) {
+        if (privateStandaloneEditor && !legacyExternalRecovery) {
             for (input in listOf(binding.bodyInput, binding.recipientInput)) {
                 input.isSaveEnabled = false
                 input.isSaveFromParentEnabled = false
@@ -108,6 +187,7 @@ class ComposeActivity : BaseActivity() {
         binding.suggestionList.adapter = suggestionAdapter
 
         binding.btnBack.setOnClickListener { goBack() }
+        binding.composeAdmissionInspect.setOnClickListener { inspectAdmissionChat() }
         binding.btnGroupMode.setOnClickListener { pickGroupMode() }
         binding.btnStart.setOnClickListener { start() }
         binding.btnSchedule.setOnClickListener { startScheduled() }
@@ -182,8 +262,65 @@ class ComposeActivity : BaseActivity() {
             }
         }
 
-        forwardToken = if (!externalEntry && intent.action == null) intent.getStringExtra(ForwardHandoff.EXTRA_TOKEN) else null
-        if (forwardToken != null) {
+        admissionSession = savedInstanceState?.getString(ADMISSION_SESSION) ?: admissionSession
+        admissionToken = savedInstanceState?.getString(ADMISSION_TOKEN)
+        forwardToken = if (!detachedRegularDraft && !transferredAdmissionDraft &&
+            !externalEntry && intent.action == null) intent.getStringExtra(ForwardHandoff.EXTRA_TOKEN) else null
+        val savedForwardOwner = savedInstanceState?.getString("forward_owner")
+        val normalDraft = !privateStandaloneEditor && (savedInstanceState?.getBoolean("uses_new_draft")
+            ?: (!externalEntry && intent.action == null && forwardToken == null))
+        val draftGeneration = savedInstanceState?.takeIf { it.containsKey("new_draft_generation") }
+            ?.getLong("new_draft_generation") ?: prefs.storedDraft(NEW_DRAFT_ID).generation
+        admissionOwner = when {
+            forwardToken != null && savedForwardOwner != null ->
+                ComposeAdmissionJournal.Owner(ComposeAdmissionJournal.Kind.FORWARD,
+                    checkpoint = requireNotNull(forwardToken), forwardOwner = savedForwardOwner)
+            normalDraft && forwardToken == null ->
+                ComposeAdmissionJournal.Owner(ComposeAdmissionJournal.Kind.DRAFT, generation = draftGeneration)
+            forwardToken == null -> ComposeAdmissionJournal.Owner(ComposeAdmissionJournal.Kind.EXTERNAL, checkpoint = admissionSession)
+            else -> null // a brand-new forward claims its original token first
+        }
+        val privateOwner = admissionOwner?.takeIf { it.kind == ComposeAdmissionJournal.Kind.EXTERNAL }
+        if (privateOwner != null && !claimPrivateEditor(privateOwner.checkpoint)) {
+            // Never consume or display the editable payload in a competing Activity.
+            refusedPrivateEditor = true
+            admissionHeld = true
+            for (input in listOf(binding.bodyInput, binding.recipientInput)) {
+                input.isSaveEnabled = false
+                input.isSaveFromParentEnabled = false
+            }
+            toastShort(R.string.share_checkpoint_unavailable)
+            finish()
+            return
+        }
+        val recovering = if (savedInstanceState != null && normalDraft &&
+            draftGeneration < prefs.storedDraft(NEW_DRAFT_ID).generation && admissionToken == null)
+            ComposeAdmissionJournal.Lookup.StaleCheckpoint
+        else admissionOwner?.let { owner -> admissionJournal.lookup(owner, admissionToken) }
+        if (savedInstanceState?.getBoolean(ADMISSION_HELD) == true ||
+            transferredAdmissionDraft && regularEditorLease == null ||
+            recovering != null && recovering != ComposeAdmissionJournal.Lookup.Editable) {
+            usesNewDraft = normalDraft && forwardToken == null
+            if (usesNewDraft) newDraftGeneration = draftGeneration
+            restoreAdmission(recovering ?: ComposeAdmissionJournal.Lookup.Unavailable)
+            return
+        }
+
+        if (transferredAdmissionDraft) {
+            val draft = prefs.storedDraft(NEW_DRAFT_ID)
+            usesNewDraft = true
+            newDraftGeneration = draft.generation
+            for (input in listOf(binding.bodyInput, binding.recipientInput)) {
+                input.isSaveEnabled = false
+                input.isSaveFromParentEnabled = false
+            }
+            binding.bodyInput.setText(draft.text)
+            binding.bodyInput.setSelection(draft.start, draft.end)
+            binding.recipientInput.setText(draft.recipientQuery)
+            draft.recipients.orEmpty().split('|').filterTo(recipients, ::isValidRecipient)
+            pendingAttachments.addAll(DraftPrompt.decode(draft.attachments))
+            groupMode = draft.groupMode ?: groupMode
+        } else if (forwardToken != null) {
             // TextView's automatic saved state includes its complete editable text.
             // The forward snapshot belongs in app-private storage, not a Bundle.
             binding.bodyInput.isSaveEnabled = false
@@ -202,6 +339,8 @@ class ComposeActivity : BaseActivity() {
                 return
             }
             forwardOwner = opened.first
+            admissionOwner = ComposeAdmissionJournal.Owner(ComposeAdmissionJournal.Kind.FORWARD,
+                checkpoint = requireNotNull(forwardToken), forwardOwner = opened.first)
             val state = opened.second
             if (state.attachments.any { ComposeAttachments.ownedPart(this, it.first)?.length()?.let { n -> n > 0 } != true }) {
                 draftDone = true
@@ -217,28 +356,48 @@ class ComposeActivity : BaseActivity() {
             binding.recipientInput.setText(state.query)
             binding.recipientInput.setSelection(state.query.length)
             if (state.mode == GroupMode.GROUP_MMS || state.mode == GroupMode.BROADCAST) groupMode = state.mode
-        } else if (privateExternalShare) {
+        } else if (privateStandaloneEditor) {
             if (savedInstanceState == null) {
-                handleIncomingIntent()
-                needsShareTarget = recipients.isEmpty()
+                if (!detachedRegularDraft) handleIncomingIntent()
+                needsShareTarget = privateExternalShare && recipients.isEmpty()
+            } else if (legacyExternalRecovery) {
+                // Pre-journal generic external instances used framework view state.
+                // Read it once, but never accept a send from that uncertain restoration.
+                savedInstanceState.getStringArrayList("recipients")?.filterTo(recipients, ::isValidRecipient)
+                val original = runCatching {
+                    DraftPrompt.references(savedInstanceState.getString("attachments").orEmpty())
+                }.getOrNull()
+                legacyPartsComplete = original != null && original.all {
+                    ComposeAttachments.ownedPart(this, it.first)?.length()?.let { n -> n > 0 } == true
+                }
+                pendingAttachments.addAll(original.orEmpty())
+                groupMode = savedInstanceState.getInt("group_mode", groupMode)
+                holdAdmission(R.string.compose_admission_legacy_review)
             } else {
                 val restored = savedInstanceState.getString(ExternalShareSnapshot.BUNDLE_KEY)?.let {
-                    runCatching { ExternalShareSnapshot.claim(this, it) }.getOrNull()
+                    runCatching {
+                        if (it == admissionSession) ExternalShareSnapshot.readOwned(this, it)
+                        else ExternalShareSnapshot.claim(this, it)
+                    }.getOrNull()
                 }
                 if (restored == null) {
                     toastShort(R.string.share_checkpoint_unavailable)
                     finish()
                     return
                 }
+                if (restored.rejectedOwner != null) externalCheckpoint = admissionSession
                 val editor = restored.editor
                 val attachments = editor.attachments.filter { ComposeAttachments.ownedPart(this, it.first)?.isFile == true }
-                if (attachments.size != editor.attachments.size) {
+                if (attachments.size != editor.attachments.size && !legacyExternalFence) {
                     toastShort(R.string.share_checkpoint_unavailable)
                     pendingAttachments.addAll(attachments)
                     finish()
                     return
                 }
-                pendingAttachments.addAll(attachments)
+                if (legacyExternalFence) {
+                    legacyPartsComplete = legacyPartsComplete && attachments.size == editor.attachments.size
+                    pendingAttachments.addAll(editor.attachments)
+                } else pendingAttachments.addAll(attachments)
                 binding.bodyInput.setText(editor.text)
                 binding.bodyInput.setSelection(editor.start.coerceIn(0, editor.text.length),
                     editor.end.coerceIn(0, editor.text.length))
@@ -249,7 +408,7 @@ class ComposeActivity : BaseActivity() {
                 externalShareFinished = restored.finished
                 handledShareUris.addAll(restored.handled)
                 needsShareTarget = restored.needsTarget
-                if (!externalShareFinished) handleIncomingIntent(restoreShare = true)
+                if (privateExternalShare && !externalShareFinished) handleIncomingIntent(restoreShare = true)
             }
         } else {
             usesNewDraft = savedInstanceState?.getBoolean("uses_new_draft")
@@ -262,7 +421,7 @@ class ComposeActivity : BaseActivity() {
                 handleIncomingIntent()
                 if (usesNewDraft && recipients.isEmpty() && binding.bodyInput.text.isNullOrBlank() && pendingAttachments.isEmpty()) {
                     val p = Prefs.get(this)
-                    val draft = p.storedDraft(NEW_DRAFT_ID)
+                    val draft = checkNotNull(regularEditorBaseline)
                     newDraftGeneration = draft.generation
                     binding.bodyInput.setText(draft.text)
                     binding.bodyInput.setSelection(draft.start, draft.end)
@@ -302,7 +461,14 @@ class ComposeActivity : BaseActivity() {
         binding.recipientInput.requestFocus()
         // shared from another app (gallery etc.) with no number given: let him
         // pick an existing chat first, or "New number…" to stay on this screen
-        if (needsShareTarget || !privateExternalShare && savedInstanceState == null &&
+        originalEditorLoaded = true
+        val owner = admissionOwner
+        if (legacyExternalFence) {
+            holdAdmission(R.string.compose_admission_legacy_review)
+        } else if (owner != null && ComposeAdmissionInProcess.running.value.containsKey(owner)) {
+            holdAdmission(R.string.compose_admission_pending)
+            observeAdmission(owner)
+        } else if (needsShareTarget || !privateExternalShare && savedInstanceState == null &&
             isShareIntent() && recipients.isEmpty()) showShareTarget()
     }
 
@@ -375,7 +541,9 @@ class ComposeActivity : BaseActivity() {
                     for (attachment in att) {
                         val file = ComposeAttachments.ownedPart(app, attachment.first) ?: continue
                         if (repo.db.parts().countByPath(file.absolutePath) == 0) {
-                            prefs.ifNoDraftPartReference(file.absolutePath) { file.delete() }
+                            prefs.ifNoDraftPartReference(file.absolutePath) {
+                                PrivateComposeAdmissionStore.journal(app).ifUnownedPart(file.name) { file.delete() }
+                            }
                         }
                     }
                 }
@@ -559,6 +727,7 @@ class ComposeActivity : BaseActivity() {
     }
 
     private fun filterSuggestions(q: String) {
+        if (admissionHeld) return
         cancelSuggestionFocus()
         recipientPress = null
         suggestionSearch?.cancel()
@@ -1076,7 +1245,7 @@ class ComposeActivity : BaseActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (!::binding.isInitialized) return super.dispatchKeyEvent(event)
+        if (!::binding.isInitialized || admissionHeld) return super.dispatchKeyEvent(event)
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode != KeyEvent.KEYCODE_DPAD_DOWN) {
             suggestionEntry.clear()
             if (event.keyCode != KeyEvent.KEYCODE_DPAD_UP || binding.recipientInput.hasFocus()) {
@@ -1211,6 +1380,7 @@ class ComposeActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        regularEditorLease?.let { liveRegularEditors.detach(it, admissionSession) }
         if (isFinishing) cameraCapture.abandon(this)
         holdToRecord.cancel()
         val token = forwardToken
@@ -1218,9 +1388,13 @@ class ComposeActivity : BaseActivity() {
             ForwardHandoff.close(this, token, forget = isFinishing && draftDone)
             if (discardForward) pendingAttachments.forEach { ComposeAttachments.ownedPart(this, it.first)?.delete() }
         }
-        if (privateExternalShare && isFinishing) {
+        if (privateStandaloneEditor && isFinishing && !admissionHeld) {
             stagingJob?.cancel()
-            externalCheckpoint?.let { ExternalShareSnapshot.discard(this, it) }
+            externalCheckpoint?.let {
+                if (draftDone && ExternalShareSnapshot.isLinked(this, it))
+                    ExternalShareSnapshot.retireResolved(this, it)
+                else ExternalShareSnapshot.discard(this, it)
+            }
             val abandoned = pendingAttachments.toList()
             if (::repo.isInitialized && abandoned.isNotEmpty()) {
                 val app = applicationContext
@@ -1230,7 +1404,9 @@ class ComposeActivity : BaseActivity() {
                         try {
                             val file = ComposeAttachments.ownedPart(app, attachment.first) ?: continue
                             if (repo.db.parts().countByPath(file.absolutePath) == 0) {
-                                prefs.ifNoDraftPartReference(file.absolutePath) { file.delete() }
+                                prefs.ifNoDraftPartReference(file.absolutePath) {
+                                    PrivateComposeAdmissionStore.journal(app).ifUnownedPart(file.name) { file.delete() }
+                                }
                             }
                         } catch (e: CancellationException) { throw e }
                           catch (_: Exception) { /* ownership unavailable: retain the file */ }
@@ -1238,11 +1414,16 @@ class ComposeActivity : BaseActivity() {
                 }
             }
         }
+        releasePrivateEditor()
         super.onDestroy()
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (admissionHeld) {
+            if (requestCode == CameraCapture.REQ) cameraCapture.abandon(this)
+            return
+        }
         if (requestCode == 231 && resultCode == RESULT_OK) {
             data?.data?.let { stageContactVcf(it) }
             return
@@ -1310,12 +1491,12 @@ class ComposeActivity : BaseActivity() {
                 val chosen = snapshot.getOrNull(which)
                 if (chosen == null) {
                     snapshot.forEach { item ->
-                        if (pendingAttachments.remove(item)) ComposeAttachments.ownedPart(this, item.first)?.delete()
+                        if (pendingAttachments.remove(item)) pruneLooseEditorParts(listOf(item.first))
                     }
                     updateAttachChip()
                 } else {
                     showDraftAttachmentActions(this, chosen) {
-                        if (pendingAttachments.remove(chosen)) ComposeAttachments.ownedPart(this, chosen.first)?.delete()
+                        if (pendingAttachments.remove(chosen)) pruneLooseEditorParts(listOf(chosen.first))
                         updateAttachChip()
                     }
                 }
@@ -1337,6 +1518,16 @@ class ComposeActivity : BaseActivity() {
     }
 
     private fun updateComposeSoftkeys(sk: Softkeys? = softkeys) {
+        if (admissionHeld) {
+            val left = when {
+                legacyExternalFence -> getString(R.string.compose_legacy_keep_draft)
+                admissionDestination != null -> getString(R.string.compose_admission_inspect)
+                else -> null
+            }
+            sk?.set(left, null, getString(R.string.back),
+                onLeft = { inspectAdmissionChat() }, onRight = { goBack() })
+            return
+        }
         if (pickMode) {
             sk?.set(
                 getString(R.string.softkey_add_more), null, getString(R.string.softkey_start),
@@ -1353,8 +1544,8 @@ class ComposeActivity : BaseActivity() {
             onRecord = { recordAudioAttachment() },
             extra = if (!hasUnsent()) emptyList() else listOf(
                 getString(R.string.draft_save_exit) to {
-                    if (!privateExternalShare || saveExternalAsDraft()) {
-                        if (!privateExternalShare) saveNewDraft()
+                    if (!privateStandaloneEditor || saveExternalAsDraft()) {
+                        if (!privateStandaloneEditor) saveNewDraft()
                         draftDone = true; goBack()
                     }
                 },
@@ -1383,7 +1574,24 @@ class ComposeActivity : BaseActivity() {
     }
 
     private fun goBack() {
+        if (admissionHeld) {
+            moveTaskToBack(true) // retain the recovery screen, not its destructive finish path
+            return
+        }
         if (submitting) return
+        if (privateStandaloneEditor && !draftDone && hasUnsent()) {
+            if (saveExternalAsDraft()) {
+                draftDone = true
+            } else {
+                // A sibling owns the regular draft slot. Keep this exact editor
+                // in its own private checkpoint and leave its task recoverable.
+                if (checkpointStandalone() != null) {
+                    toastShort(R.string.compose_independent_draft_kept)
+                    moveTaskToBack(true)
+                }
+                return
+            }
+        }
         if (forwardToken != null && !draftDone) {
             val keep = hasUnsent()
             val body = binding.bodyInput.text?.toString().orEmpty()
@@ -1427,6 +1635,10 @@ class ComposeActivity : BaseActivity() {
      *  comes back next time. Empty boxes save nothing (no ghost chats). */
     private fun saveExternalAsDraft(): Boolean {
         if (stagingJob?.isActive == true) return false
+        if (!hasUnsent() || legacyExternalFence && !legacyPartsComplete) {
+            toastShort(R.string.share_checkpoint_unavailable)
+            return false
+        }
         val text = binding.bodyInput.text?.toString().orEmpty()
         val saved = prefs.installDraftIfEmpty(NEW_DRAFT_ID, text,
             DraftPrompt.encode(pendingAttachments), binding.bodyInput.selectionStart,
@@ -1437,8 +1649,8 @@ class ComposeActivity : BaseActivity() {
     }
 
     private fun saveNewDraft() {
-        if (draftDone || pickMode || !::binding.isInitialized) return
-        if (externalEntry && isFinishing) {
+        if (privateStandaloneEditor || admissionHeld || draftDone || pickMode || !::binding.isInitialized) return
+        if (externalEntry && isFinishing && !transferredAdmissionDraft) {
             // External content never replaces an unrelated New Message draft.
             return
         }
@@ -1446,22 +1658,20 @@ class ComposeActivity : BaseActivity() {
         val body = binding.bodyInput.text?.toString().orEmpty()
         val atts = pendingAttachments.toList()
         val prefs = Prefs.get(this)
-        val snapshot = prefs.storedDraft(NEW_DRAFT_ID)
-        if (!usesNewDraft) {
-            if (snapshot.hasContent) return
-            newDraftGeneration = snapshot.generation
-            usesNewDraft = true
-        }
         val generation = newDraftGeneration ?: return
+        val baseline = regularEditorBaseline?.takeIf { it.generation == generation } ?: return
+        if (!usesNewDraft || regularEditorLease != generation) return
         val keep = body.isNotBlank() || atts.isNotEmpty()
         // A query belongs in the query box after restore; only explicitly committed chips are recipients.
-        if (!prefs.saveDraftSnapshot(NEW_DRAFT_ID, generation, body, DraftPrompt.encode(atts),
-                binding.bodyInput.selectionStart, binding.bodyInput.selectionEnd,
-                recipients = if (keep) recipients.distinct().joinToString("|") else "",
-                recipientQuery = if (keep) binding.recipientInput.text?.toString()?.trim().orEmpty() else "",
-                groupMode = groupMode)) return
+        val next = Prefs.StoredDraft(body, DraftPrompt.encode(atts),
+            binding.bodyInput.selectionStart.coerceIn(0, body.length),
+            binding.bodyInput.selectionEnd.coerceIn(0, body.length), generation,
+            if (keep) recipients.distinct().joinToString("|") else "",
+            if (keep) binding.recipientInput.text?.toString()?.trim().orEmpty() else "", groupMode)
+        if (!prefs.saveDraftSnapshot(NEW_DRAFT_ID, generation, next.text, next.attachments,
+                next.start, next.end, next.recipients, next.recipientQuery, next.groupMode, expected = baseline)) return
+        regularEditorBaseline = next
         newDraftState.edit().clear().apply()
-
     }
 
     private fun clearNewDraft() {
@@ -1472,21 +1682,43 @@ class ComposeActivity : BaseActivity() {
         newDraftState.edit().clear().apply()
     }
 
+    /** A recovered draft may name a file that Room or a durable admission also owns. */
+    private fun pruneLooseEditorParts(paths: Collection<String>) {
+        if (paths.isEmpty() || !::repo.isInitialized) return
+        val queue = repo
+        val app = applicationContext
+        queue.scope.launch(Dispatchers.IO) {
+            val storedDrafts = Prefs.get(app)
+            val journal = PrivateComposeAdmissionStore.journal(app)
+            for (path in paths) {
+                try {
+                    val file = ComposeAttachments.ownedPart(app, path) ?: continue
+                    if (queue.db.parts().countByPath(file.absolutePath) == 0) {
+                        storedDrafts.ifNoDraftPartReference(file.absolutePath) {
+                            journal.ifUnownedPart(file.name) { file.delete() }
+                        }
+                    }
+                } catch (e: CancellationException) { throw e }
+                  catch (_: Exception) { /* Retain files if ownership cannot be established. */ }
+            }
+        }
+    }
+
     private fun discardNewDraft() {
         if (submitting) return
         draftDone = true
         stagingJob?.cancel()
         clearNewDraft()
-        pendingAttachments.forEach { ComposeAttachments.ownedPart(this, it.first)?.delete() }
+        pruneLooseEditorParts(pendingAttachments.map { it.first })
         pendingAttachments.clear()
         binding.bodyInput.setText("")
         goBack()
     }
 
-    private fun checkpointForward() {
+    private fun checkpointForward(allowHeld: Boolean = false) {
         val token = forwardToken ?: return
         val owner = forwardOwner ?: return
-        if (draftDone || !::binding.isInitialized) return
+        if (admissionHeld && !allowHeld || draftDone || !::binding.isInitialized) return
         val state = ForwardHandoff.State(binding.bodyInput.text?.toString().orEmpty(),
             pendingAttachments.toList(), recipients.toList(), binding.recipientInput.text?.toString().orEmpty(),
             groupMode, binding.bodyInput.selectionStart, binding.bodyInput.selectionEnd)
@@ -1495,28 +1727,89 @@ class ComposeActivity : BaseActivity() {
         }
     }
 
+    private fun checkpointStandalone(): String? {
+        val owner = admissionOwner ?: return null
+        if (!ownsPrivateEditor(owner)) return null
+        val editor = ForwardHandoff.State(binding.bodyInput.text?.toString().orEmpty(),
+            pendingAttachments.toList(), recipients.toList(), binding.recipientInput.text?.toString().orEmpty(),
+            groupMode, binding.bodyInput.selectionStart, binding.bodyInput.selectionEnd)
+        val state = ExternalShareSnapshot.State(editor, handledShareUris.toSet(),
+            externalShareFinished, needsShareTarget)
+        var next: String? = null
+        admissionJournal.ifEditableOwner(owner) {
+            next = ExternalShareSnapshot.save(this, state, admissionSession)
+            true
+        }
+        if (next == null) toastShort(R.string.share_checkpoint_unavailable)
+        else {
+            externalCheckpoint?.takeUnless { it == next }?.let { ExternalShareSnapshot.discard(this, it) }
+            externalCheckpoint = next
+        }
+        return next
+    }
+
+    override fun onRestoreInstanceState(savedInstanceState: Bundle) {
+        super.onRestoreInstanceState(savedInstanceState)
+        if (refusedPrivateEditor) return
+        if (!legacyExternalRecovery || !::binding.isInitialized) return
+        // The old raw state was consumed by Android only once. It is now
+        // private and remains fenced until an explicit safe disposition.
+        for (input in listOf(binding.bodyInput, binding.recipientInput)) {
+            input.isSaveEnabled = false
+            input.isSaveFromParentEnabled = false
+        }
+        checkpointStandalone()
+        holdAdmission(R.string.compose_admission_legacy_review)
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         cameraCapture.save(outState)
-        if (privateExternalShare) {
+        outState.putString(ADMISSION_SESSION, admissionSession)
+        outState.putBoolean(ADMISSION_TRANSFERRED, transferredAdmissionDraft)
+        outState.putBoolean(ADMISSION_DETACHED, detachedRegularDraft)
+        outState.putBoolean(LEGACY_EXTERNAL_FENCE, legacyExternalFence)
+        outState.putBoolean(LEGACY_EXTERNAL_PARTS_OK, legacyPartsComplete)
+        val owner = admissionOwner
+        if (admissionHeld && !legacyExternalFence) {
+            // The original attempt token is assigned before any worker can be
+            // launched. Even an unreadable journal cannot re-enable raw state.
+            outState.putBoolean(ADMISSION_HELD, true)
+            admissionToken?.let { outState.putString(ADMISSION_TOKEN, it) }
+            if (owner?.kind == ComposeAdmissionJournal.Kind.FORWARD)
+                outState.putString("forward_owner", owner.forwardOwner)
+            if (owner?.kind == ComposeAdmissionJournal.Kind.DRAFT) {
+                outState.putBoolean("uses_new_draft", true)
+                outState.putLong("new_draft_generation", owner.generation)
+            }
+            for (input in listOf(binding.bodyInput, binding.recipientInput)) {
+                input.isSaveEnabled = false
+                input.isSaveFromParentEnabled = false
+            }
+            super.onSaveInstanceState(outState)
+            return
+        }
+        regularEditorBaseline?.let { outState.putString(REGULAR_DRAFT_BASELINE, it.baselineHash()) }
+        if (transferredAdmissionDraft && !admissionHeld && ::binding.isInitialized) {
+            saveNewDraft()
+            regularEditorBaseline?.let { outState.putString(REGULAR_DRAFT_BASELINE, it.baselineHash()) }
+            outState.putBoolean("uses_new_draft", true)
+            newDraftGeneration?.let { outState.putLong("new_draft_generation", it) }
+            super.onSaveInstanceState(outState)
+            return
+        }
+        if (privateStandaloneEditor) {
             if (!draftDone && !isFinishing && ::binding.isInitialized) {
-                // Stop the staged URI chain at the snapshot boundary. A replaced
-                // Activity resumes only IDs that were not yet handled.
                 if (externalShareJob?.isActive == true && !externalShareFinished) {
                     resumeSharedStaging = true
                     stagingJob?.cancel()
                     externalShareJob?.cancel()
                 }
-                val editor = ForwardHandoff.State(binding.bodyInput.text?.toString().orEmpty(),
-                    pendingAttachments.toList(), recipients.toList(),
-                    binding.recipientInput.text?.toString().orEmpty(),
-                    groupMode, binding.bodyInput.selectionStart, binding.bodyInput.selectionEnd)
-                val state = ExternalShareSnapshot.State(editor, handledShareUris.toSet(),
-                    externalShareFinished, needsShareTarget)
-                val next = runCatching { ExternalShareSnapshot.save(this, state) }.getOrNull()
-                if (next == null) toastShort(R.string.share_checkpoint_unavailable)
-                externalCheckpoint?.let { ExternalShareSnapshot.discard(this, it) }
-                externalCheckpoint = next
-                next?.let { outState.putString(ExternalShareSnapshot.BUNDLE_KEY, it) }
+                val next = checkpointStandalone()
+                if (next != null) outState.putString(ExternalShareSnapshot.BUNDLE_KEY, next)
+                else {
+                    val claimed = admissionOwner?.let { admissionJournal.lookup(it) } as? ComposeAdmissionJournal.Lookup.Found
+                    claimed?.let { outState.putString(ADMISSION_TOKEN, it.entry.token) }
+                }
             }
             super.onSaveInstanceState(outState)
             return
@@ -1541,7 +1834,7 @@ class ComposeActivity : BaseActivity() {
         super.onResume()
         if (!::binding.isInitialized) return
         if (!pickMode && binding.suggestionList.visibility == View.VISIBLE) binding.softkeyBar.root.visibility = View.GONE
-        if (resumeSharedStaging && !externalShareFinished) {
+        if (!admissionHeld && resumeSharedStaging && !externalShareFinished) {
             resumeSharedStaging = false
             handleIncomingIntent(restoreShare = true)
         }
@@ -1551,7 +1844,9 @@ class ComposeActivity : BaseActivity() {
         cancelSuggestionFocus()
         holdToRecord.cancel()
         if (forwardToken == null) {
-            if (!isChangingConfigurations && !privateExternalShare) saveNewDraft()
+            if (privateStandaloneEditor && detachedRegularDraft && !draftDone && !admissionHeld &&
+                ::binding.isInitialized && hasUnsent()) checkpointStandalone()
+            if (!isChangingConfigurations && !privateStandaloneEditor) saveNewDraft()
         } else checkpointForward()
         super.onPause()
     }
@@ -1578,7 +1873,7 @@ class ComposeActivity : BaseActivity() {
     }
 
     private fun canSubmitToCommittedRecipients(): Boolean {
-        if (submitting || choosingNumber) return false
+        if (admissionHeld || submitting || choosingNumber) return false
         if (!binding.recipientInput.text.isNullOrBlank()) {
             toastShort(R.string.confirm_recipient_before_sending)
             binding.recipientInput.requestFocus()
@@ -1602,6 +1897,389 @@ class ComposeActivity : BaseActivity() {
         ScheduleTimePicker.show(this) { at -> submit(at) }
     }
 
+    private fun holdAdmission(status: Int) {
+        admissionHeld = true
+        submitting = true
+        holdToRecord.cancel()
+        cancelSuggestionFocus()
+        admissionControls(false)
+        binding.suggestionList.visibility = View.GONE
+        binding.composeAdmissionStatus.setText(status)
+        binding.composeAdmissionStatus.visibility = View.VISIBLE
+        binding.composeAdmissionInspect.visibility =
+            if (admissionDestination != null || legacyExternalFence) View.VISIBLE else View.GONE
+        binding.composeAdmissionInspect.setText(if (legacyExternalFence)
+            R.string.compose_legacy_keep_draft else R.string.compose_admission_inspect)
+        updateComposeSoftkeys()
+        binding.btnBack.requestFocus()
+        toastShort(status)
+    }
+
+    private fun admissionControls(enabled: Boolean) {
+        for (v in listOf(binding.bodyInput, binding.recipientInput, binding.btnGroupMode,
+            binding.btnStart, binding.btnSchedule, binding.btnComposeAttach, binding.recipientChips,
+            binding.attachChip, binding.suggestionList)) v.isEnabled = enabled
+    }
+
+    private fun releaseAdmission() {
+        admissionHeld = false
+        submitting = false
+        admissionToken = null
+        admissionDestination = null
+        binding.composeAdmissionInspect.visibility = View.GONE
+        admissionControls(true)
+        binding.composeAdmissionStatus.visibility = View.GONE
+        updateComposeSoftkeys()
+        admissionObserver?.cancel()
+        admissionObserver = null
+    }
+
+    private fun restoreAdmission(lookup: ComposeAdmissionJournal.Lookup, linksFollowed: Int = 0) {
+        if (lookup == ComposeAdmissionJournal.Lookup.StaleCheckpoint && linksFollowed < 8) {
+            val owner = admissionOwner
+            val token = admissionToken
+            if (owner != null && token != null) {
+                val replacement = ExternalShareSnapshot.followRejected(this, owner, token)
+                if (replacement != null && enterLinkedDetachedEditor(token)) {
+                    // Follow the replacement's own receipt before exposing
+                    // its editor; it may already have been submitted again.
+                    val newOwner = checkNotNull(admissionOwner)
+                    val next = admissionJournal.lookup(newOwner)
+                    if (next == ComposeAdmissionJournal.Lookup.Editable &&
+                        !ComposeAdmissionInProcess.running.value.containsKey(newOwner)) {
+                        applyRejectedSnapshot(replacement.editor)
+                    } else {
+                        if (next == ComposeAdmissionJournal.Lookup.Editable) {
+                            admissionToken = ComposeAdmissionInProcess.running.value[newOwner]
+                            holdAdmission(R.string.compose_admission_pending)
+                            observeAdmission(newOwner)
+                        } else restoreAdmission(next, linksFollowed + 1)
+                    }
+                    return
+                }
+            }
+        }
+        // These fields may otherwise participate in framework restoration.
+        for (input in listOf(binding.bodyInput, binding.recipientInput)) {
+            input.isSaveEnabled = false
+            input.isSaveFromParentEnabled = false
+        }
+        val entry = (lookup as? ComposeAdmissionJournal.Lookup.Found)?.entry
+        if (entry == null) {
+            holdAdmission(R.string.compose_admission_unknown)
+            return
+        }
+        admissionToken = entry.token
+        admissionDestination = entry.destination.takeIf { it > 0 } ?: entry.receipt?.conversation
+        if (entry.state != ComposeAdmissionJournal.State.ACCEPTED) {
+            admissionEditors.read(entry)?.let { state ->
+                binding.bodyInput.setText(state.text)
+                binding.recipientInput.setText(state.query)
+                recipients.clear()
+                recipients.addAll(state.recipients)
+                pendingAttachments.clear()
+                pendingAttachments.addAll(state.attachments)
+                groupMode = state.mode
+                updateRecipientLabel()
+                updateAttachChip()
+            }
+        }
+        val running = ComposeAdmissionInProcess.running.value[entry.owner] == entry.token
+        holdAdmission(when {
+            running -> R.string.compose_admission_pending
+            entry.state == ComposeAdmissionJournal.State.ACCEPTED -> R.string.compose_admission_accepted
+            entry.state == ComposeAdmissionJournal.State.REJECTED ||
+                entry.state == ComposeAdmissionJournal.State.PREPARED -> R.string.compose_admission_draft_kept
+            else -> R.string.compose_admission_unknown
+        })
+        observeAdmission(entry.owner)
+    }
+
+    private fun keepLegacyAdmissionDraft() {
+        DsmsAlertBuilder(this).setMessage(R.string.compose_legacy_keep_warning)
+            .setPositiveButton(R.string.compose_legacy_keep_draft) { _, _ ->
+                if (saveExternalAsDraft() &&
+                    ExternalShareSnapshot.retireResolved(applicationContext, admissionSession)) {
+                    draftDone = true
+                    finish()
+                }
+            }.setNegativeButton(android.R.string.cancel, null).show()
+    }
+
+    private fun inspectAdmissionChat() {
+        if (legacyExternalFence) {
+            keepLegacyAdmissionDraft()
+            return
+        }
+        val id = admissionDestination ?: return
+        if (!admissionHeld) return
+        lifecycleScope.launch {
+            val chat = try { repo.db.conversations().byId(id) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null }
+            if (chat == null || chat.hidden || !admissionHeld || admissionDestination != id) {
+                toastShort(R.string.compose_admission_chat_unavailable)
+                return@launch
+            }
+            // Do not finish, release the journal, transfer attachments, or place a send.
+            startActivity(Intent(this@ComposeActivity, ThreadActivity::class.java)
+                .putExtra(ThreadActivity.EXTRA_CONVO_ID, chat.id))
+        }
+    }
+
+    private fun retirePrivateAdmissionOwner(owner: ComposeAdmissionJournal.Owner): Boolean = when (owner.kind) {
+        ComposeAdmissionJournal.Kind.FORWARD ->
+            ForwardHandoff.retireResolved(applicationContext, owner.checkpoint, owner.forwardOwner)
+        ComposeAdmissionJournal.Kind.EXTERNAL ->
+            privateStandaloneEditor && ExternalShareSnapshot.retireResolved(applicationContext, owner.checkpoint)
+        ComposeAdmissionJournal.Kind.DRAFT -> false
+    }
+
+    private fun settleAcceptedAdmission(entry: ComposeAdmissionJournal.Entry): Boolean =
+        ComposeAdmissionDisposition(admissionJournal).settle(entry, {
+            if (entry.owner.kind == ComposeAdmissionJournal.Kind.DRAFT) {
+                val snapshot = admissionEditors.read(entry) ?: return@settle false
+                prefs.disposeAcceptedComposeDraft(NEW_DRAFT_ID, entry.owner.generation, entry.token, snapshot.text,
+                    DraftPrompt.encode(snapshot.attachments), snapshot.recipients.distinct().joinToString("|"), snapshot.mode)
+            } else retirePrivateAdmissionOwner(entry.owner)
+        }, admissionEditors::discardSettled)
+
+    private suspend fun transferRejectedAdmission(
+        entry: ComposeAdmissionJournal.Entry,
+    ): Pair<Long, ForwardHandoff.State>? {
+        val prepared = withContext(Dispatchers.IO) {
+            val snapshot = admissionEditors.readEditable(entry) ?: return@withContext null
+            val draft = snapshot.asStoredDraft(0L)
+            val generation = prefs.recoverRejectedComposeDraft(NEW_DRAFT_ID, entry.token, draft,
+                entry.owner.generation.takeIf { entry.owner.kind == ComposeAdmissionJournal.Kind.DRAFT })
+                ?: return@withContext null
+            generation to snapshot
+        } ?: return null
+        val (generation, snapshot) = prepared
+        if (!liveRegularEditors.attach(generation, admissionSession)) return null
+        var adopted = false
+        try {
+            val transferred = withContext(Dispatchers.IO) {
+                ComposeAdmissionDisposition(admissionJournal).settle(entry, {
+                    entry.owner.kind == ComposeAdmissionJournal.Kind.DRAFT || retirePrivateAdmissionOwner(entry.owner)
+                }, admissionEditors::discardSettled)
+            }
+            if (!transferred) return null
+            regularEditorLease?.let { liveRegularEditors.detach(it, admissionSession) }
+            regularEditorLease = generation
+            regularEditorBaseline = snapshot.asStoredDraft(generation)
+            adopted = true
+            return generation to snapshot
+        } finally {
+            if (!adopted) liveRegularEditors.detach(generation, admissionSession)
+        }
+    }
+
+    private fun Prefs.StoredDraft.baselineHash() = composeDraftBaselineHash(
+        generation, text, attachments, start, end, recipients, recipientQuery, groupMode
+    )
+
+    private fun ForwardHandoff.State.asStoredDraft(generation: Long) = Prefs.StoredDraft(
+        text, DraftPrompt.encode(attachments), start.coerceIn(0, text.length),
+        end.coerceIn(0, text.length), generation, recipients.distinct().joinToString("|"), query, mode
+    )
+
+    private suspend fun thawRejectedAsDetached(entry: ComposeAdmissionJournal.Entry): Boolean {
+        // The original opaque receipt is the rendezvous capability. A fresh
+        // random token not yet in the old Bundle would be unreachable if this
+        // Activity died after the old receipt was acknowledged.
+        val nextSession = entry.token
+        val snapshot = withContext(Dispatchers.IO) {
+            if (entry.state != ComposeAdmissionJournal.State.REJECTED ||
+                (admissionJournal.lookup(entry.owner, entry.token) as? ComposeAdmissionJournal.Lookup.Found)?.entry != entry)
+                return@withContext null
+            if (prefs.isRecoveredComposeDraft(NEW_DRAFT_ID, entry.token)) return@withContext null
+            val stored = admissionEditors.readEditable(entry) ?: return@withContext null
+            val state = ExternalShareSnapshot.State(stored, emptySet(), finished = true, needsTarget = false)
+            if (!ExternalShareSnapshot.establishRejectedLink(applicationContext, entry.owner, nextSession, state))
+                return@withContext null
+            val transferred = ComposeAdmissionDisposition(admissionJournal).settle(entry, {
+                if (entry.owner.kind == ComposeAdmissionJournal.Kind.DRAFT)
+                    prefs.releaseRejectedComposePin(NEW_DRAFT_ID, entry.owner.generation, entry.token)
+                else retirePrivateAdmissionOwner(entry.owner)
+            }, admissionEditors::discardSettled)
+            if (transferred) stored else null
+        } ?: return false
+        if (!enterLinkedDetachedEditor(nextSession)) return false
+        applyRejectedSnapshot(snapshot)
+        return true
+    }
+
+    private fun enterLinkedDetachedEditor(session: String): Boolean {
+        if (!claimPrivateEditor(session)) return false
+        regularEditorLease?.let { liveRegularEditors.detach(it, admissionSession) }
+        regularEditorLease = null
+        regularEditorBaseline = null
+        forwardToken?.takeIf { forwardOwner != null }?.let { ForwardHandoff.close(this, it, forget = false) }
+        forwardToken = null
+        forwardOwner = null
+        transferredAdmissionDraft = false
+        detachedRegularDraft = true
+        usesNewDraft = false
+        newDraftGeneration = null
+        admissionSession = session
+        externalCheckpoint = session
+        externalShareFinished = true
+        needsShareTarget = false
+        resumeSharedStaging = false
+        handledShareUris.clear()
+        admissionToken = null
+        admissionOwner = ComposeAdmissionJournal.Owner(ComposeAdmissionJournal.Kind.EXTERNAL, checkpoint = session)
+        admissionObserver?.cancel()
+        admissionObserver = null
+        return true
+    }
+
+    private fun thawTransferredDraft(generation: Long, snapshot: ForwardHandoff.State) {
+        check(regularEditorLease == generation)
+        val previous = forwardToken
+        if (previous != null && forwardOwner != null) ForwardHandoff.close(this, previous, forget = false)
+        forwardToken = null
+        forwardOwner = null
+        transferredAdmissionDraft = true
+        usesNewDraft = true
+        newDraftGeneration = generation
+        admissionOwner = ComposeAdmissionJournal.Owner(ComposeAdmissionJournal.Kind.DRAFT, generation)
+        releasePrivateEditor()
+        applyRejectedSnapshot(snapshot)
+    }
+
+    private fun applyRejectedSnapshot(snapshot: ForwardHandoff.State) {
+        binding.bodyInput.setText(snapshot.text)
+        binding.bodyInput.setSelection(snapshot.start.coerceIn(0, snapshot.text.length),
+            snapshot.end.coerceIn(0, snapshot.text.length))
+        binding.recipientInput.setText(snapshot.query)
+        recipients.clear()
+        recipients.addAll(snapshot.recipients)
+        pendingAttachments.clear()
+        pendingAttachments.addAll(snapshot.attachments)
+        groupMode = snapshot.mode
+        for (input in listOf(binding.bodyInput, binding.recipientInput)) {
+            input.isSaveEnabled = false
+            input.isSaveFromParentEnabled = false
+        }
+        pickMode = false
+        originalEditorLoaded = true
+        updateRecipientLabel()
+        updateAttachChip()
+        releaseAdmission()
+        binding.bodyInput.requestFocus()
+        toastShort(R.string.compose_admission_draft_restored)
+    }
+
+    private fun observeAdmission(owner: ComposeAdmissionJournal.Owner) {
+        if (admissionObserver?.isActive == true) return
+        admissionObserver = lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                ComposeAdmissionInProcess.running.collect { active ->
+                    if (owner in active || !admissionHeld || isFinishing) return@collect
+                    val lookup = withContext(Dispatchers.IO) { admissionJournal.lookup(owner, admissionToken) }
+                    val entry = (lookup as? ComposeAdmissionJournal.Lookup.Found)?.entry
+                    when {
+                        entry?.state == ComposeAdmissionJournal.State.ACCEPTED -> {
+                            val settled = withContext(Dispatchers.IO) { settleAcceptedAdmission(entry) }
+                            if (!settled) {
+                                restoreAdmission(lookup)
+                                return@collect
+                            }
+                            draftDone = true
+                            pendingAttachments.clear()
+                            repo.requestCompressionCleanup()
+                            com.shomer.messages.util.ClipboardGuard.clearIfStillPasted(applicationContext)
+                            val receipt = checkNotNull(entry.receipt)
+                            startActivity(Intent(this@ComposeActivity, ThreadActivity::class.java)
+                                .putExtra(ThreadActivity.EXTRA_CONVO_ID, receipt.conversation))
+                            finish()
+                        }
+                        entry?.state == ComposeAdmissionJournal.State.REJECTED ||
+                            entry?.state == ComposeAdmissionJournal.State.PREPARED -> {
+                            val rejected = if (entry.state == ComposeAdmissionJournal.State.REJECTED) true
+                            else withContext(Dispatchers.IO) { admissionJournal.rejectUnarmed(owner, entry.token) }
+                            val stableRejection = entry.copy(state = ComposeAdmissionJournal.State.REJECTED)
+                            val linked = rejected && withContext(Dispatchers.IO) {
+                                ExternalShareSnapshot.hasRejectedLinkCandidate(applicationContext, entry.token)
+                            }
+                            val transferred = if (rejected && !linked) transferRejectedAdmission(stableRejection)
+                                else null
+                            if (transferred != null) thawTransferredDraft(transferred.first, transferred.second)
+                            else if (!rejected || !thawRejectedAsDetached(stableRejection)) {
+                                restoreAdmission(lookup)
+                                if (rejected) toastShort(R.string.compose_rejected_storage_held)
+                            }
+                        }
+                        lookup == ComposeAdmissionJournal.Lookup.Editable && originalEditorLoaded -> {
+                            releaseAdmission()
+                            toastShort(R.string.delivery_failed_plain)
+                        }
+                        else -> restoreAdmission(lookup)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startComposeAdmission(owner: ComposeAdmissionJournal.Owner, conversation: Long,
+                                      mode: Int?, sendAt: Long?, editor: ForwardHandoff.State) {
+        if (!ownsPrivateEditor(owner)) {
+            toastShort(R.string.share_checkpoint_unavailable)
+            return
+        }
+        val token = ForwardHandoff.newToken()
+        val regularGeneration = owner.generation.takeIf { owner.kind == ComposeAdmissionJournal.Kind.DRAFT }
+        val baseline = regularEditorBaseline
+        val session = admissionSession
+        val regularLeaseHeld = regularGeneration != null &&
+            baseline?.generation == regularGeneration && liveRegularEditors.retain(regularGeneration, session)
+        if (regularGeneration != null && !regularLeaseHeld) {
+            toastShort(R.string.share_checkpoint_unavailable)
+            return
+        }
+        if (!ComposeAdmissionInProcess.start(owner, token)) {
+            if (regularLeaseHeld) liveRegularEditors.detach(checkNotNull(regularGeneration), session)
+            admissionToken = ComposeAdmissionInProcess.running.value[owner]
+            holdAdmission(R.string.compose_admission_pending)
+            observeAdmission(owner)
+            return
+        }
+        val store = admissionJournal
+        val editors = admissionEditors
+        // A bounded, exact private checkpoint precedes both the opaque held
+        // state and departure from the Activity. There is no send on failure.
+        if (runCatching { editors.prepare(owner, token, conversation, editor) }.getOrNull() == null) {
+            ComposeAdmissionInProcess.finish(owner, token)
+            if (regularLeaseHeld) liveRegularEditors.detach(checkNotNull(regularGeneration), session)
+            if (store.lookup(owner) != ComposeAdmissionJournal.Lookup.Editable) {
+                admissionToken = token
+                holdAdmission(R.string.compose_admission_unknown)
+            } else toastShort(R.string.share_checkpoint_unavailable)
+            return
+        }
+        admissionToken = token
+        holdAdmission(R.string.compose_admission_pending)
+        observeAdmission(owner)
+        val draftPrefs = prefs
+        val pinned = regularGeneration?.let { editor.asStoredDraft(it) }
+        val queue = repo
+        queue.scope.launch(Dispatchers.IO) {
+            if (pinned != null &&
+                !draftPrefs.pinComposeDraft(NEW_DRAFT_ID, checkNotNull(baseline), token, pinned)) {
+                store.rejectUnarmed(owner, token)
+                return@launch
+            }
+            ComposeCarrierAdmission(store).submit(owner, token, conversation) { evidence ->
+                queue.queueComposeAdmission(conversation, editor.text, editor.attachments, mode, sendAt, evidence)
+            }
+        }.invokeOnCompletion {
+            if (regularLeaseHeld) liveRegularEditors.detach(checkNotNull(regularGeneration), session)
+            ComposeAdmissionInProcess.finish(owner, token)
+        }
+    }
+
     private fun start() = submit(null)
 
     private fun submit(scheduleAt: Long?) {
@@ -1617,36 +2295,33 @@ class ComposeActivity : BaseActivity() {
                 stagingJob?.join()
                 val attachments = pendingAttachments.toList()
                 val hasPayload = body.isNotBlank() || attachments.isNotEmpty()
-                val opened = withContext(NonCancellable) {
-                    val convo = repo.getOrCreateConversation(addresses)
-                    val overrideMode = mode.takeIf { convo.isGroup }
-                    val accepted = when {
-                        scheduleAt != null -> attachments.isEmpty() && repo.scheduleMessage(convo.id, body, scheduleAt, groupModeOverride = overrideMode) != null
-                        attachments.isNotEmpty() -> repo.sendAttachment(convo.id, body, attachments, groupModeOverride = overrideMode) != null
-                        body.isNotBlank() -> repo.sendText(convo.id, body, groupModeOverride = overrideMode) != null
-                        else -> true
+                val convo = repo.getOrCreateConversation(addresses)
+                val overrideMode = mode.takeIf { convo.isGroup }
+                if (hasPayload || scheduleAt != null) {
+                    val owner = admissionOwner
+                    if (owner == null) {
+                        toastShort(R.string.share_checkpoint_unavailable)
+                        return@launch
                     }
-                    if (accepted && hasPayload) {
-                        // Do not touch the conversation's own existing draft.
-                        draftDone = true
-                        clearNewDraft()
-                        if (attachments.isNotEmpty()) repo.requestCompressionCleanup()
-                        com.shomer.messages.util.ClipboardGuard.clearIfStillPasted(applicationContext)
-                    }
-                    convo.takeIf { accepted }
+                    startComposeAdmission(owner, convo.id, overrideMode, scheduleAt, ForwardHandoff.State(
+                        body, attachments, addresses, "", mode,
+                        binding.bodyInput.selectionStart, binding.bodyInput.selectionEnd))
+                    return@launch
                 }
-                if (opened == null) { toastShort(R.string.delivery_failed_plain); return@launch }
+                // A recipient-only composer opens the conversation without authorizing a write.
                 startActivity(Intent(this@ComposeActivity, ThreadActivity::class.java)
-                    .putExtra(ThreadActivity.EXTRA_CONVO_ID, opened.id))
+                    .putExtra(ThreadActivity.EXTRA_CONVO_ID, convo.id))
                 finish()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 toastShort(R.string.delivery_failed_plain)
             } finally {
-                submitting = false
-                binding.bodyInput.isEnabled = true
-                binding.recipientInput.isEnabled = true
+                if (!admissionHeld) {
+                    submitting = false
+                    binding.bodyInput.isEnabled = true
+                    binding.recipientInput.isEnabled = true
+                }
             }
         }
     }

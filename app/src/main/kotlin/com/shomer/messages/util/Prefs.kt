@@ -245,9 +245,11 @@ class Prefs(context: Context) {
 
     internal fun saveDraftSnapshot(
         convoId: Long, generation: Long, text: String, attachments: String, start: Int, end: Int,
-        recipients: String? = null, recipientQuery: String = "", groupMode: Int? = null
+        recipients: String? = null, recipientQuery: String = "", groupMode: Int? = null,
+        expected: StoredDraft? = null,
     ): Boolean = synchronized(draftGuard) {
-        if (storedDraft(convoId).generation != generation) return@synchronized false
+        val current = storedDraft(convoId)
+        if (current.generation != generation || expected != null && current != expected) return@synchronized false
         sp.edit().putString("draft_$convoId", text).putString("draft_att_$convoId", attachments)
             .putInt("draft_start_$convoId", start.coerceIn(0, text.length))
             .putInt("draft_end_$convoId", end.coerceIn(0, text.length))
@@ -314,6 +316,87 @@ class Prefs(context: Context) {
             .remove("draft_group_mode_$convoId")
             .putLong("draft_generation_$convoId", next).apply()
         true
+    }
+
+    /**
+     * Publish the exact editor buffer and its receipt marker in one commit. The
+     * caller already owns the live generation and the private journal; a
+     * changed shared snapshot is not ours to replace.
+     */
+    internal fun pinComposeDraft(id: Long, expected: StoredDraft, token: String,
+                                 submitted: StoredDraft): Boolean = synchronized(draftGuard) {
+        val old = storedDraft(id)
+        val origin = sp.getString("draft_admission_origin_$id", null)
+        if (old.generation != submitted.generation || old.generation != expected.generation ||
+            old != expected || origin?.startsWith("pin:") == true && origin != "pin:$token") return@synchronized false
+        commitRecoveredComposeDraft(id, submitted, "pin:$token", old)
+    }
+
+    /** A committed send retires its old generation, never another editor's changed payload. */
+    internal fun disposeAcceptedComposeDraft(id: Long, generation: Long, token: String, text: String,
+                                             attachments: String, recipients: String, mode: Int): Boolean = synchronized(draftGuard) {
+        val old = storedDraft(id)
+        if (old.generation > generation) {
+            return@synchronized sp.edit().putLong("draft_generation_$id", old.generation).commit()
+        }
+        if (old.generation != generation || generation == Long.MAX_VALUE ||
+            sp.getString("draft_admission_origin_$id", null) != "pin:$token") return@synchronized false
+        val matches = old.text == text && old.attachments == attachments && old.recipients == recipients &&
+            old.recipientQuery.isEmpty() && old.groupMode == mode
+        val next = if (!old.hasContent || matches)
+            StoredDraft("", "", 0, 0, generation + 1, null, "", null)
+        else old.copy(generation = generation + 1)
+        commitRecoveredComposeDraft(id, next, null, old)
+    }
+
+    /** Move a known rejected private draft into durable editable ownership, without replacing another draft. */
+    internal fun recoverRejectedComposeDraft(id: Long, token: String, state: StoredDraft,
+                                             existingGeneration: Long? = null): Long? =
+        synchronized(draftGuard) {
+            val old = storedDraft(id)
+            val key = "draft_admission_origin_$id"
+            val origin = sp.getString(key, null)
+            if (origin == "recovered:$token" && old.copy(generation = state.generation) == state)
+                return@synchronized old.generation
+            val matchesOwnedDraft = old.generation == existingGeneration && origin == "pin:$token" &&
+                old.text == state.text && old.attachments == state.attachments &&
+                old.recipients == state.recipients && old.recipientQuery == state.recipientQuery &&
+                old.groupMode == state.groupMode
+            if (old.generation == Long.MAX_VALUE || old.hasContent && !matchesOwnedDraft)
+                return@synchronized null
+            val next = state.copy(generation = old.generation + 1)
+            if (commitRecoveredComposeDraft(id, next, "recovered:$token", old)) next.generation else null
+        }
+
+    internal fun isRecoveredComposeDraft(id: Long, token: String): Boolean = synchronized(draftGuard) {
+        sp.getString("draft_admission_origin_$id", null) == "recovered:$token"
+    }
+
+    internal fun releaseRejectedComposePin(id: Long, generation: Long, token: String): Boolean =
+        synchronized(draftGuard) {
+            val current = storedDraft(id)
+            if (current.generation != generation ||
+                sp.getString("draft_admission_origin_$id", null) != "pin:$token") return@synchronized true
+            commitRecoveredComposeDraft(id, current, null, current)
+        }
+
+    private fun commitRecoveredComposeDraft(
+        id: Long, next: StoredDraft, token: String?, old: StoredDraft
+    ): Boolean {
+        val key = "draft_admission_origin_$id"
+        val oldToken = sp.getString(key, null)
+        fun write(draft: StoredDraft, origin: String?) = sp.edit()
+            .putLong("draft_generation_$id", draft.generation)
+            .putString("draft_$id", draft.text).putString("draft_att_$id", draft.attachments)
+            .putInt("draft_start_$id", draft.start).putInt("draft_end_$id", draft.end)
+            .putString("draft_recipients_$id", draft.recipients)
+            .putString("draft_recipient_query_$id", draft.recipientQuery)
+            .putInt("draft_group_mode_$id", draft.groupMode ?: -1)
+            .putString(key, origin).commit()
+        if (write(next, token)) return true
+        // Failed commit also changes SharedPreferences' in-memory map.
+        write(old, oldToken)
+        return false
     }
 
     fun setDraft(convoId: Long, value: String) = synchronized(draftGuard) {

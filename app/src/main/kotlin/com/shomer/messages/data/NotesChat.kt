@@ -143,6 +143,44 @@ object NotesChat {
         }
     }
 
+    /**
+     * Journal-owned Compose sources are originals, not disposable forward
+     * staging. Prepare independent, exact copies, then insert all Room rows
+     * transactionally. The original parts stay with the admission journal.
+     */
+    internal suspend fun saveFromCompose(
+        context: Context, db: AppDb, convoId: Long, text: String,
+        attachments: List<Triple<String, String, String>>, evidence: LocalAdmissionEvidence,
+    ): Long? {
+        if (text.isBlank() && attachments.isEmpty()) return null
+        val root = java.io.File(context.filesDir, "parts")
+        val kept = ArrayList<NotePart>()
+        try {
+            for ((path, mime, name) in attachments) {
+                currentCoroutineContext().ensureActive()
+                val src = ComposeNoteSource.directPart(root, path) ?: return null
+                val copy = java.io.File.createTempFile("note-compose-", ".part", notesDir(context))
+                kept.add(NotePart(mime, name, copy, inPlace = true))
+                ComposeNoteSource.copy(src, copy)
+            }
+            val msg = MessageEntity(convoId = convoId, address = "", body = text,
+                date = System.currentTimeMillis(), isMine = true, status = MsgStatus.NOTE, read = true)
+            val id = db.withTransaction {
+                if (kept.any { !it.file.isFile || it.file.length() <= 0L }) return@withTransaction null
+                // Arm only after all copies are safely ready and immediately before Room writes.
+                evidence.started = true
+                checkNotNull(insertNote(context, db, convoId, msg, kept, requireAll = true))
+            }
+            // withTransaction returned normally, so the note and all parts are committed.
+            evidence.acceptedId = id
+            return id
+        } finally {
+            // An armed exception can leave a committed Room reference; retain
+            // those independent copies instead of deleting by inference.
+            if (!evidence.started) kept.forEach { runCatching { it.file.delete() } }
+        }
+    }
+
     private suspend fun insertNote(
         context: Context, db: AppDb, convoId: Long, m: MessageEntity, parts: List<NotePart>,
         requireAll: Boolean = false

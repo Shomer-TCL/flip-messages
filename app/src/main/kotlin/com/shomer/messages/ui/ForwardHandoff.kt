@@ -168,6 +168,20 @@ internal object ForwardHandoff {
         if (forget && tokenPattern.matches(token)) AtomicFile(meta(c, token)).delete()
     }
 
+    /** Retire only the original validated forward manifest; journal owns parts until reconciliation. */
+    fun retireResolved(c: Context, token: String, owner: String): Boolean = synchronized(lock) {
+        if (!tokenPattern.matches(token) || !tokenPattern.matches(owner) || token in pruning)
+            return@synchronized false
+        val file = meta(c, token)
+        fun absent() = listOf(file, File(file.path + ".new"), File(file.path + ".bak")).none(File::exists)
+        try {
+            if (absent()) return@synchronized true
+            if (load(file).first != owner) return@synchronized false
+            AtomicFile(file).delete()
+            absent()
+        } catch (_: Exception) { false }
+    }
+
     /** Used only before a successful launch; no composer can own these files. */
     fun abandon(c: Context, token: String, files: List<File>) = synchronized(lock) {
         if (token in active || !tokenPattern.matches(token)) return@synchronized
@@ -207,7 +221,9 @@ internal object ForwardHandoff {
                         if (repo.db.parts().countByPath(part.absolutePath) != 0 ||
                             (exact.path != part.absolutePath && repo.db.parts().countByPath(exact.path) != 0)) continue
                         prefs.ifNoDraftPartReference(part.absolutePath) {
-                            prefs.ifNoDraftPartReference(exact.path) { part.delete() }
+                            prefs.ifNoDraftPartReference(exact.path) {
+                                PrivateComposeAdmissionStore.journal(c).ifUnownedPart(part.name) { part.delete() }
+                            }
                         }
                     }
                     AtomicFile(file).delete()

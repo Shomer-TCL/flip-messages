@@ -44,26 +44,6 @@ object ChangeBus {
     fun ping() { main.post { listeners.forEach { it() } } }
 }
 
-/** Evidence for the one local durable write a forward is allowed to make. */
-internal class ForwardWriteEvidence(
-    private val durableArm: () -> Unit = {},
-    private val durableAcceptance: (Long) -> Unit = {},
-) {
-    var started: Boolean = false
-        set(value) {
-            // A failed ledger write must block the ensuing outbox insert.
-            if (value && !field) durableArm()
-            field = value
-        }
-    var acceptedId: Long? = null
-        set(value) {
-            field = value
-            // Outbox owns the row already. If recording the result fails the
-            // armed ledger stays unknown, and must not authorize another send.
-            if (value != null) runCatching { durableAcceptance(value) }
-        }
-}
-
 class Repo private constructor(private val context: Context) {
 
     val db = AppDb.get(context)
@@ -292,12 +272,20 @@ class Repo private constructor(private val context: Context) {
 
     /** Call only while holding attachmentStorageMutex and after deleting the durable references. */
     private suspend fun discardUnreferencedRetentionParts(parts: List<PartEntity>, prefs: Prefs) {
+        val directParts = runCatching { File(context.filesDir, "parts").canonicalFile }.getOrNull() ?: return
+        val admission = com.shomer.messages.ui.PrivateComposeAdmissionStore.journal(context)
         for (part in parts) {
             val file = runCatching { localAttachment(part) }.getOrNull() ?: continue
             if (db.parts().countByPath(part.filePath) == 0 &&
                 (file.path == part.filePath || db.parts().countByPath(file.path) == 0)
             ) prefs.ifNoDraftPartReference(part.filePath) {
-                prefs.ifNoDraftPartReference(file.path) { runCatching { file.delete() }.getOrDefault(false) }
+                prefs.ifNoDraftPartReference(file.path) {
+                    // Only direct parts are admission keys; notes/archive
+                    // paths have their independent Room/draft ownership.
+                    if (file.parentFile == directParts)
+                        admission.ifUnownedPart(file.name) { file.delete() }
+                    else runCatching { file.delete() }.getOrDefault(false)
+                }
             }
         }
     }
@@ -1539,6 +1527,42 @@ class Repo private constructor(private val context: Context) {
         else queueAttachment(destination.id, text, attachments, null, forwardTarget = destination, evidence = evidence)
     }
 
+    /**
+     * Compose's carrier-only write hook. The admission owner is responsible
+     * for the private editor and original file custody. A Notes destination
+     * must use a separate transactional note admission, never the forward
+     * path which adopts and deletes its temporary input files.
+     */
+    internal suspend fun queueComposeCarrier(
+        convoId: Long, text: String, attachments: List<Triple<String, String, String>>,
+        groupModeOverride: Int?, evidence: LocalAdmissionEvidence,
+    ): Long? = withContext(Dispatchers.IO) {
+        if (attachments.isEmpty()) queueText(convoId, text, groupModeOverride,
+            evidence = evidence, carrierOnly = true)
+        else queueAttachment(convoId, text, attachments, groupModeOverride,
+            evidence = evidence, carrierOnly = true)
+    }
+
+    /** One Compose write, regardless of carrier, scheduling, or the local Notes destination. */
+    internal suspend fun queueComposeAdmission(
+        convoId: Long, text: String, attachments: List<Triple<String, String, String>>,
+        groupModeOverride: Int?, sendAt: Long?, evidence: LocalAdmissionEvidence,
+    ): Long? = withContext(Dispatchers.IO) {
+        val target = db.conversations().byId(convoId) ?: return@withContext null
+        if (sendAt != null && attachments.isNotEmpty()) return@withContext null
+        if (NotesChat.isNotes(target)) {
+            val id = NotesChat.saveFromCompose(context, db, convoId, text, attachments, evidence)
+                ?: return@withContext null
+            scope.launch {
+                if (text.isNotBlank()) extractElements(id, text)
+                refreshAndPing(convoId)
+            }
+            return@withContext id
+        }
+        if (sendAt != null) scheduleMessageInternal(convoId, text, sendAt, groupModeOverride, evidence)
+        else queueComposeCarrier(convoId, text, attachments, groupModeOverride, evidence)
+    }
+
     /** Accept into the durable queue only with a usable default and a pinned line. */
     suspend fun sendText(convoId: Long, text: String, groupModeOverride: Int? = null): Long? =
         withContext(Dispatchers.IO) { queueText(convoId, text, groupModeOverride) }
@@ -1549,14 +1573,15 @@ class Repo private constructor(private val context: Context) {
         convoId: Long, text: String, groupModeOverride: Int?,
         requiredLine: Int? = null, exactRecipient: String? = null, explainBlocked: Boolean = true,
         forwardTarget: ConversationEntity? = null, evidence: ForwardWriteEvidence? = null,
-        autoReplyFresh: (() -> Boolean)? = null, autoReplyAdmission: (suspend () -> Boolean)? = null
+        autoReplyFresh: (() -> Boolean)? = null, autoReplyAdmission: (suspend () -> Boolean)? = null,
+        carrierOnly: Boolean = false,
     ): Long? {
         outgoingRecovery.await()
         val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return null
         if (!convo.matchesForwardTarget(forwardTarget)) return null
         // The notes chat never uses a radio or requires an active SIM.
         if (NotesChat.isNotes(convo)) {
-            if (autoReplyAdmission != null) return null
+            if (carrierOnly || autoReplyAdmission != null) return null
             return if (evidence == null) saveNote(convoId, text)
                 else saveForwardNote(convoId, text, emptyList(), evidence)
         }
@@ -1618,13 +1643,17 @@ class Repo private constructor(private val context: Context) {
 
     private suspend fun queueAttachment(
         convoId: Long, text: String, attachments: List<Triple<String, String, String>>, groupModeOverride: Int?,
-        forwardTarget: ConversationEntity? = null, evidence: ForwardWriteEvidence? = null
+        forwardTarget: ConversationEntity? = null, evidence: ForwardWriteEvidence? = null,
+        carrierOnly: Boolean = false,
     ): Long? {
         outgoingRecovery.await()
         val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return null
         if (!convo.matchesForwardTarget(forwardTarget)) return null
-        if (NotesChat.isNotes(convo)) return if (evidence == null) saveNote(convoId, text, attachments)
-            else saveForwardNote(convoId, text, attachments, evidence)
+        if (NotesChat.isNotes(convo)) {
+            if (carrierOnly) return null
+            return if (evidence == null) saveNote(convoId, text, attachments)
+                else saveForwardNote(convoId, text, attachments, evidence)
+        }
         if (attachments.isEmpty()) return null
         val line = chooseOutgoingLine() ?: return null
         val addresses = sendTargets(convo, line)
@@ -2241,7 +2270,10 @@ class Repo private constructor(private val context: Context) {
                             return@withTransaction false
                         }
                         prefs.ifNoDraftPartReference(file.path) {
-                            prefs.ifNoDraftPartReference(canonical.path) { !file.exists() || file.delete() }
+                            prefs.ifNoDraftPartReference(canonical.path) {
+                                com.shomer.messages.ui.PrivateComposeAdmissionStore.journal(context)
+                                    .ifUnownedPart(file.name) { !file.exists() || file.delete() }
+                            }
                         }
                     }
                     if (deleted) marker.delete()
@@ -2624,9 +2656,16 @@ class Repo private constructor(private val context: Context) {
 
     suspend fun scheduleMessage(
         convoId: Long, text: String, sendAt: Long, groupModeOverride: Int? = null
+    ): Long? = scheduleMessageInternal(convoId, text, sendAt, groupModeOverride, evidence = null)
+
+    private suspend fun scheduleMessageInternal(
+        convoId: Long, text: String, sendAt: Long, groupModeOverride: Int?, evidence: LocalAdmissionEvidence?,
     ): Long? = withContext(Dispatchers.IO) {
         val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return@withContext null
-        if (NotesChat.isNotes(convo)) return@withContext saveNote(convoId, text)
+        if (NotesChat.isNotes(convo)) {
+            // A change in destination after Compose's preflight must never enter the old note path.
+            return@withContext if (evidence == null) saveNote(convoId, text) else null
+        }
         if (text.isBlank() || sendAt <= System.currentTimeMillis()) return@withContext null
         val line = chooseOutgoingLine() ?: return@withContext null
         val addresses = sendTargets(convo, line)
@@ -2644,13 +2683,17 @@ class Repo private constructor(private val context: Context) {
             withContext(kotlinx.coroutines.NonCancellable) {
                 var armedId: Long? = null
                 try {
-                    db.withTransaction {
+                    val committed = db.withTransaction {
                         if (sendAt <= System.currentTimeMillis()) return@withTransaction null
+                        evidence?.started = true
                         val inserted = db.messages().insert(msg)
                         armedId = inserted
                         setAlarm(inserted, sendAt)
                         inserted
                     }
+                    // Only after the required alarm was registered and Room committed.
+                    evidence?.acceptedId = committed
+                    committed
                 } catch (e: Exception) {
                     armedId?.let { runCatching { cancelAlarm(it) } }
                     throw e
