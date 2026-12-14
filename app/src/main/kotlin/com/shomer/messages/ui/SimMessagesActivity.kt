@@ -113,7 +113,7 @@ class SimMessagesActivity : BaseActivity() {
             .setView(Dialogs.scrollableMessageText(this, row.body))
             .setPositiveButton(android.R.string.ok, null)
         if (deletable(row)) dialog.setNeutralButton("Delete from SIM") { _, _ ->
-            DsmsAlertBuilder(this).setTitle("Delete from SIM ${row.target.slot + 1}?")
+            DsmsAlertBuilder(this).destructive().setTitle("Delete from SIM ${row.target.slot + 1}?")
                 .setMessage("Permanently delete this message from the selected SIM? This cannot be undone.")
                 .setPositiveButton("Delete") { _, _ -> deleteConfirmed(row) }
                 .setNegativeButton(android.R.string.cancel, null).show()
