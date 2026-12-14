@@ -72,9 +72,10 @@ object NumberListPicker {
             return if (match != null) "${match.name}  ($number)" else number
         }
 
-        fun refreshChosen() {
+        fun refreshChosen(focusAfterRemoval: Int? = null) {
             chosenList.removeAllViews()
             listHeader.visibility = if (chosen.isEmpty()) View.GONE else View.VISIBLE
+            val removeTargets = ArrayList<View>(chosen.size)
             for (num in chosen) {
                 val row = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -88,15 +89,27 @@ object NumberListPicker {
                         0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
                     )
                 })
-                row.addView(TextView(activity).apply {
+                val remove = TextView(activity).apply {
                     text = "\u2715"  // ✕ remove
                     textSize = 16f
                     setPadding(dp(14), dp(4), dp(14), dp(4))
                     isFocusable = true
                     ThemeUtils.applyDialogRowFocus(this)
-                    setOnClickListener { chosen.remove(num); refreshChosen() }
-                })
+                    setOnClickListener {
+                        val removedIndex = chosen.indexOf(num)
+                        if (removedIndex < 0) return@setOnClickListener
+                        val restore = removedIndex.takeIf { hasFocus() }
+                        chosen.removeAt(removedIndex)
+                        refreshChosen(restore)
+                    }
+                }
+                removeTargets.add(remove)
+                row.addView(remove)
                 chosenList.addView(row)
+            }
+            if (focusAfterRemoval != null) {
+                val next = numberRemovalFocusIndex(focusAfterRemoval, removeTargets.size)
+                if (next?.let { removeTargets[it].requestFocus() } != true) input.requestFocus()
             }
         }
 
