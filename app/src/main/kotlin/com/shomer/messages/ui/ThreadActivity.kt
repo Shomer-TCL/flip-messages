@@ -88,6 +88,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private var initialViewportQueued = false
     private var windowRevision = 0L
     private var viewportNavigation = 0L
+    private val boundaryJumpPress = ThreadBoundaryJumpPress()
     private var pendingRestoredViewport: SavedThreadViewport? = null
     private var composeMode = true
     private var replySelection: Pair<Int, Int>? = null
@@ -406,6 +407,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     override fun onPause() {
+        boundaryJumpPress.cancel()
         viewportNavigation++
         holdToRecord.cancel()
         scroller?.cancelPendingFocus()
@@ -1542,6 +1544,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         super.onWindowFocusChanged(hasFocus)
         if (!::binding.isInitialized) return
         if (!hasFocus) {
+            boundaryJumpPress.cancel()
             viewportNavigation++
             scroller?.cancelPendingFocus()
             binding.msgList.removeCallbacks(markReadSoon)
@@ -1569,7 +1572,12 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_2, KeyEvent.KEYCODE_PAGE_UP -> true
             KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_8, KeyEvent.KEYCODE_PAGE_DOWN -> false
             KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_7 -> {
-                if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+                val key = KeypadPressIdentity(event.keyCode, event.deviceId, event.downTime)
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+                    !event.isCanceled && hasWindowFocus()) {
+                    boundaryJumpPress.down(key, viewportNavigation)
+                } else if (event.action == KeyEvent.ACTION_UP &&
+                    boundaryJumpPress.up(key, viewportNavigation, event.isCanceled || !hasWindowFocus())) {
                     if (event.keyCode == KeyEvent.KEYCODE_1) jumpToTop() else jumpToBottom()
                 }
                 return true
@@ -1649,7 +1657,12 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && changesViewportIntent(event.keyCode)) viewportNavigation++
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            if (event.repeatCount == 0) boundaryJumpPress.cancel()
+            val repeatedBoundaryKey = event.repeatCount > 0 &&
+                (event.keyCode == KeyEvent.KEYCODE_1 || event.keyCode == KeyEvent.KEYCODE_7)
+            if (!repeatedBoundaryKey && changesViewportIntent(event.keyCode)) viewportNavigation++
+        }
         if (holdToRecord.dispatch(event)) return true
         if (selecting && event.action == KeyEvent.ACTION_DOWN &&
             event.keyCode == KeyEvent.KEYCODE_BACK
