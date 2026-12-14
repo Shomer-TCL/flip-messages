@@ -82,6 +82,7 @@ object MediaPickerDialog {
         var items: List<Item> = emptyList()
         var videoTab = false
         var generation = 0
+        val activation = MediaPickerActivation()
         var querySignal: android.os.CancellationSignal? = null
 
         // 2 columns (was 3): bigger thumbnails on the 240px-wide screen
@@ -133,6 +134,7 @@ object MediaPickerDialog {
                 val badge = root.getChildAt(2) as TextView
                 val frame = root.getChildAt(3)
                 val it = items[p]
+                root.tag = MediaPickerCell(generation, it.id, it.video)
                 val n = selected.indexOfFirst { s -> s.id == it.id && s.video == it.video }
                 badge.visibility = if (n >= 0) View.VISIBLE else View.GONE
                 // a tick, like the phone's Gallery (the count is in the title
@@ -242,6 +244,7 @@ object MediaPickerDialog {
         }
 
         fun load(video: Boolean) {
+            activation.clear()
             videoTab = video; styleTabs()
             val gen = ++generation
             querySignal?.cancel()
@@ -288,7 +291,30 @@ object MediaPickerDialog {
             }
             return true
         }
+        fun boundCell(view: View?, pos: Int): MediaPickerCell? {
+            val item = items.getOrNull(pos) ?: return null
+            val expected = MediaPickerCell(generation, item.id, item.video)
+            return expected.takeIf { view?.tag == it }
+        }
+        grid.setOnFocusChangeListener { _, focused -> if (!focused) activation.clear() }
         grid.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER ||
+                keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                val pos = grid.selectedItemPosition
+                val view = grid.selectedView
+                val cell = boundCell(view, pos)
+                val edge = MediaPickerKey(keyCode, event.deviceId, event.downTime)
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    activation.begin(edge, cell.takeUnless { event.isCanceled })
+                } else if (event.action == KeyEvent.ACTION_UP) {
+                    if (activation.finish(edge, cell, event.isCanceled) &&
+                        panel.dialog.isShowing && cell != null && view != null) {
+                        grid.performItemClick(view, pos, cell.id)
+                    }
+                }
+                return@setOnKeyListener true
+            }
+            if (event.action == KeyEvent.ACTION_DOWN) activation.clear()
             if (starPound(keyCode, event)) return@setOnKeyListener true
             if (keyCode == KeyEvent.KEYCODE_DPAD_UP && event.action == KeyEvent.ACTION_DOWN &&
                 grid.selectedItemPosition.let { it < 0 || it < grid.numColumns.coerceAtLeast(1) }) {
@@ -309,8 +335,10 @@ object MediaPickerDialog {
         photosTab.setOnKeyListener(tabKeys)
         videosTab.setOnKeyListener(tabKeys)
 
-        grid.setOnItemClickListener { _, _, pos, _ ->
-            val it = items[pos]
+        grid.setOnItemClickListener { _, view, pos, id ->
+            val cell = boundCell(view, pos) ?: return@setOnItemClickListener
+            if (!panel.dialog.isShowing || cell.id != id) return@setOnItemClickListener
+            val it = items.getOrNull(pos) ?: return@setOnItemClickListener
             val i = selected.indexOfFirst { s -> s.id == it.id && s.video == it.video }
             if (i >= 0) selected.removeAt(i)
             else when {
@@ -341,6 +369,7 @@ object MediaPickerDialog {
         d.setOnShowListener { updateDone(); grid.requestFocus() }
         grid.setRecyclerListener { view -> (view as? ViewGroup)?.getChildAt(0)?.let { (it as? ImageView)?.dispose() } }
         d.setOnDismissListener {
+            activation.clear()
             generation++; querySignal?.cancel()
             for (i in 0 until grid.childCount) (grid.getChildAt(i) as? ViewGroup)?.getChildAt(0)?.let { (it as? ImageView)?.dispose() }
         }   // drop late loads
