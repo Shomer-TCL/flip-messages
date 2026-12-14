@@ -4,6 +4,11 @@ import android.content.Context
 import androidx.room.withTransaction
 import com.shomer.messages.R
 import com.shomer.messages.util.Prefs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 /**
  * "Note to self" — a private notes chat that sends NOTHING.
@@ -46,7 +51,8 @@ object NotesChat {
      *  the notes folder and is used as it is. */
     data class NotePart(
         val mime: String, val name: String, val file: java.io.File,
-        val inPlace: Boolean = false, val width: Int = 0, val height: Int = 0
+        val inPlace: Boolean = false, val width: Int = 0, val height: Int = 0,
+        val expectedSize: Long = 0
     )
     data class NoteIn(val msg: MessageEntity, val parts: List<NotePart>)
 
@@ -138,13 +144,15 @@ object NotesChat {
     }
 
     private suspend fun insertNote(
-        context: Context, db: AppDb, convoId: Long, m: MessageEntity, parts: List<NotePart>
+        context: Context, db: AppDb, convoId: Long, m: MessageEntity, parts: List<NotePart>,
+        requireAll: Boolean = false
     ): Long? {
         val files = parts.mapNotNull { p ->
             val f = if (p.inPlace) p.file.takeIf { it.isFile }
                 else adopt(context, db, p.file, p.name, mayMove = true)
             f?.let { p to it }
         }
+        if (requireAll) check(files.size == parts.size)
         if (m.body.isBlank() && files.isEmpty()) return null
         val id = db.messages().insert(m.copy(
             id = 0, convoId = convoId, address = "", isMine = true,
@@ -153,6 +161,7 @@ object NotesChat {
             recipientStatuses = "", deliveryDebug = "", blockedByKeyword = false,
             elementsExtracted = false
         ))
+        if (requireAll) check(id > 0)
         for ((p, f) in files) {
             var w = p.width; var h = p.height
             if (w == 0 && p.mime.startsWith("image/")) try {
@@ -160,8 +169,9 @@ object NotesChat {
                 android.graphics.BitmapFactory.decodeFile(f.path, o)
                 w = o.outWidth.coerceAtLeast(0); h = o.outHeight.coerceAtLeast(0)
             } catch (_: Exception) {}
-            db.parts().insert(PartEntity(messageId = id, mimeType = p.mime, filePath = f.absolutePath,
+            val partId = db.parts().insert(PartEntity(messageId = id, mimeType = p.mime, filePath = f.absolutePath,
                 fileName = p.name, size = f.length(), width = w, height = h))
+            if (requireAll) check(partId > 0)
         }
         return id
     }
@@ -188,16 +198,32 @@ object NotesChat {
         return c to db.messages().allInConvo(c.id).map { m ->
             NoteIn(m, db.parts().byMessage(m.id).map { p ->
                 NotePart(p.mimeType, p.fileName, java.io.File(p.filePath), inPlace = true,
-                    width = p.width, height = p.height)
+                    width = p.width, height = p.height, expectedSize = p.size)
             })
         }
     }
 
-    /** Put notes back after a wipe; skips exact repeats (same time + text). */
-    suspend fun putBack(
+    internal data class RestoreCounts(val added: Int, val rejected: Int)
+
+    private fun header(note: NoteIn) = NoteRestoreIdentity.Header(
+        note.msg.date, note.msg.body, note.msg.deletedAt,
+        note.parts.map { NoteRestoreIdentity.PartHeader(it.name, it.mime) }
+    )
+
+    private fun readableSize(part: NotePart): Long? {
+        if (!part.file.isFile) return null
+        val bytes = part.file.length()
+        return bytes.takeIf {
+            it in 1L..NoteRestoreIdentity.MAX_PART_BYTES &&
+                (part.expectedSize == 0L || part.expectedSize == it)
+        }
+    }
+
+    /** Restore private notes atomically, without treating unverifiable local files as copies. */
+    internal suspend fun putBack(
         context: Context, db: AppDb, convo: ConversationEntity?, notes: List<NoteIn>
-    ) {
-        if (convo == null && notes.isEmpty()) return
+    ): RestoreCounts {
+        if (convo == null && notes.isEmpty()) return RestoreCounts(0, 0)
         val target = ensure(context, db)
         if (convo != null) {
             if (convo.customName.isNotBlank()) db.conversations().setCustomName(target.id, convo.customName)
@@ -206,15 +232,87 @@ object NotesChat {
                 convo.hidden, convo.draft, convo.customTone, convo.vibrateMode, convo.groupMode
             )
         }
-        fun key(m: MessageEntity, names: List<String>) = "${m.date}|${m.body}|${names.sorted().joinToString(",")}"
-        val have = HashSet<String>()
+        if (notes.isEmpty()) return RestoreCounts(0, 0)
+        val restoreContext = currentCoroutineContext()
+        val checkActive = { restoreContext.ensureActive() }
+        val wanted = notes.mapTo(HashSet(), ::header)
+        val datesAndText = wanted.mapTo(HashSet()) { Triple(it.date, it.text, it.deletedAt) }
+        val stock = NoteRestoreIdentity.Stock()
+        val privateNotes = notesDir(context).canonicalFile
+        var localBudget = NoteRestoreIdentity.MAX_LOCAL_SCAN_BYTES
         for (m in db.messages().allInConvo(target.id)) {
-            have.add(key(m, db.parts().byMessage(m.id).map { it.fileName }))
+            checkActive()
+            if (Triple(m.date, m.body, m.deletedAt) !in datesAndText) continue
+            val parts = db.parts().byMessage(m.id).sortedBy { it.id }.map { p ->
+                NotePart(p.mimeType, p.fileName, java.io.File(p.filePath), expectedSize = p.size)
+            }
+            val localHeader = header(NoteIn(m, parts))
+            if (localHeader !in wanted) continue
+            val fingerprints = try {
+                parts.map { part ->
+                    val bytes = readableSize(part)
+                    if (bytes == null || bytes > localBudget ||
+                        part.file.canonicalFile.parentFile != privateNotes) null
+                    else {
+                        localBudget -= bytes
+                        part.file.inputStream().use {
+                            NoteRestoreIdentity.digest(it, bytes, checkActive = checkActive)
+                        }
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+              catch (_: Exception) { continue }
+            if (fingerprints.none { it == null }) {
+                stock.add(NoteRestoreIdentity.Identity(localHeader, fingerprints.filterNotNull()))
+            }
         }
-        for (n in notes) {
-            // an exact repeat (same time, text and attachment names) once
-            if (!have.add(key(n.msg, n.parts.map { it.name }))) continue
-            try { insertNote(context, db, target.id, n.msg, n.parts) } catch (_: Exception) {}
+
+        var added = 0
+        var rejected = 0
+        for (note in notes) {
+            checkActive()
+            val copies = ArrayList<NotePart>(note.parts.size)
+            var committed = false
+            try {
+                val fingerprints = note.parts.map { part ->
+                    val bytes = checkNotNull(readableSize(part))
+                    part.file.inputStream().use {
+                        checkNotNull(NoteRestoreIdentity.digest(it, bytes, checkActive = checkActive))
+                    }
+                }
+                if (stock.take(NoteRestoreIdentity.Identity(header(note), fingerprints))) continue
+                for ((index, part) in note.parts.withIndex()) {
+                    val suffix = part.name.substringAfterLast('.', "").takeIf {
+                        it.matches(Regex("[A-Za-z0-9]{1,10}"))
+                    }?.let { ".$it" } ?: ".part"
+                    val dst = java.io.File.createTempFile("note-", suffix, privateNotes)
+                    copies.add(part.copy(file = dst, inPlace = true))
+                    val expected = fingerprints[index]
+                    val copied = part.file.inputStream().use { input ->
+                        dst.outputStream().use { output ->
+                            NoteRestoreIdentity.digest(input, expected.bytes, output, checkActive)
+                        }
+                    }
+                    check(expected == copied)
+                }
+                checkActive()
+                // Do not run inside a caller's Room transaction. Keep each
+                // note and all its parts atomic, and leave no rejected files.
+                withContext(NonCancellable) {
+                    db.withTransaction {
+                        checkNotNull(insertNote(context, db, target.id, note.msg, copies, requireAll = true))
+                    }
+                    committed = true
+                }
+                added++
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                rejected++
+            } finally {
+                if (!committed) copies.forEach { runCatching { it.file.delete() } }
+            }
         }
+        return RestoreCounts(added, rejected)
     }
 }

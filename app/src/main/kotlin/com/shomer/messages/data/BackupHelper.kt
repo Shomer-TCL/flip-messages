@@ -1211,10 +1211,9 @@ object BackupHelper {
                 reportWriting(done, total)
                 val e = m.entity
                 if (m.oldConvoId in notesOldIds) {
-                    // its attachment files were unpacked into tempDir; they are
-                    // moved (not copied) into parts/notes/ in Phase 3
+                    // Phase 3 verifies staged files before adopting private copies.
                     notesFromBackup.add(NotesChat.NoteIn(e, partsByMsg[m.oldId].orEmpty().map { p ->
-                        NotesChat.NotePart(p.mime, p.name, File(stage, File(p.storedName).name))
+                        NotesChat.NotePart(p.mime, p.name, File(stage, File(p.storedName).name), expectedSize = p.size)
                     }))
                     continue
                 }
@@ -1374,6 +1373,17 @@ object BackupHelper {
             applyRestoreFlags(repo, context, flagged)
             val privacyChanged = linkedSetOf<Long>()
             val pendingDrafts = ArrayList<Pair<Long, DraftBackup.Snapshot>>()
+            // Notes use their own per-note transaction; a rejected part must
+            // not leave a partial note or roll back unrelated archive writes.
+            val backupNotesConvo = convos.firstOrNull { NotesChat.isNotes(it.entity) }?.entity
+            val phoneNotes = repo.db.conversations().byKey(NotesChat.KEY)
+            val noteRestore = NotesChat.putBack(
+                context, repo.db, phoneNotes ?: backupNotesConvo?.copy(draft = ""), notesFromBackup
+            )
+            notRestored += noteRestore.rejected
+            val targetNotes = repo.db.conversations().byKey(NotesChat.KEY)
+            targetNotes?.let { repo.refreshConversation(it.id) }
+
             repo.db.withTransaction {
             for (m in scheduledLater) {
                 val addrs = m.entity.address.split("|").filter { it.isNotBlank() }
@@ -1391,14 +1401,9 @@ object BackupHelper {
                     continue
                 }
                 if (m.entity.status == MsgStatus.SCHEDULED || m.entity.scheduledAt != null) pausedSchedules++
-                repo.refreshConversation(convo.id)
+                // Retention takes the notification lock before its own Room write.
+                repo.refreshConversation(convo.id, allowTrim = false)
             }
-            // Existing local notes were never deleted; merge only archived ones.
-            val backupNotesConvo = convos.firstOrNull { NotesChat.isNotes(it.entity) }?.entity
-            val phoneNotes = repo.db.conversations().byKey(NotesChat.KEY)
-            NotesChat.putBack(context, repo.db, phoneNotes ?: backupNotesConvo?.copy(draft = ""), notesFromBackup)
-            val targetNotes = repo.db.conversations().byKey(NotesChat.KEY)
-            targetNotes?.let { repo.refreshConversation(it.id) }
             for (c in convos) {
                 if (NotesChat.isNotes(c.entity)) {
                     if (c.draft.hasContent) {
@@ -1506,7 +1511,7 @@ object BackupHelper {
             }
             progress.report(100, null)
             val summary = context.getString(com.shomer.messages.R.string.restore_summary,
-                insertedSms + insertedMms, notRestored, pausedSchedules)
+                insertedSms + insertedMms + noteRestore.added, notRestored, pausedSchedules)
             val draftSummary = if (draftsRestored + existingDraftsKept + draftsNotRestored > 0) {
                 "\n" + context.getString(com.shomer.messages.R.string.restore_drafts_summary,
                     draftsRestored, existingDraftsKept, draftsNotRestored)

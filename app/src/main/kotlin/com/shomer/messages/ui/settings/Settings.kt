@@ -313,16 +313,16 @@ class SettingsActivity : BaseActivity() {
                         val ctx = requireContext()
                         val bt = com.shomer.messages.util.BackgroundTasks
                         if (bt.running) { attachTaskDialog(); return@setPositiveButton }
-                        if (!bt.start(ctx, R.string.reimporting,
-                                R.string.reimport_done, R.string.reimport_failed)) return@setPositiveButton
+                        val task = bt.start(ctx, R.string.reimporting,
+                            R.string.reimport_done, R.string.reimport_failed) ?: return@setPositiveButton
                         attachTaskDialog()
                         bt.scope.launch {
                             try {
                                 com.shomer.messages.data.Repo.get(ctx.applicationContext)
-                                    .repairChats { pct -> bt.report(pct.coerceIn(0, 100), null) }
-                                bt.finish(true)
+                                    .repairChats { pct -> task.report(pct.coerceIn(0, 100), null) }
+                                task.finish(true)
                             } catch (_: Exception) {
-                                bt.finish(false)
+                                task.finish(false)
                             }
                         }
                     }
@@ -525,7 +525,7 @@ class SettingsActivity : BaseActivity() {
             }
             find("import_phone") {
                 val ok = com.shomer.messages.util.PhoneImport.startManual(requireContext())
-                if (ok || com.shomer.messages.util.BackgroundTasks.titleRes == R.string.import_title) {
+                if (ok || com.shomer.messages.util.BackgroundTasks.current?.titleRes == R.string.import_title) {
                     com.shomer.messages.ui.TaskDialogs.attach(requireActivity())
                 } else com.shomer.messages.ui.DsmsToast.makeText(
                     requireContext(), R.string.import_busy, Toast.LENGTH_LONG).show()
@@ -1016,15 +1016,15 @@ class SettingsActivity : BaseActivity() {
             val ctx = requireContext()
             val bt = com.shomer.messages.util.BackgroundTasks
             if (bt.running) { attachTaskDialog(); return }
-            if (!bt.start(ctx, R.string.backing_up, R.string.backup_done, R.string.backup_failed)) return
-            bt.cancellable = true
+            val task = bt.start(ctx, R.string.backing_up, R.string.backup_done, R.string.backup_failed,
+                cancellable = true) ?: return
             attachTaskDialog()
             bt.scope.launch {
                 val out = try {
                     com.shomer.messages.data.BackupHelper
                         .exportToDownloads(ctx.applicationContext, content) { p, d ->
-                            if (bt.cancelRequested) throw com.shomer.messages.data.BackupHelper.Cancelled()
-                            bt.report(p, d)
+                            if (task.cancelRequested) throw com.shomer.messages.data.BackupHelper.Cancelled()
+                            task.report(p, d)
                         }
                 } catch (e: com.shomer.messages.data.BackupHelper.Cancelled) {
                     com.shomer.messages.data.BackupHelper.Outcome(true,
@@ -1034,7 +1034,7 @@ class SettingsActivity : BaseActivity() {
                         com.shomer.messages.data.BackupHelper
                             .reasonFor(ctx.applicationContext, e, reading = false))
                 }
-                bt.finish(out.ok, out.message, cancelled = out.cancelled)
+                task.finish(out.ok, out.message, cancelled = out.cancelled)
             }
         }
 
@@ -1181,19 +1181,20 @@ class SettingsActivity : BaseActivity() {
             val ctx = requireContext()
             val bt = com.shomer.messages.util.BackgroundTasks
             if (bt.running) { attachTaskDialog(); return }
-            if (!bt.start(ctx, R.string.restoring, R.string.restore_done, R.string.restore_failed)) return
-            bt.cancellable = true
+            val task = bt.start(ctx, R.string.restoring, R.string.restore_done, R.string.restore_failed,
+                cancellable = true) ?: return
             attachTaskDialog()
             bt.scope.launch {
                 val out = try {
-                    BackupHelper.restore(ctx.applicationContext, uri, BackupHelper.Progress(bt::report),
-                        cancelled = { bt.cancelRequested }, stopNotAllowed = { bt.cancellable = false })
+                    BackupHelper.restore(ctx.applicationContext, uri, BackupHelper.Progress(task::report),
+                        cancelled = { task.cancelRequested }, stopNotAllowed = task::disallowCancel)
                 } catch (e: kotlinx.coroutines.CancellationException) {
+                    task.finish(false)
                     throw e
                 } catch (e: Exception) {
                     BackupHelper.Outcome(false, BackupHelper.reasonFor(ctx.applicationContext, e, reading = true))
                 }
-                bt.finish(out.ok, out.message, out.settingsApplied, out.cancelled)
+                task.finish(out.ok, out.message, out.settingsApplied, out.cancelled)
             }
         }
 
@@ -1387,7 +1388,8 @@ class KeywordsActivity : SimpleListActivity() {
 class RecycleBinActivity : SimpleListActivity() {
 
     private var items: List<BinRow> = emptyList()
-    private val adapter = RowAdapter { pos -> rowOptions(items[pos]) }
+    private var loadJob: kotlinx.coroutines.Job? = null
+    private val adapter = BinAdapter(::rowOptions)
 
     override fun titleRes(): Int = R.string.bin_title
 
@@ -1396,47 +1398,128 @@ class RecycleBinActivity : SimpleListActivity() {
         binding.list.adapter = adapter
         binding.btnAction.visibility = View.VISIBLE
         binding.btnAction.setText(R.string.empty_bin)
+        binding.btnAction.isEnabled = false
         binding.btnAction.setOnClickListener { emptyBin() }
     }
 
     override fun load() {
-        lifecycleScope.launch {
-            items = repo.db.messages().binList()
-            adapter.submit(items.map {
-                val label = if (it.body.isNotBlank()) it.body.take(80)
-                else getString(if (it.isMms) R.string.snippet_attachment else R.string.app_name)
-                label to getString(
-                    R.string.deleted_on, Formatters.listStamp(it.deletedAt)
-                )
+        loadJob?.cancel()
+        loadJob = lifecycleScope.launch {
+            val latest = repo.db.messages().binList()
+            ensureActive()
+            items = latest
+            adapter.submitList(latest.map {
+                BinItem(it, labelFor(it), getString(R.string.deleted_on, Formatters.listStamp(it.deletedAt)))
             })
-            setEmpty(items.isEmpty())
+            binding.btnAction.isEnabled = latest.isNotEmpty()
+            setEmpty(latest.isEmpty())
         }
     }
 
-    private fun rowOptions(row: BinRow) {
+    private fun labelFor(row: BinRow): String = if (row.body.isNotBlank()) row.body.take(80)
+        else listOfNotNull(
+            getString(if (row.isMms) R.string.snippet_attachment else R.string.app_name),
+            row.address.takeIf { it.isNotBlank() }
+        ).joinToString(" · ")
+
+    private fun rowOptions(bound: BinItem) {
+        // A focused view can receive CENTER before RecyclerView rebinds it. Never
+        // resolve that event by the old position or silently pick another row.
+        if (bound.row !in items) return
+        lifecycleScope.launch {
+            val current = repo.db.messages().byId(bound.row.id)
+            if (current?.deletedAt != bound.row.deletedAt) {
+                load()
+                return@launch
+            }
+            if (bound.row in items &&
+                lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) &&
+                hasWindowFocus()
+            ) showRowOptions(bound)
+        }
+    }
+
+    private fun showRowOptions(bound: BinItem) {
         val options = arrayOf(getString(R.string.restore), getString(R.string.delete_forever))
         DsmsAlertBuilder(this)
+            .setTitle(bound.label)
             .setItems(options) { _, which ->
-                lifecycleScope.launch {
-                    if (which == 0) repo.restoreMessage(row.id) else repo.hardDeleteMessage(row.id)
-                    load()
+                if (bound.row !in items) return@setItems
+                when (which) {
+                    0 -> lifecycleScope.launch {
+                        repo.restoreMessage(bound.row.id, expectedDeletedAt = bound.row.deletedAt)
+                        load()
+                    }
+                    1 -> confirmDelete(bound)
                 }
             }
+            .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
-    private fun emptyBin() {
-        if (items.isEmpty()) return
+    private fun confirmDelete(bound: BinItem) {
         DsmsAlertBuilder(this)
-            .setMessage(getString(R.string.empty_bin_confirm, items.size))
-            .setPositiveButton(R.string.empty_bin) { _, _ ->
+            .setTitle(R.string.delete_forever)
+            .setMessage(getString(R.string.bin_delete_exact_confirm, bound.label, bound.subtitle))
+            .setPositiveButton(R.string.delete_forever) { _, _ ->
                 lifecycleScope.launch {
-                    items.forEach { repo.hardDeleteMessage(it.id) }
+                    repo.hardDeleteMessage(bound.row.id, expectedDeletedAt = bound.row.deletedAt)
                     load()
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+    }
+
+    private fun emptyBin() {
+        val confirmedRows = items.toList()
+        if (confirmedRows.isEmpty()) return
+        DsmsAlertBuilder(this)
+            .setMessage(getString(R.string.empty_bin_confirm, confirmedRows.size))
+            .setPositiveButton(R.string.empty_bin) { _, _ ->
+                lifecycleScope.launch {
+                    confirmedRows.forEach {
+                        repo.hardDeleteMessage(it.id, expectedDeletedAt = it.deletedAt)
+                    }
+                    load()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private data class BinItem(val row: BinRow, val label: String, val subtitle: String)
+
+    private class BinAdapter(private val onClick: (BinItem) -> Unit) :
+        androidx.recyclerview.widget.ListAdapter<BinItem, RowAdapter.VH>(
+            object : androidx.recyclerview.widget.DiffUtil.ItemCallback<BinItem>() {
+                override fun areItemsTheSame(old: BinItem, new: BinItem) = old.row.id == new.row.id
+                override fun areContentsTheSame(old: BinItem, new: BinItem) = old == new
+            }
+        ) {
+        init { setHasStableIds(true) }
+
+        override fun getItemId(position: Int) = getItem(position).row.id
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RowAdapter.VH {
+            val b = ItemSuggestionBinding.inflate(LayoutInflater.from(parent.context), parent, false)
+            b.root.isFocusable = true
+            b.root.background = ThemeUtils.focusFill(parent.context)
+            b.root.foreground = ThemeUtils.focusStroke(parent.context)
+            return RowAdapter.VH(b)
+        }
+
+        override fun onBindViewHolder(holder: RowAdapter.VH, position: Int) {
+            val bound = getItem(position)
+            holder.b.suggestionName.text = bound.label
+            holder.b.suggestionNumber.text = bound.subtitle
+            holder.itemView.setOnClickListener { onClick(bound) }
+        }
+
+        override fun onViewRecycled(holder: RowAdapter.VH) {
+            holder.itemView.setOnClickListener(null)
+            super.onViewRecycled(holder)
+        }
     }
 }
 

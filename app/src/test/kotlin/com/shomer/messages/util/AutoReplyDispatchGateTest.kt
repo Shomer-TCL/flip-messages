@@ -46,7 +46,7 @@ class AutoReplyDispatchGateTest {
     @Test fun sourceDestinationAndManualReplyChecksRunInTheOutboxTransaction() {
         val repo = source("kotlin/com/shomer/messages/data/Repo.kt")
         val dao = source("kotlin/com/shomer/messages/data/Db.kt")
-        val admission = repo.substringAfter("evidence = evidence, autoReplyAdmission = {")
+        val admission = repo.substringAfter("autoReplyAdmission = {")
             .substringBefore("})")
         assertTrue(admission.contains("sameAutoReplySource(msg, latest)"))
         assertTrue(admission.contains("db.messages().newest(source.id)?.id == latest.id"))
@@ -58,7 +58,7 @@ class AutoReplyDispatchGateTest {
         assertTrue(dao.contains("convoId IN (:sourceConvoId, :destinationConvoId)"))
         assertTrue(dao.contains("date = :sourceDate OR telephonyId IS NULL"))
         val queue = repo.substringAfter("private suspend fun queueText(").substringBefore("private suspend fun queueAttachment(")
-        val transaction = queue.substringAfter("else db.withTransaction {").substringBefore("} ?: return null")
+        val transaction = queue.substringAfter("else db.withTransaction {").substringBefore("catch (_: StaleAutoReply)")
         assertTrue(transaction.indexOf("if (!autoReplyAdmission())") in 0 until transaction.indexOf("insertOutbox()"))
         assertTrue(queue.indexOf("evidence?.acceptedId = id") > queue.indexOf("} ?: return null"))
     }

@@ -42,6 +42,14 @@ object MsgStatus {
         status == SCHEDULED || status == SCHEDULE_MISSED || status == SCHEDULE_ALARM_FAILED
 }
 
+// Bin entries are history, not authority to resume an old send. Apply this
+// both when trashing and when restoring rows left by an older app version.
+private const val REVOKE_BIN_SEND = "status = CASE WHEN isMine = 0 THEN status " +
+    "WHEN status IN (6, 13, 14) THEN 5 WHEN status = 8 THEN 12 " +
+    "WHEN status IN (1, 9) THEN CASE WHEN dispatchToken = '' THEN 12 ELSE 11 END " +
+    "ELSE status END, scheduledAt = CASE WHEN isMine = 1 AND status IN (6, 13, 14) " +
+    "THEN NULL ELSE scheduledAt END"
+
 // Canonical eligibility for opening a message or one of its attachments in a conversation.
 private const val VISIBLE_THREAD_MESSAGE = "deletedAt IS NULL AND blockedByKeyword = 0"
 private const val VISIBLE_PARTS = "SELECT p.* FROM parts p JOIN messages m ON p.messageId = m.id " +
@@ -541,13 +549,11 @@ interface MessageDao {
     suspend fun setRecipientStatuses(id: Long, v: String)
 
     // Delete = move to recycle bin. Lock status is cleared on delete (per app policy).
-    @Query("UPDATE messages SET deletedAt = :now, locked = 0 WHERE id = :id")
-    suspend fun softDelete(id: Long, now: Long)
+    @Query("UPDATE messages SET deletedAt = :now, locked = 0, " + REVOKE_BIN_SEND +
+        " WHERE id = :id AND deletedAt IS NULL")
+    suspend fun softDelete(id: Long, now: Long): Int
 
-    @Query("UPDATE messages SET deletedAt = :now, locked = 0 WHERE convoId = :convoId AND deletedAt IS NULL AND (:includeLocked = 1 OR locked = 0)")
-    suspend fun softDeleteThread(convoId: Long, now: Long, includeLocked: Int)
-
-    // the rows softDeleteThread will hit — read first so their telephony
+    // The visible rows a thread deletion can hit — read first so their telephony
     // backing rows can be purged too (stops re-import resurrection)
     @Query("SELECT * FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND (:includeLocked = 1 OR locked = 0)")
     suspend fun threadMessagesForDelete(convoId: Long, includeLocked: Int): List<MessageEntity>
@@ -601,8 +607,9 @@ interface MessageDao {
     @Query("SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND locked = 1")
     suspend fun lockedCount(convoId: Long): Int
 
-    @Query("UPDATE messages SET deletedAt = NULL WHERE id = :id")
-    suspend fun restore(id: Long)
+    @Query("UPDATE messages SET deletedAt = NULL, " + REVOKE_BIN_SEND +
+        " WHERE id = :id AND deletedAt = :deletedAt")
+    suspend fun restore(id: Long, deletedAt: Long): Int
 
     @Query("DELETE FROM messages WHERE id = :id")
     suspend fun hardDelete(id: Long)

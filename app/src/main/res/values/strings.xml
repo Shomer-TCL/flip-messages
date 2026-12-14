@@ -273,6 +273,7 @@
     <string name="delete_forever">Delete forever</string>
     <string name="empty_bin">Empty bin</string>
     <string name="empty_bin_confirm">Permanently delete %1$d messages?</string>
+    <string name="bin_delete_exact_confirm">Permanently delete “%1$s”?\n%2$s</string>
 
     <!-- hidden -->
     <string name="hidden_title">Hidden conversations</string>

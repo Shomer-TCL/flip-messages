@@ -1,6 +1,8 @@
 package com.shomer.messages.ui
 
 import android.app.Activity
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -18,7 +20,7 @@ object TaskDialogs {
 
     fun attach(activity: Activity) {
         val bt = BackgroundTasks
-        if (!bt.running) return
+        val run = bt.current ?: return
 
         val bar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal)
             .apply {
@@ -74,11 +76,11 @@ object TaskDialogs {
         // Cancel: the task stops at its next safe point (backup: the partial
         // file is deleted; restore: what was written is kept)
         val cancelButton = row(activity.getString(
-            if (bt.cancelRequested) R.string.task_stopping else R.string.task_cancel)).apply {
+            if (run.cancelRequested) R.string.task_stopping else R.string.task_cancel)).apply {
             setTextColor(ThemeUtils.accentColor(activity))
             setOnClickListener {
-                if (bt.cancelRequested) return@setOnClickListener
-                if (bt.cancel()) {
+                if (run.cancelRequested) return@setOnClickListener
+                if (run.cancel()) {
                     text = activity.getString(R.string.task_stopping)
                     bgButton.requestFocus()
                 } else {
@@ -100,13 +102,13 @@ object TaskDialogs {
             addView(bgButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = pad / 2 })
             // import / re-import can't stop safely: no Cancel row there
-            if (bt.cancellable || bt.cancelRequested) addView(cancelButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+            if (run.cancellable || run.cancelRequested) addView(cancelButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT))
         }
         dialog = DsmsAlertBuilder(activity)
             // centered title with the accent underline (Dialogs.title)
             .setCustomTitle(Dialogs.title(activity,
-                if (bt.titleRes != 0) activity.getString(bt.titleRes) else ""))
+                if (run.titleRes != 0) activity.getString(run.titleRes) else ""))
             .setView(box)
             .setCancelable(false)
             .create()
@@ -116,19 +118,13 @@ object TaskDialogs {
         // the counter text changes
         val shown = dialog!!
         Dialogs.narrowToLabels(shown, arrayOf(
-            if (bt.titleRes != 0) activity.getString(bt.titleRes) else "",
+            if (run.titleRes != 0) activity.getString(run.titleRes) else "",
             activity.getString(R.string.run_in_background),
             activity.getString(R.string.task_cancel)))
         shown.window?.setGravity(android.view.Gravity.CENTER)
-        shown.show()
-        bgButton.requestFocus()
-        dialog.setOnDismissListener {
-            // whatever dismissed us (background button, done handler, activity
-            // teardown): stop listening; the task itself keeps running
-            bt.attach(null, null)
-        }
-        bt.attach(
-            update = { p, d ->
+        val listener = bt.attach(run,
+            update = { progress ->
+                val (p, d) = progress
                 if (p < 0) {
                     bar.isIndeterminate = true
                 } else {
@@ -138,18 +134,22 @@ object TaskDialogs {
                 // newlines would defeat the single line: flatten them
                 if (d != null) detail.text = d.replace('\n', ' ').ifEmpty { " " }
             },
-            done = { ok ->
+            done = { result, superseded ->
                 runCatching { dialog?.dismiss() }
-                val msg = bt.resultMessage
-                if (bt.wasCancelled) {
+                if (superseded || activity.isFinishing || activity.isDestroyed) {
+                    bt.feedback(activity.applicationContext, result)
+                    return@attach
+                }
+                val msg = result.message
+                if (result.cancelled) {
                     // Cancel: a short toast, no pop-up to dismiss
                     com.shomer.messages.ui.DsmsToast.makeText(activity.applicationContext,
                         msg ?: activity.getString(R.string.backup_cancelled), Toast.LENGTH_LONG).show()
                     return@attach
                 }
-                val rebuild = bt.settingsApplied
-                val res = if (ok) bt.toastOk else bt.toastFail
-                if ((msg != null || rebuild || !ok) && !activity.isFinishing) {
+                val rebuild = result.settingsApplied
+                val res = result.feedbackRes
+                if (msg != null || rebuild || !result.ok) {
                     // a popup the user dismisses with OK: the message may name a
                     // file path or a reason, too long for a toast on a 240px screen
                     val text = msg ?: if (res != 0) activity.getString(res) else ""
@@ -169,7 +169,28 @@ object TaskDialogs {
                 } else if (res != 0) {
                     com.shomer.messages.ui.DsmsToast.makeText(activity.applicationContext, res, Toast.LENGTH_LONG).show()
                 }
+            },
+            replaced = { runCatching { shown.dismiss() } },
+        ) ?: return
+        val lifecycle = (activity as? LifecycleOwner)?.lifecycle
+        val observer = object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                bt.detach(run, listener)
+                runCatching { shown.dismiss() }
             }
-        )
+        }
+        shown.setOnDismissListener {
+            lifecycle?.removeObserver(observer)
+            bt.detach(run, listener)
+        }
+        try {
+            shown.show()
+            lifecycle?.addObserver(observer)
+            bgButton.requestFocus()
+        } catch (e: RuntimeException) {
+            lifecycle?.removeObserver(observer)
+            bt.detach(run, listener)
+            runCatching { shown.dismiss() }
+        }
     }
 }

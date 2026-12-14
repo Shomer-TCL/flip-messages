@@ -68,28 +68,26 @@ object PhoneImport {
             // the last automatic run found nothing to add in this same store: don't loop
             if (!pending && sp.getString(KEY_LAST_FP, null) == fp &&
                 sp.getInt(KEY_LAST_ADDED, -1) == 0) return@launch
-            if (begin(app, manual = false)) run(app, manual = false, fp = fp)
+            val task = begin(app, manual = false) ?: return@launch
+            run(app, manual = false, fp = fp, task = task)
         }
     }
 
     /** Settings > Import from phone. False if another long task is running. */
     fun startManual(ctx: Context): Boolean {
         val app = ctx.applicationContext
-        if (!begin(app, manual = true)) return false
-        BackgroundTasks.scope.launch { run(app, manual = true, fp = null) }
+        val task = begin(app, manual = true) ?: return false
+        BackgroundTasks.scope.launch { run(app, manual = true, fp = null, task = task) }
         return true
     }
 
-    private fun begin(app: Context, manual: Boolean): Boolean {
-        val bt = BackgroundTasks
-        if (!bt.start(app, R.string.import_title,
-                if (manual) R.string.import_finished else 0, if (manual) R.string.import_failed else 0)) return false
-        bt.cancellable = manual
-        return true
-    }
+    private fun begin(app: Context, manual: Boolean) =
+        BackgroundTasks.start(app, R.string.import_title,
+            if (manual) R.string.import_finished else 0, if (manual) R.string.import_failed else 0,
+            cancellable = manual)
 
-    private suspend fun run(app: Context, manual: Boolean, fp: String?) {
-        val bt = BackgroundTasks
+    private suspend fun run(app: Context, manual: Boolean, fp: String?,
+                            task: BackgroundTaskState<Context>.Run) {
         var status: PhoneImportResult? = null
         var cancelled = false
         var added = 0
@@ -99,17 +97,17 @@ object PhoneImport {
             val before = repo.db.messages().count()
             show(app, -1, null)
             var last = 0L
-            val result = repo.importFromTelephony(onProgress = { }, cancelled = { bt.cancelRequested }) { phase, n, m ->
+            val result = repo.importFromTelephony(onProgress = { }, cancelled = { task.cancelRequested }) { phase, n, m ->
                 val now = android.os.SystemClock.elapsedRealtime()
                 if (now - last < 700 && n < m) return@importFromTelephony
                 last = now
                 val pct = if (phase == 1 && m > 0) (n * 100L / m).toInt().coerceIn(0, 100) else -1
-                bt.report(pct, null)
+                task.report(pct, null)
                 show(app, pct, if (phase == 1) app.getString(R.string.import_n_of_m, n, m) else null)
             }
             added = (repo.db.messages().count() - before).coerceAtLeast(0)
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            if (bt.cancelRequested) throw CancellationException("Phone import cancelled")
+            if (task.cancelRequested) throw CancellationException("Phone import cancelled")
             // No suspensions after recording successful completion.
             status = result
             if (result.complete) {
@@ -138,7 +136,7 @@ object PhoneImport {
                 )
             }
             done(app, ok, text)
-            bt.finish(ok, message = text.takeIf { manual }, cancelled = cancelled)
+            task.finish(ok, message = text.takeIf { manual }, cancelled = cancelled)
             ChangeBus.ping()
         }
     }

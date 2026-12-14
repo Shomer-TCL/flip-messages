@@ -263,22 +263,25 @@ class Repo private constructor(private val context: Context) {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 if (!prefs.autoDeleteOld || prefs.autoDeleteKeep != keep || restoreInterlock.restoring) break
                 val deleted = restoreInterlock.retain(false) {
-                    attachmentStorageMutex.withLock {
-                        val parts = db.withTransaction {
-                            if (!prefs.autoDeleteOld || prefs.autoDeleteKeep != keep) return@withTransaction null
-                            val current = messages.retentionVictim(candidate.id) ?: return@withTransaction null
-                            if (current.convoId != convoId || current.date != candidate.date ||
-                                !messages.stillBeyondRetention(convoId, maxId, current.date, current.id, keep - 1)
-                            ) return@withTransaction null
-                            val owned = db.parts().byMessage(current.id)
-                            if (!deleteFromTelephony(current)) return@withTransaction null
-                            db.parts().deleteByMessage(current.id)
-                            db.elements().deleteByMessage(current.id)
-                            messages.hardDelete(current.id)
-                            owned
-                        } ?: return@withLock false
-                        discardUnreferencedRetentionParts(parts, prefs)
-                        true
+                    com.shomer.messages.notify.NotificationHelper.deleteMessageContent(context) { withdraw ->
+                        attachmentStorageMutex.withLock {
+                            val removed = db.withTransaction {
+                                if (!prefs.autoDeleteOld || prefs.autoDeleteKeep != keep) return@withTransaction null
+                                val current = messages.retentionVictim(candidate.id) ?: return@withTransaction null
+                                if (current.convoId != convoId || current.date != candidate.date ||
+                                    !messages.stillBeyondRetention(convoId, maxId, current.date, current.id, keep - 1)
+                                ) return@withTransaction null
+                                val owned = db.parts().byMessage(current.id)
+                                if (!deleteFromTelephony(current)) return@withTransaction null
+                                db.parts().deleteByMessage(current.id)
+                                db.elements().deleteByMessage(current.id)
+                                messages.hardDelete(current.id)
+                                current to owned
+                            } ?: return@withLock false
+                            withdraw(removed.first)
+                            discardUnreferencedRetentionParts(removed.second, prefs)
+                            true
+                        }
                     }
                 }
                 changed = changed || deleted
@@ -514,6 +517,7 @@ class Repo private constructor(private val context: Context) {
 
     /** Re-evaluate current preferences, stored source and originating line at actual send time. */
     fun maybeAutoReply(convo: ConversationEntity, msg: MessageEntity) {
+        val receivedAt = android.os.SystemClock.elapsedRealtime()
         scope.launch {
             try {
                 val prefs = Prefs.get(context)
@@ -521,9 +525,12 @@ class Repo private constructor(private val context: Context) {
                     AutoReply.senderForReply(prefs, convo, msg) == null ||
                     !Sender.canUseSubscription(context, msg.subId)
                 ) return@launch
-                val delayMs = prefs.arDelaySeconds.coerceIn(0, 120) * 1000L
+                val delayMs = (prefs.arDelaySeconds.toLong() * 1000L)
+                    .coerceIn(0, AutoReplyFreshness.MAX_CONFIGURED_DELAY_MS)
+                fun isFresh() = AutoReplyFreshness.canAccept(receivedAt, android.os.SystemClock.elapsedRealtime(), delayMs)
                 if (delayMs > 0) kotlinx.coroutines.delay(delayMs)
                 autoReplyMutex.withLock {
+                    if (!isFresh()) return@withLock
                     val live = db.messages().byId(msg.id) ?: return@withLock
                     val current = db.conversations().byId(convo.id) ?: return@withLock
                     if (!sameAutoReplySource(msg, live) || live.convoId != current.id || live.deletedAt != null ||
@@ -549,7 +556,7 @@ class Repo private constructor(private val context: Context) {
                     )
                     queueText(destination.id, action.text, null, requiredLine = live.subId,
                         exactRecipient = sender, explainBlocked = false, forwardTarget = destination,
-                        evidence = evidence, autoReplyAdmission = {
+                        evidence = evidence, autoReplyFresh = ::isFresh, autoReplyAdmission = {
                             val latest = db.messages().byId(live.id)
                             val source = db.conversations().byId(current.id)
                             val target = db.conversations().byId(destination.id)
@@ -1536,11 +1543,13 @@ class Repo private constructor(private val context: Context) {
     suspend fun sendText(convoId: Long, text: String, groupModeOverride: Int? = null): Long? =
         withContext(Dispatchers.IO) { queueText(convoId, text, groupModeOverride) }
 
+    private class StaleAutoReply : RuntimeException()
+
     private suspend fun queueText(
         convoId: Long, text: String, groupModeOverride: Int?,
         requiredLine: Int? = null, exactRecipient: String? = null, explainBlocked: Boolean = true,
         forwardTarget: ConversationEntity? = null, evidence: ForwardWriteEvidence? = null,
-        autoReplyAdmission: (suspend () -> Boolean)? = null
+        autoReplyFresh: (() -> Boolean)? = null, autoReplyAdmission: (suspend () -> Boolean)? = null
     ): Long? {
         outgoingRecovery.await()
         val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return null
@@ -1571,12 +1580,22 @@ class Repo private constructor(private val context: Context) {
             dispatchMode = convo.groupMode, recipientStatuses = initialStatuses
         )
         suspend fun insertOutbox(): Long {
+            if (autoReplyFresh?.invoke() == false) throw StaleAutoReply()
             evidence?.started = true
+            // Arming can perform a blocking disk write. A stale arm remains a
+            // source fence, but must never gain an outbox row or consume quota.
+            if (autoReplyFresh?.invoke() == false) throw StaleAutoReply()
             return db.messages().insert(msg)
         }
-        val id = if (autoReplyAdmission == null) insertOutbox() else db.withTransaction {
-            if (!autoReplyAdmission()) return@withTransaction null
-            insertOutbox()
+        val id = try {
+            if (autoReplyAdmission == null) insertOutbox() else db.withTransaction {
+                if (!autoReplyAdmission()) return@withTransaction null
+                val inserted = insertOutbox()
+                if (autoReplyFresh?.invoke() == false) throw StaleAutoReply()
+                inserted
+            }
+        } catch (_: StaleAutoReply) {
+            return null
         } ?: return null
         evidence?.acceptedId = id
         if (asGroupMms) {
@@ -1820,7 +1839,10 @@ class Repo private constructor(private val context: Context) {
             if (db.messages().finishOutgoingRecovery(id, m.dispatchToken, status,
                     withDispatchStatuses(m, states, missingStatus = status)) == 0) null else m.convoId
         } ?: return
-        refreshAndPing(recovered)
+        // A shade reply can await recovery while holding the visibility lock.
+        // Retention must not re-enter that lock from the recovery barrier.
+        refreshConversation(recovered, allowTrim = false)
+        ChangeBus.ping()
     }
 
     internal suspend fun markDispatchHandoff(messageId: Long, target: String, token: String): Boolean {
@@ -1956,7 +1978,12 @@ class Repo private constructor(private val context: Context) {
                 if (m.recipientStatuses.isNotBlank()) {
                     db.messages().setRecipientStatuses(messageId, withDispatchStatuses(m, states))
                 }
-                val status = DispatchPolicy.nextQueueStatus(m.status, DispatchPolicy.aggregate(states.values))
+                val projected = DispatchPolicy.aggregate(states.values)
+                // Trash can revoke a claimed fan-out while one recipient's
+                // framework outcome remains unknown. Later partial callbacks
+                // must not reopen the next recipient's handoff gate.
+                val status = if (m.status == MsgStatus.SEND_UNCONFIRMED && projected == MsgStatus.SENDING)
+                    m.status else DispatchPolicy.nextQueueStatus(m.status, projected)
                 if (m.status != MsgStatus.READ_BY_RECIPIENT &&
                     (m.status != MsgStatus.DELIVERED || status == MsgStatus.READ_BY_RECIPIENT)) {
                     db.messages().setStatus(messageId, status)
@@ -2340,7 +2367,15 @@ class Repo private constructor(private val context: Context) {
         val stub = db.messages().providerCandidates(mmsId, true)
             .singleOrNull { it.providerFingerprint == fingerprint } ?: return@withLock
         if (MmsStub.isStub(stub.body)) {
-            db.messages().hardDelete(stub.id)
+            com.shomer.messages.notify.NotificationHelper.deleteMessageContent(context) { withdraw ->
+                val current = db.messages().byId(stub.id)?.takeIf {
+                    it.providerFingerprint == fingerprint && MmsStub.isStub(it.body)
+                }
+                if (current != null) {
+                    db.messages().hardDelete(current.id)
+                    withdraw(current)
+                }
+            }
             refreshAndPing(stub.convoId)
         }
     }
@@ -2859,14 +2894,19 @@ class Repo private constructor(private val context: Context) {
 
     private suspend fun softDeleteWithAttachments(message: MessageEntity, now: Long, removeProvider: Boolean): LocalDelete =
         withContext(Dispatchers.IO) {
-            attachmentStorageMutex.withLock {
-                val m = db.messages().byId(message.id) ?: return@withLock LocalDelete.COMPLETE
-                if (m.deletedAt != null) return@withLock LocalDelete.COMPLETE
-                if (!db.parts().byMessage(m.id).all { restoreAttachmentLocked(it) != null }) {
-                    return@withLock LocalDelete.ATTACHMENT_MISSING
+            com.shomer.messages.notify.NotificationHelper.deleteMessageContent(context) { withdraw ->
+                attachmentStorageMutex.withLock {
+                    val m = db.messages().byId(message.id) ?: return@withLock LocalDelete.COMPLETE
+                    if (m.deletedAt != null) return@withLock LocalDelete.COMPLETE
+                    if (!db.parts().byMessage(m.id).all { restoreAttachmentLocked(it) != null }) {
+                        return@withLock LocalDelete.ATTACHMENT_MISSING
+                    }
+                    // Revoke dispatch before withdrawing the exact shade preview.
+                    if (db.messages().softDelete(m.id, now) == 0) return@withLock LocalDelete.COMPLETE
+                    withdraw(m)
+                    if (MsgStatus.isPendingSchedule(m.status)) runCatching { cancelAlarm(m.id) }
+                    if (removeProvider && !deleteFromTelephony(m)) LocalDelete.PHONE_COPY_KEPT else LocalDelete.COMPLETE
                 }
-                db.messages().softDelete(m.id, now)
-                if (removeProvider && !deleteFromTelephony(m)) LocalDelete.PHONE_COPY_KEPT else LocalDelete.COMPLETE
             }
         }
 
@@ -2985,14 +3025,17 @@ class Repo private constructor(private val context: Context) {
         return complete
     }
 
-    suspend fun restoreMessage(messageId: Long): Boolean = withContext(Dispatchers.IO) {
+    suspend fun restoreMessage(messageId: Long, expectedDeletedAt: Long? = null): Boolean = withContext(Dispatchers.IO) {
         val changedConvo = attachmentStorageMutex.withLock {
             val m = db.messages().byId(messageId) ?: return@withLock null
+            val deletedAt = m.deletedAt ?: return@withLock null
+            if (expectedDeletedAt != null && deletedAt != expectedDeletedAt) return@withLock null
             if (!db.parts().byMessage(messageId).all { restoreAttachmentLocked(it) != null }) {
                 reportAttachmentOperationFailed(com.shomer.messages.R.string.restore_missing_attachment)
                 return@withLock null
             }
-            db.messages().restore(messageId)
+            if (db.messages().restore(messageId, deletedAt) == 0) return@withLock null
+            if (MsgStatus.isPendingSchedule(m.status)) runCatching { cancelAlarm(messageId) }
             m.telephonyId?.let { id ->
                 val row = ProviderMessageIdentity.read(context, m.telephonyIsMms, id)
                 if (row != null && linkedProviderRow(row)?.id == m.id)
@@ -3004,7 +3047,12 @@ class Repo private constructor(private val context: Context) {
         true
     }
 
-    suspend fun hardDeleteMessage(messageId: Long, allowTrim: Boolean = true, expiredBefore: Long? = null) =
+    suspend fun hardDeleteMessage(
+        messageId: Long,
+        allowTrim: Boolean = true,
+        expiredBefore: Long? = null,
+        expectedDeletedAt: Long? = null
+    ) =
         withContext(Dispatchers.IO) {
             val m = attachmentStorageMutex.withLock {
                 val removed = db.withTransaction {
@@ -3012,6 +3060,7 @@ class Repo private constructor(private val context: Context) {
                     // Manual Empty Bin and startup cleanup both start from lists
                     // that can become stale while the user restores another row.
                     val deletedAt = row.deletedAt ?: return@withTransaction null
+                    if (expectedDeletedAt != null && deletedAt != expectedDeletedAt) return@withTransaction null
                     if (expiredBefore != null && deletedAt >= expiredBefore) return@withTransaction null
                     val owned = db.parts().byMessage(messageId)
                     db.parts().deleteByMessage(messageId)

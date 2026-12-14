@@ -179,18 +179,83 @@ object NotificationHelper {
         }
     }
 
+    // A committed deletion and its shade withdrawal must run before another
+    // incoming alert can re-read or publish that preview. Do not repost here:
+    // Android can dismiss a card independently of this process and lock.
+    internal suspend fun <T> deleteMessageContent(
+        context: Context, change: suspend (withdraw: suspend (MessageEntity) -> Unit) -> T
+    ): T = visibilityLock.withLock {
+        withContext(NonCancellable) {
+            change { removed -> withdrawDeletedPreviewsLocked(context, removed) }
+        }
+    }
+
+    private fun previewExtras(convoId: Long, messageId: Long, related: Boolean) = Bundle().apply {
+        putLong("dsms.preview.conversation", convoId)
+        putLong("dsms.preview.message", messageId)
+        putBoolean("dsms.preview.related", related)
+    }
+
+    private fun content(notification: android.app.Notification): IncomingAlertContent {
+        val extras = notification.extras
+        if (extras?.getBoolean("dsms.preview.count", false) == true) return IncomingAlertContent.Count
+        val convoId = extras?.getLong("dsms.preview.conversation", -1L) ?: -1L
+        val messageId = extras?.getLong("dsms.preview.message", -1L) ?: -1L
+        return if (convoId > 0 && messageId > 0) IncomingAlertContent.Preview(convoId, messageId,
+            extras?.getBoolean("dsms.preview.related", false) == true)
+        else IncomingAlertContent.Legacy
+    }
+
+    private suspend fun withdrawDeletedPreviewsLocked(context: Context, m: MessageEntity) {
+        val thread = MessageNotificationKeys.thread(m.convoId)
+        val summary = MessageNotificationKeys.summary
+        val shown = runCatching { active(context) }.getOrNull()
+        if (shown == null) {
+            // A manager read failure cannot be treated as proof that there
+            // is no private preview. Limit fallback to the two possible keys.
+            runCatching { remove(context, thread) }
+            runCatching { remove(context, summary) }
+            return
+        }
+        val visible = m.deletedAt == null && !m.blockedByKeyword
+        val reducedCount = visible && !m.read && try {
+            isEligible(context, m.convoId)
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+          catch (_: Exception) { true }
+        val removed = DeletedAlertContent(m.convoId, m.id, visible, reducedCount)
+        for (entry in shown) {
+            if (entry.tag == null && entry.notification.category == NotificationCompat.CATEGORY_MESSAGE &&
+                visible && (entry.id == thread.id || entry.id == summary.id)) {
+                runCatching { NotificationManagerCompat.from(context).cancel(entry.id) }
+                continue
+            }
+            val key = when (entry.tag to entry.id) {
+                thread.tag to thread.id -> thread
+                summary.tag to summary.id -> summary
+                else -> continue
+            }
+            val affected = runCatching { content(entry.notification).affectedByDeletion(removed) }
+                .getOrDefault(true)
+            if (affected) runCatching { remove(context, key) }
+        }
+    }
+
     internal suspend fun <T> shadeAction(context: Context, convoId: Long, action: suspend () -> T): T? =
         visibilityLock.withLock {
             if (!isEligible(context, convoId)) return@withLock null
             action()
         }
 
-    internal suspend fun markAllFromShade(context: Context) = visibilityLock.withLock {
-        if (Prefs.get(context).notifMode == "per_convo") return@withLock
+    internal suspend fun markAllFromShade(context: Context) {
         val repo = Repo.get(context)
-        repo.markIncomingShadeSummaryRead()
-        repo.refreshAllConversationSummaries()
-        refreshSingleLocked(context)
+        val marked = visibilityLock.withLock {
+            if (Prefs.get(context).notifMode == "per_convo") return@withLock false
+            repo.markIncomingShadeSummaryRead()
+            refreshSingleLocked(context)
+            true
+        }
+        // Summary refresh may run retention, which also takes visibilityLock.
+        if (marked) repo.refreshAllConversationSummaries()
     }
 
     private suspend fun isEligible(context: Context, convoId: Long): Boolean =
@@ -200,13 +265,6 @@ object NotificationHelper {
 
     /** Mute ladder: hidden / notifBlocked -> nothing; muted -> silent; else full alert. */
     suspend fun notifyMessage(context: Context, snapshot: ConversationEntity, msg: MessageEntity) {
-        // Reaction formatting may use disk; do it before holding the visibility lock.
-        val text = try {
-            if (com.shomer.messages.util.ReactionParser.parse(msg.body) != null)
-                Repo.get(context).reactionPreviewText(msg)
-            else null
-        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-          catch (_: Exception) { null }
         visibilityLock.withLock {
             val repo = Repo.get(context)
             val convo = repo.db.conversations().byId(snapshot.id) ?: return@withLock
@@ -219,6 +277,11 @@ object NotificationHelper {
             if (total != null && total.conversations > 1) {
                 postSummary(context, total.total, convo, quiet = false)
             } else {
+                // Related message text must be read under the same lock as deletion.
+                val text = try {
+                    repo.reactionPreviewText(current)
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                  catch (_: Exception) { null }
                 postThread(context, convo, current, text,
                     if (single) MessageNotificationKeys.summary else MessageNotificationKeys.thread(convo.id), total?.total ?: 0)
             }
@@ -250,6 +313,7 @@ object NotificationHelper {
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(text)
+            .addExtras(previewExtras(convo.id, msg.id, preview != null))
             .setStyle(style)
             .setContentIntent(contentPi)
             .setAutoCancel(true)
@@ -314,6 +378,7 @@ object NotificationHelper {
             builder.setContentTitle(context.getString(R.string.app_name))
                 .setContentText(count)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(count))
+                .addExtras(Bundle().apply { putBoolean("dsms.preview.count", true) })
                 .setNumber(unreadCount)
         }
         try {
@@ -425,6 +490,7 @@ object NotificationHelper {
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setNumber(total)
+            .addExtras(Bundle().apply { putBoolean("dsms.preview.count", true) })
             .setContentIntent(PendingIntent.getActivity(context, 999, home, flags))
             .addAction(0, context.getString(R.string.action_mark_all_read),
                 PendingIntent.getBroadcast(context, 998, markAll, flags))
@@ -461,10 +527,12 @@ class ReplyReceiver : BroadcastReceiver() {
                 val sent = NotificationHelper.shadeAction(context, convoId) {
                     if (repo.sendText(convoId, text) == null) return@shadeAction false
                     repo.markIncomingThreadRead(convoId, fromShade = true)
-                    repo.refreshConversation(convoId)
                     true
                 }
-                if (sent == true) NotificationHelper.afterShadeRead(context, convoId)
+                if (sent == true) {
+                    NotificationHelper.afterShadeRead(context, convoId)
+                    repo.refreshConversation(convoId)
+                }
             } catch (_: Exception) {} finally { pending.finish() }
         }
     }
@@ -483,11 +551,11 @@ class MarkReadReceiver : BroadcastReceiver() {
                 } else {
                     val marked = NotificationHelper.shadeAction(context, convoId) {
                         repo.markIncomingThreadRead(convoId, fromShade = true)
-                        repo.refreshConversation(convoId)
                         true
                     }
                     if (marked != true) return@launch
                     NotificationHelper.afterShadeRead(context, convoId)
+                    repo.refreshConversation(convoId)
                 }
                 com.shomer.messages.data.ChangeBus.ping()
             } finally {
