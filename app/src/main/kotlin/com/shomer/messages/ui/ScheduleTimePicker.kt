@@ -58,13 +58,13 @@ object ScheduleTimePicker {
             .show()
     }
 
-    /** A focusable row: [label ......... < value > ]; LEFT/RIGHT adjusts value. */
+    /** A focusable value row. Physical D-pad direction follows the visible arrow. */
     private fun adjustRow(
         activity: Activity,
         label: String,
         value: () -> String,
-        onLeft: () -> Unit,
-        onRight: () -> Unit,
+        onDecrease: () -> Unit,
+        onIncrease: () -> Unit,
         refreshAll: () -> Unit
     ): Pair<View, () -> Unit> {
         val dp = { v: Int -> (v * activity.resources.displayMetrics.density).toInt() }
@@ -80,26 +80,33 @@ object ScheduleTimePicker {
             textSize = 15f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
-        val left = TextView(activity).apply { text = "\u2039"; textSize = 20f; setPadding(dp(10), 0, dp(10), 0) }
+        val decrease = TextView(activity).apply { text = "\u2039"; textSize = 20f; setPadding(dp(10), 0, dp(10), 0) }
         val valueView = TextView(activity).apply {
             textSize = 16f
             minWidth = dp(64)
             gravity = Gravity.CENTER
         }
-        val right = TextView(activity).apply { text = "\u203A"; textSize = 20f; setPadding(dp(10), 0, dp(10), 0) }
-        row.addView(left); row.addView(valueView); row.addView(right)
+        val increase = TextView(activity).apply { text = "\u203A"; textSize = 20f; setPadding(dp(10), 0, dp(10), 0) }
+        row.addView(decrease); row.addView(valueView); row.addView(increase)
 
         ThemeUtils.applyDialogRowFocusGroup(row)
         row.setOnKeyListener { _, keyCode, event ->
             if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
-            when (keyCode) {
-                KeyEvent.KEYCODE_DPAD_LEFT -> { onLeft(); refreshAll(); true }
-                KeyEvent.KEYCODE_DPAD_RIGHT -> { onRight(); refreshAll(); true }
-                else -> false
+            val physicalRight = when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> false
+                KeyEvent.KEYCODE_DPAD_RIGHT -> true
+                else -> return@setOnKeyListener false
             }
+            if (scheduleStepperIncreases(physicalRight, row.layoutDirection == View.LAYOUT_DIRECTION_RTL)) {
+                onIncrease()
+            } else {
+                onDecrease()
+            }
+            refreshAll()
+            true
         }
-        left.setOnClickListener { onLeft(); refreshAll() }
-        right.setOnClickListener { onRight(); refreshAll() }
+        decrease.setOnClickListener { onDecrease(); refreshAll() }
+        increase.setOnClickListener { onIncrease(); refreshAll() }
         val refresh = { valueView.text = value() }
         return row to refresh
     }
@@ -182,21 +189,21 @@ object ScheduleTimePicker {
                 if (is24) "%02d".format(wall.hour)
                 else (if (wall.hour % 12 == 0) 12 else wall.hour % 12).toString()
             },
-            onLeft = { wall.shiftHour(-1) },
-            onRight = { wall.shiftHour(1) },
+            onDecrease = { wall.shiftHour(-1) },
+            onIncrease = { wall.shiftHour(1) },
             refreshAll = refreshAll)
 
         rows += adjustRow(activity, activity.getString(R.string.sched_min),
             value = { "%02d".format(wall.minute) },
-            onLeft = { wall.shiftMinute(-1) },
-            onRight = { wall.shiftMinute(1) },
+            onDecrease = { wall.shiftMinute(-1) },
+            onIncrease = { wall.shiftMinute(1) },
             refreshAll = refreshAll)
 
         if (!is24) {
             rows += adjustRow(activity, activity.getString(R.string.sched_ampm),
                 value = { activity.getString(if (wall.hour < 12) R.string.sched_am else R.string.sched_pm) },
-                onLeft = { wall.toggleMeridiem() },
-                onRight = { wall.toggleMeridiem() },
+                onDecrease = { wall.toggleMeridiem() },
+                onIncrease = { wall.toggleMeridiem() },
                 refreshAll = refreshAll)
         }
 
@@ -249,20 +256,20 @@ object ScheduleTimePicker {
 
         rows += adjustRow(activity, activity.getString(R.string.sched_year),
             value = { wall.year.toString() },
-            onLeft = { wall.shiftDate(Calendar.YEAR, -1) },
-            onRight = { wall.shiftDate(Calendar.YEAR, 1) },
+            onDecrease = { wall.shiftDate(Calendar.YEAR, -1) },
+            onIncrease = { wall.shiftDate(Calendar.YEAR, 1) },
             refreshAll = refreshAll)
 
         rows += adjustRow(activity, activity.getString(R.string.sched_month),
             value = { fmtMonth.format(Date(wall.localFieldsAsUtc)) },
-            onLeft = { wall.shiftDate(Calendar.MONTH, -1) },
-            onRight = { wall.shiftDate(Calendar.MONTH, 1) },
+            onDecrease = { wall.shiftDate(Calendar.MONTH, -1) },
+            onIncrease = { wall.shiftDate(Calendar.MONTH, 1) },
             refreshAll = refreshAll)
 
         rows += adjustRow(activity, activity.getString(R.string.sched_day),
             value = { wall.day.toString() },
-            onLeft = { wall.shiftDate(Calendar.DAY_OF_MONTH, -1) },
-            onRight = { wall.shiftDate(Calendar.DAY_OF_MONTH, 1) },
+            onDecrease = { wall.shiftDate(Calendar.DAY_OF_MONTH, -1) },
+            onIncrease = { wall.shiftDate(Calendar.DAY_OF_MONTH, 1) },
             refreshAll = refreshAll)
 
         summaryRefresh = buildDialog(activity, R.string.sched_change_date, rows,
