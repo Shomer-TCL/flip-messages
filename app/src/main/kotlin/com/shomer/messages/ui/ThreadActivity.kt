@@ -1110,21 +1110,32 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         if (older) binding.loadingBanner.visibility = View.VISIBLE
         lifecycleScope.launch {
             try {
-                val dao = repo.db.messages()
-                val (prepared, included) = repo.db.withTransaction {
-                    val adjacent = if (older)
-                        dao.olderThan(convoId, edge.date, edge.id, PAGE_MORE).reversed()
-                    else dao.newerThan(convoId, edge.date, edge.id, PAGE_MORE)
-                    // Re-read the current slice as well: appending to cached rows could
-                    // keep a just-deleted message visible until the next refresh.
-                    val current = dao.visibleBetween(
-                        convoId, base.first().date, base.first().id, base.last().date, base.last().id,
-                        MAX_WINDOW + 1
-                    )
-                    val candidates = if (older) adjacent + current else current + adjacent
-                    val range = ThreadWindowPolicy.boundedRange(candidates.size, MAX_WINDOW,
-                        candidates.indexOfFirst { it.id == anchorId }, towardOlder = older)
-                    prepareWindow(candidates.slice(range)) to candidates.mapTo(HashSet()) { it.id }
+                val (prepared, included) = try {
+                    val dao = repo.db.messages()
+                    repo.db.withTransaction {
+                        val adjacent = if (older)
+                            dao.olderThan(convoId, edge.date, edge.id, PAGE_MORE).reversed()
+                        else dao.newerThan(convoId, edge.date, edge.id, PAGE_MORE)
+                        // Re-read the current slice as well: appending to cached rows could
+                        // keep a just-deleted message visible until the next refresh.
+                        val current = dao.visibleBetween(
+                            convoId, base.first().date, base.first().id, base.last().date, base.last().id,
+                            MAX_WINDOW + 1
+                        )
+                        val candidates = if (older) adjacent + current else current + adjacent
+                        val range = ThreadWindowPolicy.boundedRange(candidates.size, MAX_WINDOW,
+                            candidates.indexOfFirst { it.id == anchorId }, towardOlder = older)
+                        prepareWindow(candidates.slice(range)) to candidates.mapTo(HashSet()) { it.id }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Keep the existing window and both paging edges retryable.
+                    if (windowMessages === base && hasWindowFocus() && !isFinishing) {
+                        DsmsToast.makeText(this@ThreadActivity, R.string.thread_page_load_failed,
+                            android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                    return@launch
                 }
                 if (windowMessages !== base) return@launch
                 val now = currentViewport()
