@@ -72,7 +72,14 @@ class ConversationAdapter(
         if (items.isNotEmpty()) notifyItemRangeChanged(0, items.size)
     }
 
-    class VH(val b: ItemConversationBinding) : RecyclerView.ViewHolder(b.root)
+    class VH(val b: ItemConversationBinding) : RecyclerView.ViewHolder(b.root) {
+        internal var boundConversation: ConversationEntity? = null
+    }
+
+    override fun onViewRecycled(holder: VH) {
+        holder.boundConversation = null
+        super.onViewRecycled(holder)
+    }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
         val b = ItemConversationBinding.inflate(LayoutInflater.from(parent.context), parent, false)
@@ -99,6 +106,7 @@ class ConversationAdapter(
 
     override fun onBindViewHolder(holder: VH, position: Int) {
         val c = items[position]
+        holder.boundConversation = c
         val ctx = holder.itemView.context
         val prefs = Prefs.get(ctx)
 

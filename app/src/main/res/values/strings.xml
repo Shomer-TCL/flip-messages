@@ -901,4 +901,5 @@
     <string name="compose_rejected_storage_held">Draft is still kept. Save or discard another restored draft, then reopen this editor to try recovery again.</string>
     <string name="chat_target_loading">%1$s (loading chats…)</string>
     <string name="chat_target_load_failed">Could not load chats</string>
+    <string name="inbox_call_target_unavailable">No phone number is available for this chat.</string>
 </resources>
