@@ -56,4 +56,20 @@ class RestoreSmsInventoryTest {
         stock.addNative(id.copy(address = "+12345678902"), read)
         assertFalse(stock.take(id, read))
     }
+    @Test fun lateRowsCoverOneExactOccurrenceAndNeverCountRestoreWrites() {
+        val stock = LateSmsRestoreStock()
+        val read = RestoreReadFlags(true, true)
+        val unread = RestoreReadFlags(false, false)
+        stock.exclude(11)
+        val scan = stock.newScan().apply {
+            offer(11, id, read)
+            offer(12, id, read)
+            offer(12, id, read)
+        }
+        assertFalse(scan.take(id.copy(body = "different"), read))
+        assertFalse(scan.take(id, unread))
+        assertTrue(scan.take(id, read))
+        assertFalse(scan.take(id, read))
+        assertFalse(stock.newScan().apply { offer(12, id, read) }.take(id, read))
+    }
 }

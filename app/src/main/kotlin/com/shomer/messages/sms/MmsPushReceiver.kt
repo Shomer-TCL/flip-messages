@@ -27,6 +27,7 @@ import com.shomer.messages.util.DiagLog
 import com.shomer.messages.util.MmsUserAgent
 import com.android.mms.service_alt.MmsConfig
 import com.google.android.mms.pdu_alt.RetrieveConf
+import com.shomer.messages.data.ProviderMessageIdentity
 import com.shomer.messages.data.Repo
 import kotlinx.coroutines.launch
 import java.io.File
@@ -337,11 +338,8 @@ class MmsPushReceiver : BroadcastReceiver() {
                     if (pdu.retrieveStatus != 0 && pdu.retrieveStatus != PduHeaders.RETRIEVE_STATUS_OK) return@launch
                     val from = pdu.from?.string
                     if (from != null && repo.isNumberBlocked(from)) {
-                        done = discard(app, exact)
-                        if (done) {
-                            clear(app, exact, token)
-                            repo.removeDownloadedMmsStub(exact.id)
-                        }
+                        done = removeVerifiedStub(app, exact)
+                        if (done) clear(app, exact, token)
                         return@launch
                     }
                     // The library helper mutates rows by transaction/location alone.
@@ -365,12 +363,10 @@ class MmsPushReceiver : BroadcastReceiver() {
                     // Only this authenticated carrier callback may suppress the
                     // alert for the exact row it just persisted. Keep the stub
                     // and its lease recoverable until ingestion has run.
-                    repo.notePersistedIncomingMms(target,
-                        manualDownload = MmsDownloadPolicy.matchesManualResult(attempt, token))
-                    clear(app, exact, token)
-                    if (discard(app, exact)) {
-                        prefs(app).edit().remove(lineKey(exact.id, exact.location, exact.transaction)).apply()
-                        runCatching { repo.removeDownloadedMmsStub(exact.id) }
+                    if (repo.notePersistedIncomingMms(target,
+                        manualDownload = MmsDownloadPolicy.matchesManualResult(attempt, token),
+                        expectedParts = pdu.body?.partsNum ?: 0) && removeVerifiedStub(app, exact)) {
+                        clear(app, exact, token)
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
@@ -489,6 +485,28 @@ class MmsPushReceiver : BroadcastReceiver() {
                 arrayOf(s.sim.toString(), s.location, s.transaction, s.date.toString())) == 1
         }.getOrDefault(false)
 
+        private suspend fun removeVerifiedStub(c: Context, source: MmsDownloadPolicy.Source): Boolean {
+            val stamp = ProviderMessageIdentity.read(c, true, source.id) ?: return false
+            if (notification(c, source.id) != source || !discard(c, source)) return false
+            prefs(c).edit().remove(lineKey(source.id, source.location, source.transaction)).apply()
+            Repo.get(c).removeDownloadedMmsStub(source.id, stamp.fingerprint)
+            return true
+        }
+
+        /** A payload healed locally; retire only an unambiguously paired indication. */
+        internal suspend fun finishLocalRecovery(c: Context, id: Long) {
+            val row = ProviderMessageIdentity.read(c, true, id) ?: return
+            val location = row.cells["ct_l"]?.takeIf { it.isNotBlank() } ?: return
+            val transaction = row.cells["tr_id"].orEmpty()
+            if (!row.isIncoming || row.line < 0 || row.cells["m_type"] != "132") return
+            val matches = copies(c, row.line, location, transaction)
+            if (matches.filter { it.type == 132 }.singleOrNull()?.id != id) return
+            val stubId = matches.filter { it.type == 130 }.singleOrNull()?.id ?: return
+            val source = notification(c, stubId) ?: return
+            val state = synchronized(leaseLock) { read(c, source) }
+            if (removeVerifiedStub(c, source)) state?.token?.let { clear(c, source, it) }
+        }
+
         private fun prefs(c: Context) = c.getSharedPreferences("mms_download_attempts", Context.MODE_PRIVATE)
         private fun hashIdentity(vararg components: Any): String =
             java.security.MessageDigest.getInstance("SHA-256").digest(
@@ -541,7 +559,10 @@ class MmsPushReceiver : BroadcastReceiver() {
 
         private fun start(c: Context, s: MmsDownloadPolicy.Source, automatic: Boolean): Boolean {
             if (!ownsSmsRole(c) || !hasExactLine(c, s.sim) || notification(c, s.id) != s) return false
-            if (copies(c, s.sim, s.location, s.transaction).any { it.type == 132 }) return true
+            if (copies(c, s.sim, s.location, s.transaction).any { it.type == 132 }) {
+                if (!automatic) Repo.get(c).scope.launch { recoverRow(c, s.id) }
+                return true
+            }
             val token = synchronized(leaseLock) {
                 val previous = read(c, s)
                 if (previous?.token in completing) return true
@@ -614,12 +635,15 @@ class MmsPushReceiver : BroadcastReceiver() {
             }
             val state = synchronized(leaseLock) { read(c, source) }
             val results = copies(c, source.sim, source.location, source.transaction).filter { it.type == 132 }
-            val completed = results.firstOrNull()
+            val completed = results.singleOrNull()
+            if (results.size > 1) return
             if (completed != null) {
                 // Use the recovered lease only for an unambiguous completed row.
                 // Terminal ingestion still owns the idempotent notification claim.
-                repo.notePersistedIncomingMms(rowUri(completed.id),
-                    manualDownload = results.size == 1 && state?.token != null && state.manual)
+                if (repo.notePersistedIncomingMms(rowUri(completed.id),
+                    manualDownload = state?.token != null && state.manual) && removeVerifiedStub(c, source)) {
+                    state?.token?.let { clear(c, source, it) }
+                }
                 return
             }
             if (state == null) {

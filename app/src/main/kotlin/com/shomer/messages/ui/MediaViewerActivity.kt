@@ -56,13 +56,32 @@ class MediaViewerActivity : BaseActivity() {
     private val pagePress = MediaPagePress()
     private var viewerDialog: android.app.Dialog? = null
 
+    private lateinit var privacy: ConversationPrivacy
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        privacy = ConversationPrivacy(this, intent.getBooleanExtra(ConversationPrivacy.EXTRA_SECURE_SOURCE, false) ||
+            savedInstanceState?.getBoolean(ConversationPrivacy.EXTRA_SECURE_SOURCE) == true)
         binding = ActivityMediaBinding.inflate(layoutInflater)
         setContentView(binding.root)
         repo = Repo.get(this)
 
         convoId = intent.getLongExtra(EXTRA_CONVO_ID, -1L)
+        if (convoId <= 0) { finish(); return }
+        lifecycleScope.launch {
+            repo.db.conversations().observeHidden(convoId).collect {
+                val wasSecure = privacy.protectsContent()
+                privacy.update(it)
+                if (wasSecure != privacy.protectsContent() && binding.pager.adapter != null) {
+                    // VideoView owns a separate SurfaceView. Retire an attached
+                    // surface before constructing one with the new capture policy.
+                    val position = binding.pager.currentItem
+                    stopPlayback()
+                    binding.pager.adapter = PageAdapter(parts) { showBarsBriefly() }
+                    binding.pager.setCurrentItem(position, false)
+                }
+            }
+        }
         val partId = savedInstanceState?.getLong(STATE_PART_ID, -1L)?.takeIf { it > 0 }
             ?: intent.getLongExtra(EXTRA_PART_ID, -1L)
 
@@ -133,6 +152,7 @@ class MediaViewerActivity : BaseActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(ConversationPrivacy.EXTRA_SECURE_SOURCE, privacy.hasPrivateHistory())
         currentPart()?.let { outState.putLong(STATE_PART_ID, it.id) }
         super.onSaveInstanceState(outState)
     }
@@ -675,7 +695,9 @@ class MediaViewerActivity : BaseActivity() {
         inner class VH(val b: ItemMediaPageBinding) : RecyclerView.ViewHolder(b.root)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =
-            VH(ItemMediaPageBinding.inflate(LayoutInflater.from(parent.context), parent, false))
+            VH(ItemMediaPageBinding.inflate(LayoutInflater.from(parent.context), parent, false).also {
+                it.pageVideo.setSecure(privacy.protectsContent())
+            })
 
         override fun getItemCount(): Int = parts.size
 

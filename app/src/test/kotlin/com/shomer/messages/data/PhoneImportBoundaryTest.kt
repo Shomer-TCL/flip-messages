@@ -61,7 +61,8 @@ class PhoneImportBoundaryTest {
         assertFalse(notice.contains("context.contentResolver.query"))
         assertTrue(notice.contains("expectedFingerprint = fingerprint"))
         assertTrue(notice.contains("it.providerFingerprint == fingerprint"))
-        assertTrue(notice.indexOf("if (current != source)") in 0 until notice.indexOf("claimIncomingNotice"))
+        assertTrue(notice.indexOf("if (!ownsNativeMms(source))") in 0 until notice.indexOf("claimIncomingNotice"))
+        assertTrue(notice.indexOf("if (msg.mmsIncomplete)") in 0 until notice.indexOf("claimIncomingNotice"))
         val ingest = repo.substringAfter("private suspend fun ingestMmsLocked(")
         assertTrue(ingest.indexOf("snapshot.fingerprint != expectedFingerprint") in
             0 until ingest.indexOf("linkedProviderRow(snapshot)"))

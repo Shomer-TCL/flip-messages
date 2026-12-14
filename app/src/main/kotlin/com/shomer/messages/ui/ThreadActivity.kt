@@ -112,14 +112,21 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private val bubbleHandler = Handler(Looper.getMainLooper())
     private val hideBubble = Runnable { binding.dateBubble.visibility = View.GONE }
 
+    private lateinit var privacy: ConversationPrivacy
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        privacy = ConversationPrivacy(this, intent.getBooleanExtra(ConversationPrivacy.EXTRA_SECURE_SOURCE, false) ||
+            savedInstanceState?.getBoolean(ConversationPrivacy.EXTRA_SECURE_SOURCE) == true)
         cameraCapture.restore(savedInstanceState)
         binding = ActivityThreadBinding.inflate(layoutInflater)
         setContentView(binding.root)
         repo = Repo.get(this)
         convoId = intent.getLongExtra(EXTRA_CONVO_ID, -1L)
         if (convoId <= 0) { finish(); return }
+        lifecycleScope.launch {
+            repo.db.conversations().observeHidden(convoId).collect { privacy.update(it) }
+        }
         forwardQueue.connect(applicationContext, repo, convoId)
         pendingRestoredViewport = savedInstanceState?.let { state ->
             readSavedThreadViewport(state, convoId)
@@ -587,7 +594,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private suspend fun currentForwardSource(row: MessageRow): MessageRow {
         val current = repo.db.messages().byId(row.msg.id)
             ?: throw com.shomer.messages.data.MissingMessageAttachment()
-        if (current.deletedAt != null || current.blockedByKeyword || current.convoId != row.msg.convoId ||
+        if (current.mmsIncomplete || current.deletedAt != null || current.blockedByKeyword || current.convoId != row.msg.convoId ||
             current.body != row.msg.body
         ) throw com.shomer.messages.data.MissingMessageAttachment()
         val parts = repo.db.parts().byMessage(current.id)
@@ -865,6 +872,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(ConversationPrivacy.EXTRA_SECURE_SOURCE, privacy.hasPrivateHistory())
         cameraCapture.save(outState)
         saveDraft()
         val viewport = currentViewport()
@@ -2412,7 +2420,17 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 } else null
             )
             row.elements.isNotEmpty() -> ElementActions.showForMessage(this, row.elements) { num -> messageNumber(num) }
+            m.mmsIncomplete -> retryLocalMms(m.id)
             else -> { /* plain text, no elements: press does nothing (by design) */ }
+        }
+    }
+
+    private fun retryLocalMms(id: Long) {
+        lifecycleScope.launch {
+            val complete = repo.retryIncompleteMms(id)
+            DsmsToast.makeText(this@ThreadActivity,
+                if (complete) R.string.mms_recovered else R.string.mms_incomplete,
+                Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -2655,6 +2673,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         if (part.isImage() || part.isVideo()) {
             startActivity(Intent(this, MediaViewerActivity::class.java).apply {
                 putExtra(MediaViewerActivity.EXTRA_CONVO_ID, convoId)
+                putExtra(ConversationPrivacy.EXTRA_SECURE_SOURCE, privacy.protectsContent())
                 putExtra(MediaViewerActivity.EXTRA_PART_ID, part.id)
             })
             return
@@ -2712,6 +2731,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         if (selecting) { selectionActionsDialog(); return }
         val m = row.msg
         val items = ArrayList<Pair<String, () -> Unit>>()
+        if (m.mmsIncomplete) items += getString(R.string.mms_retry_local) to { retryLocalMms(m.id) }
         items += getString(R.string.select_messages) to { enterSelection(row) }
 
         when (m.status) {
@@ -3067,7 +3087,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
         if (hasMedia) items += getString(R.string.view_media) to {
             startActivity(Intent(this, MediaViewerActivity::class.java)
-                .putExtra(MediaViewerActivity.EXTRA_CONVO_ID, convoId))
+                .putExtra(MediaViewerActivity.EXTRA_CONVO_ID, convoId)
+                .putExtra(ConversationPrivacy.EXTRA_SECURE_SOURCE, privacy.protectsContent()))
         }
         if (!isNotes) items += getString(R.string.schedule_send) to { scheduleSend() }
         items += getString(R.string.remind_me) to {

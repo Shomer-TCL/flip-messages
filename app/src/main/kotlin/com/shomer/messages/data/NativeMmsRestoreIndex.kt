@@ -18,48 +18,56 @@ internal class NativeMmsRestoreIndex(
 ) {
     private val app = context.applicationContext
     private val resolver = app.contentResolver
-    private val rows = HashMap<MmsRestoreMatcher.Slot, MutableList<Long>>()
     private val matched = HashMap<MmsRestoreMatcher.Slot, MmsRestoreMatcher.Copies>()
 
     init {
+        // Fail closed before any writes if the MMS provider isn't readable.
         if (slots.isNotEmpty()) {
-            val min = slots.minOf { it.second }.toString()
-            val max = slots.maxOf { it.second }.toString()
-            resolver.query(Telephony.Mms.CONTENT_URI,
-                arrayOf("date", "msg_box", "_id", "m_type", "sub"),
-                "date >= ? AND date <= ?", arrayOf(min, max), "_id ASC")?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    checkActive()
-                    val outgoing = cursor.getInt(1) == Telephony.Mms.MESSAGE_BOX_SENT && cursor.getInt(3) == 128
-                    val incoming = cursor.getInt(1) == Telephony.Mms.MESSAGE_BOX_INBOX && cursor.getInt(3) == 132
-                    if (!outgoing && !incoming || !cursor.getString(4).isNullOrBlank()) continue
-                    val slot = MmsRestoreMatcher.Slot(cursor.getLong(0), outgoing)
-                    if (slot !in slots) continue
-                    rows.getOrPut(slot) { ArrayList() }.add(cursor.getLong(2))
-                }
-            } ?: throw StoreUnavailable()
+            resolver.query(Telephony.Mms.CONTENT_URI, arrayOf("_id"), "date = ?",
+                arrayOf(slots.first().second.toString()), null)?.close() ?: throw StoreUnavailable()
         }
     }
 
     class StoreUnavailable : IOException()
 
-    fun mayHave(slot: MmsRestoreMatcher.Slot): Boolean = slot in rows || slot in matched
+    // Neither a previously consumed occurrence nor a row written by this
+    // restore is new native stock. Track this separately from pending copies.
+    private val examined = HashSet<Long>()
+
+    fun recordRestoreInsert(id: Long) {
+        examined.add(id)
+    }
+
+    private fun refresh(slot: MmsRestoreMatcher.Slot): List<Long> {
+        val ids = linkedSetOf<Long>()
+        // Include same-slot arrivals. The canonical body, participants and
+        // binary content decide; the slot alone never suppresses an insert.
+        val box = if (slot.outgoing) Telephony.Mms.MESSAGE_BOX_SENT else Telephony.Mms.MESSAGE_BOX_INBOX
+        resolver.query(Telephony.Mms.CONTENT_URI, arrayOf("_id", "m_type", "sub"),
+            "date = ? AND msg_box = ?", arrayOf(slot.second.toString(), box.toString()), "_id ASC"
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                checkActive()
+                if (cursor.getInt(1) == (if (slot.outgoing) 128 else 132) &&
+                    cursor.getString(2).isNullOrBlank()) ids.add(cursor.getLong(0))
+            }
+        } ?: throw StoreUnavailable()
+        return ids.filter { it !in examined }
+    }
 
     data class Evidence(val id: Long, val unique: Boolean, val fingerprint: String?)
     private val fingerprints = HashMap<Long, String>()
 
     fun takeMatch(slot: MmsRestoreMatcher.Slot, content: MmsRestoreMatcher.Content): Evidence? {
-        val index = matched.getOrPut(slot) {
-            MmsRestoreMatcher.Copies().also { copies ->
-                rows.remove(slot).orEmpty().forEach { id ->
-                    checkActive()
-                    val before = ProviderMessageIdentity.read(app, true, id)?.fingerprint
-                    readContent(id, slot.outgoing)?.let {
-                        copies.add(id, it)
-                        if (before != null && before == ProviderMessageIdentity.read(app, true, id)?.fingerprint) {
-                            fingerprints[id] = before
-                        }
-                    }
+        val index = matched.getOrPut(slot) { MmsRestoreMatcher.Copies() }
+        refresh(slot).forEach { id ->
+            checkActive()
+            val before = ProviderMessageIdentity.read(app, true, id)?.fingerprint
+            readContent(id, slot.outgoing)?.let {
+                examined.add(id)
+                index.add(id, it)
+                if (before != null && before == ProviderMessageIdentity.read(app, true, id)?.fingerprint) {
+                    fingerprints[id] = before
                 }
             }
         }

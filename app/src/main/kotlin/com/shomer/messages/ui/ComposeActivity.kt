@@ -29,6 +29,9 @@ import kotlinx.coroutines.withContext
 
 class ComposeActivity : BaseActivity() {
     private val externalEntry get() = intent.getBooleanExtra(EXTRA_PUBLIC_ENTRY, false)
+    private val privateExternalShare get() = externalEntry && isShareIntent()
+    private var externalCheckpoint: String? = null
+    private var needsShareTarget = false
 
     private lateinit var binding: ActivityComposeBinding
     private lateinit var repo: Repo
@@ -86,6 +89,16 @@ class ComposeActivity : BaseActivity() {
         // screen for a split second before the thread opened.
         if (routeDialerHandoffEarly()) return
         binding = ActivityComposeBinding.inflate(layoutInflater)
+        if (privateExternalShare) {
+            for (input in listOf(binding.bodyInput, binding.recipientInput)) {
+                input.isSaveEnabled = false
+                input.isSaveFromParentEnabled = false
+            }
+            binding.bodyInput.filters = binding.bodyInput.filters +
+                android.text.InputFilter.LengthFilter(ForwardHandoff.MAX_TEXT)
+            binding.recipientInput.filters = binding.recipientInput.filters +
+                android.text.InputFilter.LengthFilter(2048)
+        }
         setContentView(binding.root)
         groupMode = if (prefs.defaultGroupMode == "group_mms") GroupMode.GROUP_MMS else GroupMode.BROADCAST
 
@@ -203,6 +216,40 @@ class ComposeActivity : BaseActivity() {
             binding.recipientInput.setText(state.query)
             binding.recipientInput.setSelection(state.query.length)
             if (state.mode == GroupMode.GROUP_MMS || state.mode == GroupMode.BROADCAST) groupMode = state.mode
+        } else if (privateExternalShare) {
+            if (savedInstanceState == null) {
+                handleIncomingIntent()
+                needsShareTarget = recipients.isEmpty()
+            } else {
+                val restored = savedInstanceState.getString(ExternalShareSnapshot.BUNDLE_KEY)?.let {
+                    runCatching { ExternalShareSnapshot.claim(this, it) }.getOrNull()
+                }
+                if (restored == null) {
+                    toastShort(R.string.share_checkpoint_unavailable)
+                    finish()
+                    return
+                }
+                val editor = restored.editor
+                val attachments = editor.attachments.filter { ComposeAttachments.ownedPart(this, it.first)?.isFile == true }
+                if (attachments.size != editor.attachments.size) {
+                    toastShort(R.string.share_checkpoint_unavailable)
+                    pendingAttachments.addAll(attachments)
+                    finish()
+                    return
+                }
+                pendingAttachments.addAll(attachments)
+                binding.bodyInput.setText(editor.text)
+                binding.bodyInput.setSelection(editor.start.coerceIn(0, editor.text.length),
+                    editor.end.coerceIn(0, editor.text.length))
+                editor.recipients.filterTo(recipients, ::isValidRecipient)
+                binding.recipientInput.setText(editor.query)
+                binding.recipientInput.setSelection(editor.query.length)
+                if (editor.mode == GroupMode.GROUP_MMS || editor.mode == GroupMode.BROADCAST) groupMode = editor.mode
+                externalShareFinished = restored.finished
+                handledShareUris.addAll(restored.handled)
+                needsShareTarget = restored.needsTarget
+                if (!externalShareFinished) handleIncomingIntent(restoreShare = true)
+            }
         } else {
             usesNewDraft = savedInstanceState?.getBoolean("uses_new_draft")
                 ?: (!externalEntry && intent.action == null)
@@ -234,7 +281,6 @@ class ComposeActivity : BaseActivity() {
                 groupMode = savedInstanceState.getInt("group_mode", groupMode)
                 externalShareFinished = savedInstanceState.getBoolean("share_finished")
                 savedInstanceState.getStringArrayList("handled_share_uris")?.let(handledShareUris::addAll)
-                if (externalEntry && isShareIntent() && !externalShareFinished) handleIncomingIntent(restoreShare = true)
             }
         }
         if (pendingAttachments.isNotEmpty()) updateAttachChip()
@@ -255,7 +301,8 @@ class ComposeActivity : BaseActivity() {
         binding.recipientInput.requestFocus()
         // shared from another app (gallery etc.) with no number given: let him
         // pick an existing chat first, or "New number…" to stay on this screen
-        if (savedInstanceState == null && isShareIntent() && recipients.isEmpty()) showShareTarget()
+        if (needsShareTarget || !privateExternalShare && savedInstanceState == null &&
+            isShareIntent() && recipients.isEmpty()) showShareTarget()
     }
 
     private fun isShareIntent() =
@@ -278,17 +325,19 @@ class ComposeActivity : BaseActivity() {
         ChatTargetPicker.show(
             this, getString(R.string.share_to),
             // stay here: type a number / pick a contact as before
-            onNew = { binding.recipientInput.requestFocus() },
+            onNew = { needsShareTarget = false; binding.recipientInput.requestFocus() },
             onCancel = { cancelShare() },
-        ) { c -> shareInto(c) }
+        ) { c -> needsShareTarget = false; shareInto(c) }
     }
 
     private fun cancelShare() {
         draftDone = true
         stagingJob?.cancel()
-        clearNewDraft()
-        pendingAttachments.forEach { runCatching { java.io.File(it.first).delete() } }
-        pendingAttachments.clear()
+        if (!privateExternalShare) {
+            clearNewDraft()
+            pendingAttachments.forEach { ComposeAttachments.ownedPart(this, it.first)?.delete() }
+            pendingAttachments.clear()
+        }
         finish()
     }
 
@@ -1144,6 +1193,26 @@ class ComposeActivity : BaseActivity() {
             ForwardHandoff.close(this, token, forget = isFinishing && draftDone)
             if (discardForward) pendingAttachments.forEach { ComposeAttachments.ownedPart(this, it.first)?.delete() }
         }
+        if (privateExternalShare && isFinishing) {
+            stagingJob?.cancel()
+            externalCheckpoint?.let { ExternalShareSnapshot.discard(this, it) }
+            val abandoned = pendingAttachments.toList()
+            if (::repo.isInitialized && abandoned.isNotEmpty()) {
+                val app = applicationContext
+                repo.scope.launch {
+                    val prefs = Prefs.get(app)
+                    for (attachment in abandoned) {
+                        try {
+                            val file = ComposeAttachments.ownedPart(app, attachment.first) ?: continue
+                            if (repo.db.parts().countByPath(file.absolutePath) == 0) {
+                                prefs.ifNoDraftPartReference(file.absolutePath) { file.delete() }
+                            }
+                        } catch (e: CancellationException) { throw e }
+                          catch (_: Exception) { /* ownership unavailable: retain the file */ }
+                    }
+                }
+            }
+        }
         super.onDestroy()
     }
 
@@ -1258,7 +1327,12 @@ class ComposeActivity : BaseActivity() {
             onAttach = { pickAttachment() },
             onRecord = { recordAudioAttachment() },
             extra = if (!hasUnsent()) emptyList() else listOf(
-                getString(R.string.draft_save_exit) to { saveNewDraft(); draftDone = true; goBack() },
+                getString(R.string.draft_save_exit) to {
+                    if (!privateExternalShare || saveExternalAsDraft()) {
+                        if (!privateExternalShare) saveNewDraft()
+                        draftDone = true; goBack()
+                    }
+                },
                 getString(R.string.draft_discard_item) to { discardNewDraft() })) }
         if (Prefs.get(this).sendOnLeft) {
             // send-on-left: mirrored — Send on the left softkey, attach on the
@@ -1326,6 +1400,17 @@ class ComposeActivity : BaseActivity() {
     /** Save what is typed: to the recipient's chat (it shows in the list as
      *  "Draft: …"), or, with no recipient yet, as the New message draft that
      *  comes back next time. Empty boxes save nothing (no ghost chats). */
+    private fun saveExternalAsDraft(): Boolean {
+        if (stagingJob?.isActive == true) return false
+        val text = binding.bodyInput.text?.toString().orEmpty()
+        val saved = prefs.installDraftIfEmpty(NEW_DRAFT_ID, text,
+            DraftPrompt.encode(pendingAttachments), binding.bodyInput.selectionStart,
+            binding.bodyInput.selectionEnd, recipients.distinct().joinToString("|"),
+            binding.recipientInput.text?.toString()?.trim().orEmpty(), groupMode, durable = true)
+        if (!saved) toastShort(R.string.share_checkpoint_unavailable)
+        return saved
+    }
+
     private fun saveNewDraft() {
         if (draftDone || pickMode || !::binding.isInitialized) return
         if (externalEntry && isFinishing) {
@@ -1387,18 +1472,35 @@ class ComposeActivity : BaseActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         cameraCapture.save(outState)
+        if (privateExternalShare) {
+            if (!draftDone && !isFinishing && ::binding.isInitialized) {
+                // Stop the staged URI chain at the snapshot boundary. A replaced
+                // Activity resumes only IDs that were not yet handled.
+                if (externalShareJob?.isActive == true && !externalShareFinished) {
+                    resumeSharedStaging = true
+                    stagingJob?.cancel()
+                    externalShareJob?.cancel()
+                }
+                val editor = ForwardHandoff.State(binding.bodyInput.text?.toString().orEmpty(),
+                    pendingAttachments.toList(), recipients.toList(),
+                    binding.recipientInput.text?.toString().orEmpty(),
+                    groupMode, binding.bodyInput.selectionStart, binding.bodyInput.selectionEnd)
+                val state = ExternalShareSnapshot.State(editor, handledShareUris.toSet(),
+                    externalShareFinished, needsShareTarget)
+                val next = runCatching { ExternalShareSnapshot.save(this, state) }.getOrNull()
+                if (next == null) toastShort(R.string.share_checkpoint_unavailable)
+                externalCheckpoint?.let { ExternalShareSnapshot.discard(this, it) }
+                externalCheckpoint = next
+                next?.let { outState.putString(ExternalShareSnapshot.BUNDLE_KEY, it) }
+            }
+            super.onSaveInstanceState(outState)
+            return
+        }
         if (forwardToken != null) {
             checkpointForward()
             forwardOwner?.let { outState.putString("forward_owner", it) }
             super.onSaveInstanceState(outState)
             return
-        }
-        // The old instance must not publish another attachment after taking
-        // the snapshot. Cancellation removes the unfinished temporary copy.
-        if (externalEntry && isShareIntent() && externalShareJob?.isActive == true && !externalShareFinished) {
-            resumeSharedStaging = true
-            stagingJob?.cancel()
-            externalShareJob?.cancel()
         }
         outState.putStringArrayList("handled_share_uris", ArrayList(handledShareUris))
         outState.putStringArrayList("recipients", ArrayList(recipients))
@@ -1424,7 +1526,7 @@ class ComposeActivity : BaseActivity() {
         cancelSuggestionFocus()
         holdToRecord.cancel()
         if (forwardToken == null) {
-            if (!isChangingConfigurations) saveNewDraft()
+            if (!isChangingConfigurations && !privateExternalShare) saveNewDraft()
         } else checkpointForward()
         super.onPause()
     }

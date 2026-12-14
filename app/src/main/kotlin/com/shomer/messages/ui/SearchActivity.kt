@@ -302,6 +302,7 @@ class SearchActivity : BaseActivity() {
             restoreResultId = row.id
             startActivity(Intent(this@SearchActivity, ThreadActivity::class.java).apply {
                 putExtra(ThreadActivity.EXTRA_CONVO_ID, row.convoId)
+                putExtra(ConversationPrivacy.EXTRA_SECURE_SOURCE, hiddenOnly)
                 putExtra(ThreadActivity.EXTRA_TARGET_MESSAGE_ID, row.id)
             })
         }

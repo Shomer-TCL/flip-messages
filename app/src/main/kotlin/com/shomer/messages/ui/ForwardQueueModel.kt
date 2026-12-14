@@ -150,7 +150,7 @@ internal class ForwardQueueModel : ViewModel() {
             val job = entry.job
             val unavailable = ForwardResult.rejected(job, ForwardRejection.UNAVAILABLE)
             val current = repo.db.messages().byId(job.messageId)
-            if (current == null || current.deletedAt != null || current.blockedByKeyword ||
+            if (current == null || current.mmsIncomplete || current.deletedAt != null || current.blockedByKeyword ||
                 current.convoId != sourceId) return unavailable
             val dest = repo.db.conversations().byId(job.chatId)
             if (dest == null || dest.hidden || dest.identity() != entry.targetHash) return unavailable

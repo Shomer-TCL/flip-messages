@@ -15,4 +15,6 @@
     <string name="restore_settings_only_protected">No changes made. Review automatic deletion, auto-reply, and carrier options in Settings.</string>
     <string name="backup_use_new_file">To protect existing backups, use Back up now to create a new file.</string>
     <string name="backup_changed_retry">Chats changed while backing up. No new backup was saved. Try again.</string>
+    <string name="restore_partial">Restore incomplete.</string>
+    <string name="backup_incomplete_mms">Backup was not saved because an MMS is still incomplete. Finish downloading it, then try again.</string>
 </resources>

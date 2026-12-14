@@ -873,6 +873,9 @@
     <string name="name_group_short_hint">Group name</string>
     <string name="seconds_short_hint">Seconds</string>
     <string name="code_short_hint">Code</string>
+    <string name="mms_retry_local">Check for missing MMS content</string>
+    <string name="mms_recovered">MMS content recovered</string>
+    <string name="mms_incomplete">MMS incomplete. Some content is not available yet.</string>
     <string name="mms_content_unavailable_short">MMS content unavailable</string>
     <string name="mms_content_unavailable">MMS content is not available yet. It may still be downloading or could not be read.</string>
     <string name="media_read_error">Could not read media. Check permission and reopen the picker.</string>
@@ -882,4 +885,5 @@
     <string name="send_unconfirmed">Send not confirmed</string>
     <string name="send_interrupted">Not sent</string>
     <string name="send_unconfirmed_explanation">The phone couldn’t confirm this send. It won’t retry automatically because the message may already have gone through.</string>
+    <string name="share_checkpoint_unavailable">Could not save or reopen this share. Your other drafts were not changed.</string>
 </resources>

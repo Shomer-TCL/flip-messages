@@ -7,7 +7,7 @@ import org.junit.Test
 class DatabaseRecoveryWiringTest {
     @Test fun knownMigrationsRemainAndUnsupportedPathsNeverReset() {
         val source = source("data/Db.kt")
-        for (old in 2..10) assertTrue(source.contains("MIGRATION_${old}_${old + 1}"))
+        for (old in 2..11) assertTrue(source.contains("MIGRATION_${old}_${old + 1}"))
         assertFalse(source.contains("fallbackToDestructiveMigration"))
         assertTrue(source.contains(".openHelperFactory(PreservingOpenHelperFactory)"))
         val recovery = source("data/DatabaseRecovery.kt")

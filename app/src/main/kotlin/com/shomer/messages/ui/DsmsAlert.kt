@@ -97,6 +97,7 @@ object DialogPolish {
      * so the very first frame already has its final size, place and focus.
      */
     fun install(d: Dialog) {
+        ConversationPrivacy.bind(d)
         // build the views now (show() then skips this); callers only set
         // listeners after create(), which still works
         runCatching { d.create() }

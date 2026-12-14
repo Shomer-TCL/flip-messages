@@ -50,13 +50,30 @@ class ScheduledDeliveryTest {
         }
     }
 
+    @Test fun rollbackAtEitherClockReadRearmsTheExactPendingRowWithoutDispatch() {
+        val repo = source("kotlin/com/shomer/messages/data/Repo.kt")
+        val claim = repo.substringAfter("private suspend fun claimScheduledSend(").substringBefore("fun rescheduleAllAlarms")
+        assertEquals(2, "earlyAlarmAt = at".toRegex().findAll(claim).count())
+        assertTrue(claim.indexOf("earlyAlarmAt?.let { rearmPendingAlarm(messageId, it) }") in
+            0 until claim.indexOf("Sender.sendMms"))
+        val rearm = repo.substringAfter("private suspend fun rearmPendingAlarm(")
+            .substringBefore("enum class ScheduleAlarmRetry")
+        assertTrue(rearm.contains("scheduleWriteMutex.withLock"))
+        assertTrue(rearm.contains("db.withTransaction"))
+        assertTrue(rearm.contains("live.status != MsgStatus.SCHEDULED"))
+        assertTrue(rearm.contains("live.scheduledAt != at"))
+        assertTrue(rearm.contains("setAlarm(messageId, at)"))
+        assertFalse(rearm.contains("claimScheduled"))
+        assertFalse(rearm.contains("restoreScheduleAlarm"))
+    }
+
     @Test fun failedAlarmIsVisibleAndOnlyAnExplicitRetryCanRearm() {
         val repo = source("kotlin/com/shomer/messages/data/Repo.kt")
         val db = source("kotlin/com/shomer/messages/data/Db.kt")
         val ui = source("kotlin/com/shomer/messages/ui/ThreadActivity.kt")
         assertTrue(db.contains("status = 14"))
         assertTrue(db.contains("scheduledAt = :at AND scheduledAt > :now"))
-        assertTrue(repo.contains("db.messages().markScheduleAlarmFailed(m.id, at)"))
+        assertTrue(repo.contains("db.messages().markScheduleAlarmFailed(messageId, at)"))
         assertTrue(repo.contains("if (db.messages().restoreScheduleAlarm(messageId, at, now) != 1)"))
         assertTrue(ui.contains("retryScheduledAlarm(m.id)"))
     }

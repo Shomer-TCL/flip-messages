@@ -48,6 +48,7 @@ object ConvoMenus {
             DsmsAlertBuilder(activity)
                 .setMessage(R.string.hide_confirm)
                 .setPositiveButton(R.string.hide) { _, _ ->
+                    ConversationPrivacy.markHiding(activity)
                     activity.lifecycleScope.launch {
                         repo.setConvoHidden(c.id, true)
                         onHidden()

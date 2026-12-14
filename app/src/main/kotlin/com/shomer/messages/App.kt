@@ -100,6 +100,7 @@ class App : Application(), ImageLoaderFactory {
             repo.backfillPartDims()
             com.shomer.messages.ui.ForwardHandoff.pruneLater(this, repo)
             com.shomer.messages.ui.ThreadShareHandoff.pruneLater(this, repo)
+            repo.scope.launch { com.shomer.messages.ui.ExternalShareSnapshot.prune(this@App) }
         }
         com.shomer.messages.util.MmsUserAgent.applyToConfig(this)
         // pre-0.9.41 conversations stored "[Photo]"-style snippets; recompute

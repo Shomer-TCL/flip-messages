@@ -49,8 +49,10 @@ private const val VISIBLE_PARTS = "SELECT p.* FROM parts p JOIN messages m ON p.
 private const val VISIBLE_MEDIA = VISIBLE_PARTS +
     " AND (p.mimeType LIKE 'image/%' OR p.mimeType LIKE 'video/%')" +
     " ORDER BY m.date DESC, p.id DESC"
-private const val RETENTION_HISTORY = "deletedAt IS NULL AND locked = 0 AND ((isMine = 0 AND read = 1) OR (isMine = 1 AND status IN (" +
+private const val RETENTION_HISTORY = "deletedAt IS NULL AND locked = 0 AND mmsIncomplete = 0 AND ((isMine = 0 AND read = 1) OR (isMine = 1 AND status IN (" +
     MsgStatus.SENT + ", " + MsgStatus.DELIVERED + ", " + MsgStatus.READ_BY_RECIPIENT + ")))"
+
+data class RetentionKey(val id: Long, val date: Long)
 
 object GroupMode {
     const val BROADCAST = 0
@@ -145,7 +147,10 @@ data class MessageEntity(
     @ColumnInfo(defaultValue = "-1") val dispatchMode: Int = -1,
     @ColumnInfo(defaultValue = "0") val incomingNoticeClaimed: Boolean = false,
     val providerFingerprint: String? = null,
-    val inboundPduDigest: String? = null
+    val inboundPduDigest: String? = null,
+    @ColumnInfo(defaultValue = "0") val mmsIncomplete: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val mmsNoticeMode: Int = 0,
+    @ColumnInfo(defaultValue = "-1") val mmsExpectedParts: Int = -1
 )
 
 @Entity(
@@ -261,6 +266,9 @@ interface ConversationDao {
 
     @Query("SELECT * FROM conversations WHERE id = :id")
     suspend fun byId(id: Long): ConversationEntity?
+
+    @Query("SELECT hidden FROM conversations WHERE id = :id")
+    fun observeHidden(id: Long): kotlinx.coroutines.flow.Flow<Boolean?>
 
     @Query("SELECT * FROM conversations WHERE convoKey = :key")
     suspend fun byKey(key: String): ConversationEntity?
@@ -476,6 +484,13 @@ interface MessageDao {
     )
     suspend fun newest(convoId: Long): MessageEntity?
 
+    // A local outbox row can be inserted after the source even when wall time moved back.
+    @Query("""SELECT EXISTS(SELECT 1 FROM messages
+        WHERE convoId IN (:sourceConvoId, :destinationConvoId) AND isMine = 1
+        AND deletedAt IS NULL AND scheduledAt IS NULL AND status NOT IN (5, 10, 12)
+        AND (date > :sourceDate OR (id > :sourceId AND (date = :sourceDate OR telephonyId IS NULL))))""")
+    suspend fun hasOutboundAfter(sourceConvoId: Long, destinationConvoId: Long, sourceId: Long, sourceDate: Long): Boolean
+
     @Query("UPDATE messages SET read = 1 WHERE convoId = :convoId AND read = 0")
     suspend fun markThreadRead(convoId: Long)
 
@@ -540,22 +555,33 @@ interface MessageDao {
     /** Read reports are allowed for this exact set of visible, locally read, received MMS only. */
     @Query("""SELECT * FROM messages WHERE convoId = :convoId AND id IN (:ids) AND read = 1
         AND deletedAt IS NULL AND blockedByKeyword = 0 AND isMine = 0 AND isMms = 1
-        AND telephonyIsMms = 1 AND telephonyId > 0 AND subId >= 0 AND date >= :since
+        AND mmsIncomplete = 0 AND telephonyIsMms = 1 AND telephonyId > 0 AND subId >= 0 AND date >= :since
         AND convoId IN (SELECT id FROM conversations WHERE hidden = 0 AND notifBlocked = 0)""")
     suspend fun readReceiptCandidates(convoId: Long, ids: List<Long>, since: Long): List<MessageEntity>
 
     @Query("SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND blockedByKeyword = 0")
     suspend fun countInConvo(convoId: Long): Int
 
-    // Only received and successfully sent history counts toward this limit.
-    // Failed, canceled, scheduled and unresolved outbound rows stay actionable.
-    @Query("""SELECT * FROM messages WHERE convoId = :convoId AND """ + RETENTION_HISTORY +
-        " ORDER BY date DESC, id DESC LIMIT -1 OFFSET :keep")
-    suspend fun messagesBeyondKeep(convoId: Long, keep: Int): List<MessageEntity>
+    // Use one high-water ID and page by date/id. Never materialize every
+    // old row or use a changing OFFSET after deleting a page.
+    @Query("SELECT COALESCE(MAX(id), 0) FROM messages")
+    suspend fun retentionLatestId(): Long
+
+    @Query("SELECT id, date FROM messages WHERE convoId = :convoId AND id <= :maxId AND " + RETENTION_HISTORY +
+        " ORDER BY date DESC, id DESC LIMIT 1 OFFSET :offset")
+    suspend fun retentionAnchor(convoId: Long, maxId: Long, offset: Int): RetentionKey?
+
+    @Query("SELECT id, date FROM messages WHERE convoId = :convoId AND id <= :maxId AND " + RETENTION_HISTORY +
+        " AND (date < :date OR (date = :date AND id < :id)) ORDER BY date DESC, id DESC LIMIT :limit")
+    suspend fun retentionPage(convoId: Long, maxId: Long, date: Long, id: Long, limit: Int): List<RetentionKey>
 
     @Query("SELECT * FROM messages WHERE id = :id AND " + RETENTION_HISTORY)
     suspend fun retentionVictim(id: Long): MessageEntity?
 
+    @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE convoId = :convoId AND id <= :maxId AND " +
+        RETENTION_HISTORY + " AND (date > :date OR (date = :date AND id > :id)) " +
+        " ORDER BY date DESC, id DESC LIMIT 1 OFFSET :offset)")
+    suspend fun stillBeyondRetention(convoId: Long, maxId: Long, date: Long, id: Long, offset: Int): Boolean
 
     @Query(
         """SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL
@@ -584,8 +610,8 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE isMine = 1 AND address LIKE '%@%' AND date >= :cutoff ORDER BY date DESC")
     suspend fun ownEmailSince(cutoff: Long): List<MessageEntity>
 
-    @Query("SELECT id FROM messages WHERE deletedAt IS NOT NULL AND deletedAt < :cutoff")
-    suspend fun expiredBinIds(cutoff: Long): List<Long>
+    @Query("SELECT id FROM messages WHERE id > :after AND id <= :maxId AND deletedAt < :cutoff ORDER BY id LIMIT :limit")
+    suspend fun expiredBinPage(cutoff: Long, after: Long, maxId: Long, limit: Int): List<Long>
 
     @Query(
         """SELECT m.id AS id, m.convoId AS convoId, m.body AS body, m.date AS date, m.deletedAt AS deletedAt,
@@ -634,8 +660,28 @@ interface MessageDao {
     suspend fun byTelephonyMms(tId: Long): MessageEntity?
 
     @Query("""UPDATE messages SET incomingNoticeClaimed = 1 WHERE id = :id AND isMine = 0
-        AND deletedAt IS NULL AND read = 0 AND incomingNoticeClaimed = 0""")
+        AND deletedAt IS NULL AND read = 0 AND incomingNoticeClaimed = 0 AND mmsIncomplete = 0""")
     suspend fun claimIncomingNotice(id: Long): Int
+
+    @Query("UPDATE messages SET blockedByKeyword = 1 WHERE id = :id AND deletedAt IS NULL")
+    suspend fun blockByKeyword(id: Long)
+
+    @Query("""UPDATE messages SET mmsIncomplete = :incomplete
+        WHERE id = :id AND providerFingerprint = :fingerprint AND deletedAt IS NULL""")
+    suspend fun setMmsIncomplete(id: Long, fingerprint: String, incomplete: Boolean)
+
+    @Query("""UPDATE messages SET mmsNoticeMode = :mode
+        WHERE id = :id AND providerFingerprint = :fingerprint AND deletedAt IS NULL AND mmsNoticeMode = 0""")
+    suspend fun rememberMmsNotice(id: Long, fingerprint: String, mode: Int)
+
+    @Query("""UPDATE messages SET mmsExpectedParts = :count, mmsIncomplete = 1
+        WHERE id = :id AND providerFingerprint = :fingerprint AND deletedAt IS NULL AND mmsExpectedParts < 0""")
+    suspend fun requireMmsParts(id: Long, fingerprint: String, count: Int)
+
+    @Query("""SELECT EXISTS(SELECT 1 FROM messages WHERE telephonyId = :providerId
+        AND telephonyIsMms = 1 AND isMine = 0 AND deletedAt IS NULL AND mmsNoticeMode != 0
+        AND incomingNoticeClaimed = 0 AND read = 0 AND mmsIncomplete = 0)""")
+    suspend fun hasDeferredMmsNotice(providerId: Long): Boolean
 
     @Query("SELECT * FROM messages WHERE telephonyId = :tId AND telephonyIsMms = :isMms LIMIT 1")
     suspend fun byTelephonyId(tId: Long, isMms: Boolean): MessageEntity?
@@ -996,7 +1042,7 @@ val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
         ConversationEntity::class, MessageEntity::class, PartEntity::class,
         ElementEntity::class, KeywordEntity::class, ContactNameEntity::class, MessageFts::class, OutgoingDispatch::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = false
 )
 abstract class AppDb : RoomDatabase() {
@@ -1017,10 +1063,18 @@ abstract class AppDb : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_11_12 = object : androidx.room.migration.Migration(11, 12) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN mmsIncomplete INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN mmsNoticeMode INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN mmsExpectedParts INTEGER NOT NULL DEFAULT -1")
+            }
+        }
+
         @Volatile private var instance: AppDb? = null
         fun get(context: Context): AppDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, AppDb::class.java, "dsms.db")
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12)
                 .openHelperFactory(PreservingOpenHelperFactory)
                 .build().also { instance = it }
         }

@@ -176,9 +176,12 @@ internal object DraftBackup {
                 dest.outputStream().use { writeFile(File(stage, part.entry), it, part.size) }
                 Triple(dest.absolutePath, part.mime, part.name)
             }
-            installed = prefs.installDraftIfEmpty(target, draft.text, DraftPrompt.encode(moved),
-                draft.start, draft.end, draft.recipients, draft.query, draft.groupMode)
-            if (installed) Install.RESTORED else Install.KEPT_LOCAL
+            when (prefs.installDraftResult(target, draft.text, DraftPrompt.encode(moved),
+                draft.start, draft.end, draft.recipients, draft.query, draft.groupMode, durable = true)) {
+                Prefs.DraftInstall.INSTALLED -> { installed = true; Install.RESTORED }
+                Prefs.DraftInstall.KEPT_LOCAL -> Install.KEPT_LOCAL
+                Prefs.DraftInstall.WRITE_FAILED -> Install.FAILED
+            }
         } catch (_: java.io.IOException) {
             Install.FAILED
         } catch (_: SecurityException) {

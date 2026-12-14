@@ -355,6 +355,12 @@ class MessageAdapter(
                 R.drawable.ic_download_small, 0, 0, 0
             )
             holder.b.body.compoundDrawablePadding = dp(6)
+        } else if (m.mmsIncomplete) {
+            holder.b.body.visibility = View.VISIBLE
+            val label = ctx.getString(R.string.mms_incomplete)
+            holder.b.body.text = if (m.body.isBlank()) label else m.body + "\n" + label
+            holder.b.body.setCompoundDrawablesWithIntrinsicBounds(0, 0, 0, 0)
+            holder.b.body.compoundDrawablePadding = 0
         } else if (m.body.isNotBlank()) {
             holder.b.body.visibility = View.VISIBLE
             holder.b.body.text = m.body

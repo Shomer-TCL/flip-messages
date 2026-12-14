@@ -35,9 +35,12 @@ class InboxScheduleAndViewportWiringTest {
         val rearm = repo.substringAfter("private suspend fun rearmSchedules")
             .substringBefore("enum class ScheduleAlarmRetry")
         assertTrue(rearm.contains("if (!futureOnly) fireScheduled(m.id)"))
-        assertTrue(rearm.contains("(futureOnly && at <= System.currentTimeMillis())"))
-        assertTrue(rearm.contains("setAlarm(m.id, at)"))
+        assertTrue(rearm.contains("rearmPendingAlarm(m.id, at, strictlyFuture = futureOnly)"))
         assertTrue(rearm.split("fireScheduled(").size == 2)
+        val registerOnly = rearm.substringAfter("private suspend fun rearmPendingAlarm(")
+        assertTrue(registerOnly.contains("(strictlyFuture && at <= System.currentTimeMillis())"))
+        assertTrue(registerOnly.contains("setAlarm(messageId, at)"))
+        assertTrue(!registerOnly.contains("fireScheduled"))
     }
 
     @Test fun statePrefersExactVisibleThreadAnchorOverOldLaunchIntent() {

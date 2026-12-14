@@ -43,4 +43,23 @@ class AutoReplyDispatchGateTest {
         val acceptAt = queue.indexOf("evidence?.acceptedId = id")
         assertTrue(armAt in 0 until insertAt && acceptAt > insertAt)
     }
+    @Test fun sourceDestinationAndManualReplyChecksRunInTheOutboxTransaction() {
+        val repo = source("kotlin/com/shomer/messages/data/Repo.kt")
+        val dao = source("kotlin/com/shomer/messages/data/Db.kt")
+        val admission = repo.substringAfter("evidence = evidence, autoReplyAdmission = {")
+            .substringBefore("})")
+        assertTrue(admission.contains("sameAutoReplySource(msg, latest)"))
+        assertTrue(admission.contains("db.messages().newest(source.id)?.id == latest.id"))
+        assertTrue(admission.contains("!db.messages().hasOutboundAfter(source.id, target.id, latest.id, latest.date)"))
+        assertTrue(admission.contains("!target.isGroup"))
+        assertTrue(admission.contains("target.matchesForwardTarget(destination)"))
+        assertTrue(admission.contains("target.addressList().singleOrNull()"))
+        assertTrue(admission.contains("AutoReply.decide(prefs, source, latest) == action"))
+        assertTrue(dao.contains("convoId IN (:sourceConvoId, :destinationConvoId)"))
+        assertTrue(dao.contains("date = :sourceDate OR telephonyId IS NULL"))
+        val queue = repo.substringAfter("private suspend fun queueText(").substringBefore("private suspend fun queueAttachment(")
+        val transaction = queue.substringAfter("else db.withTransaction {").substringBefore("} ?: return null")
+        assertTrue(transaction.indexOf("if (!autoReplyAdmission())") in 0 until transaction.indexOf("insertOutbox()"))
+        assertTrue(queue.indexOf("evidence?.acceptedId = id") > queue.indexOf("} ?: return null"))
+    }
 }

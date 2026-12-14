@@ -1450,6 +1450,7 @@ class HiddenConversationsActivity : SimpleListActivity() {
     override fun titleRes(): Int = R.string.hidden_title
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         super.onCreate(savedInstanceState)
         binding.list.adapter = adapter
         binding.btnAction.visibility = View.VISIBLE
@@ -1475,7 +1476,8 @@ class HiddenConversationsActivity : SimpleListActivity() {
             .setItems(options) { _, which ->
                 when (which) {
                     0 -> startActivity(Intent(this, ThreadActivity::class.java)
-                        .putExtra(ThreadActivity.EXTRA_CONVO_ID, c.id))
+                        .putExtra(ThreadActivity.EXTRA_CONVO_ID, c.id)
+                        .putExtra(com.shomer.messages.ui.ConversationPrivacy.EXTRA_SECURE_SOURCE, true))
                     1 -> lifecycleScope.launch {
                         repo.setConvoHidden(c.id, false)
                         load()

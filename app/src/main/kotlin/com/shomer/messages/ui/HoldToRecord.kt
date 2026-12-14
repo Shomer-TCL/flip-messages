@@ -3,7 +3,6 @@ package com.shomer.messages.ui
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
-import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -19,7 +18,6 @@ import android.widget.EditText
 import android.widget.Toast
 import com.shomer.messages.R
 import com.shomer.messages.util.Prefs
-import java.io.File
 
 /**
  * One physical hold records a voice note. Only that uncanceled release
@@ -32,35 +30,26 @@ class HoldToRecord(
     private val onTap: () -> Unit = {},
     private val maxBytes: () -> Long = { VoiceRecordingBudget.available(activity) }
 ) {
-    private data class Clip(val file: File, val mime: String, val name: String, val budget: Long)
-    private data class Capture(val recorder: MediaRecorder, val clip: Clip, val startedAt: Long)
-
     private val handler = Handler(Looper.getMainLooper())
     private val press = VoicePress()
     private var field: EditText? = null
     private var pendingStart: Runnable? = null
-    private var capture: Capture? = null
-    private var sealedClip: Clip? = null
+    private var capture: VoiceCapture? = null
+    private var startedAt: Long? = null
+    private var sealedClip: VoiceCapture.Clip? = null
+    private var released = false
     private var canceledBack: VoicePress.Key? = null
     private var indicator: View? = null
     private var timerText: TextView? = null
     private var dotView: View? = null
     private val tick = object : Runnable {
         override fun run() {
-            val live = capture ?: return
-            if (!fieldStillOwnsGesture() || live.recorder.captureSilenced()) {
+            val start = startedAt ?: return
+            if (!fieldStillOwnsGesture()) {
                 cancel()
                 return
             }
-            val elapsed = SystemClock.elapsedRealtime() - live.startedAt
-            if (elapsed >= MAX_DURATION_MS ||
-                live.clip.file.length() >= live.clip.budget - VoiceRecordingBudget.SEAL_RESERVE
-            ) {
-                // Stop immediately at the limit, but never attach without release.
-                seal()
-                return
-            }
-            val sec = (elapsed / 1000).toInt()
+            val sec = ((SystemClock.elapsedRealtime() - start) / 1000).toInt()
             timerText?.text = fmt(sec)
             dotView?.alpha = if (sec % 2 == 0) 1f else 0.25f
             handler.postDelayed(this, 200)
@@ -83,7 +72,7 @@ class HoldToRecord(
                 if (event.action == KeyEvent.ACTION_UP) canceledBack = null
                 return true
             }
-            if (event.action == KeyEvent.ACTION_DOWN && press.active) {
+            if (event.action == KeyEvent.ACTION_DOWN && (press.active || released)) {
                 cancel()
                 if (event.keyCode == KeyEvent.KEYCODE_BACK) {
                     canceledBack = key
@@ -124,11 +113,10 @@ class HoldToRecord(
                     fieldStillOwnsGesture() && !event.isCanceled && event.repeatCount == 0)
                 if (!owned) return release == VoicePress.Release.CONSUME || focusedField() != null
                 clearPendingStart()
-                field = null
                 when (release) {
-                    VoicePress.Release.TAP -> { discard(); onTap() }
-                    VoicePress.Release.ATTACH -> attach()
-                    else -> discard()
+                    VoicePress.Release.TAP -> { cancel(); onTap() }
+                    VoicePress.Release.ATTACH -> releaseCapture()
+                    else -> cancel()
                 }
                 return true
             }
@@ -156,117 +144,72 @@ class HoldToRecord(
             return
         }
         val format = Prefs.get(activity).voiceFormat
-        val ext = when (format) { "amr" -> "amr"; "3gp" -> "3gp"; else -> "m4a" }
-        val mime = when (format) { "amr" -> "audio/amr"; "3gp" -> "audio/3gpp"; else -> "audio/mp4" }
-        val stamp = java.text.SimpleDateFormat("MMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
-        var outFile: File? = null
-        var pending: MediaRecorder? = null
-        try {
-            val directory = File(activity.filesDir, "parts").apply { mkdirs() }
-            val file = File.createTempFile("Voice_${stamp}_", ".$ext", directory)
-            outFile = file
-            @Suppress("DEPRECATION") val r = MediaRecorder()
-            pending = r
-            r.setAudioSource(MediaRecorder.AudioSource.MIC)
-            when (format) {
-                "amr" -> {
-                    r.setOutputFormat(MediaRecorder.OutputFormat.AMR_NB)
-                    r.setAudioEncoder(MediaRecorder.AudioEncoder.AMR_NB)
-                }
-                "3gp" -> {
-                    r.setOutputFormat(MediaRecorder.OutputFormat.THREE_GPP)
-                    r.setAudioEncoder(MediaRecorder.AudioEncoder.AMR_NB)
-                }
-                else -> {
-                    r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                    r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                    r.setAudioChannels(1)
-                    r.setAudioSamplingRate(16000)
-                    r.setAudioEncodingBitRate(24000)
-                }
-            }
-            r.setOutputFile(file.absolutePath)
-            // Native limits are backstops; the regular tick stops a little
-            // early so there is space to finalize the media container.
-            r.setMaxDuration((MAX_DURATION_MS + 1000).toInt())
-            r.setMaxFileSize(budget)
-            r.setOnInfoListener { _, what, _ ->
-                if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED ||
-                    what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED
-                ) handler.post { if (capture?.recorder === r) seal() }
-            }
-            r.setOnErrorListener { _, _, _ -> handler.post {
-                if (capture?.recorder === r) {
-                    cancel()
-                    DsmsToast.makeText(activity, R.string.rec_failed, Toast.LENGTH_SHORT).show()
-                }
-            } }
-            r.prepare()
-            r.start()
-            capture = Capture(r, Clip(file, mime, "Voice_${stamp}.$ext", budget), SystemClock.elapsedRealtime())
-            pending = null
-            if (!fieldStillOwnsGesture()) { cancel(); return }
-            field?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            showIndicator()
-        } catch (_: Exception) {
-            runCatching { pending?.release() }
-            discard()
-            runCatching { outFile?.delete() }
-            DsmsToast.makeText(activity, R.string.rec_failed, Toast.LENGTH_SHORT).show()
-        }
+        val take = VoiceCapture(activity, format, budget, ::started, ::finished)
+        capture = take
+        take.start()
     }
 
-    private fun finishCapture(): Clip? {
-        hideIndicator()
-        val live = capture ?: return null
+    private fun started(take: VoiceCapture, at: Long) {
+        if (capture !== take || released) return
+        if (!fieldStillOwnsGesture()) { cancel(); return }
+        startedAt = at
+        field?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        showIndicator()
+    }
+
+    private fun finished(take: VoiceCapture, clip: VoiceCapture.Clip?, seconds: Int, failure: VoiceCapture.Failure?) {
+        if (capture !== take) { VoiceCapture.delete(clip); return }
         capture = null
-        val silenced = live.recorder.captureSilenced()
-        val stopped = runCatching { live.recorder.stop() }.isSuccess
-        runCatching { live.recorder.release() }
-        val clip = live.clip
-        if (!silenced && stopped && clip.file.length() in 1..clip.budget) return clip
-        runCatching { clip.file.delete() }
-        return null
-    }
-
-    private fun seal() {
-        val live = capture ?: return
-        val seconds = ((SystemClock.elapsedRealtime() - live.startedAt) / 1000).toInt()
-        sealedClip = finishCapture()
-        if (sealedClip != null) {
-            showIndicator(seconds, running = false)
-        } else {
-            DsmsToast.makeText(activity, R.string.rec_failed, Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun attach() {
-        val hadCapture = capture != null
-        val clip = sealedClip ?: finishCapture()
+        startedAt = null
         hideIndicator()
-        sealedClip = null
+        if (!fieldStillOwnsGesture()) { VoiceCapture.delete(clip); cancel(); return }
         if (clip == null) {
-            if (hadCapture) DsmsToast.makeText(activity, R.string.hold_rec_too_short, Toast.LENGTH_SHORT).show()
-            return
+            val wasReleased = released
+            cancel()
+            if (failure != VoiceCapture.Failure.SHORT || wasReleased) {
+                val res = if (failure == VoiceCapture.Failure.SHORT) R.string.hold_rec_too_short else R.string.rec_failed
+                DsmsToast.makeText(activity, res, Toast.LENGTH_SHORT).show()
+            }
+        } else if (released) {
+            attach(clip)
+        } else {
+            sealedClip = clip
+            showIndicator(seconds, running = false)
         }
+    }
+
+    private fun releaseCapture() {
+        released = true
+        hideIndicator()
+        val clip = sealedClip
+        sealedClip = null
+        if (clip != null) attach(clip) else capture?.seal() ?: cancel()
+    }
+
+    private fun attach(clip: VoiceCapture.Clip) {
+        cancel()
         val limit = runCatching { maxBytes() }.getOrDefault(0)
-        if (clip.file.length() !in 1..limit) {
-            runCatching { clip.file.delete() }
+        if (clip.bytes !in 1..limit) {
+            VoiceCapture.delete(clip)
             DsmsToast.makeText(activity, R.string.voice_note_no_room, Toast.LENGTH_SHORT).show()
             return
         }
         try {
             onDone(clip.file.absolutePath, clip.mime, clip.name)
         } catch (_: Exception) {
-            runCatching { clip.file.delete() }
+            VoiceCapture.delete(clip)
             DsmsToast.makeText(activity, R.string.rec_failed, Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun discard() {
-        finishCapture()?.file?.let { runCatching { it.delete() } }
-        sealedClip?.file?.let { runCatching { it.delete() } }
+        hideIndicator()
+        capture?.discard()
+        capture = null
+        startedAt = null
+        VoiceCapture.delete(sealedClip)
         sealedClip = null
+        released = false
     }
 
     /**
@@ -340,7 +283,4 @@ class HoldToRecord(
 
     private fun fmt(sec: Int) = "%d:%02d".format(sec / 60, sec % 60)
 
-    companion object {
-        private const val MAX_DURATION_MS = 180_000L
-    }
 }

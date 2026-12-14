@@ -50,3 +50,28 @@ internal class RestoreSmsInventory(expected: Map<RestoreSmsKey, IntArray>) {
         }
     }
 }
+
+/** Restore-created/previously counted rows are never available as late stock. */
+internal class LateSmsRestoreStock {
+    private val excluded = HashSet<Long>()
+
+    fun exclude(id: Long) { excluded.add(id) }
+
+    fun newScan() = Scan()
+
+    inner class Scan {
+        private val pending = HashMap<Pair<RestoreSmsKey, RestoreReadFlags>, ArrayDeque<Long>>()
+
+        fun offer(id: Long, key: RestoreSmsKey, flags: RestoreReadFlags) {
+            if (id !in excluded) pending.getOrPut(key to flags) { ArrayDeque() }.addLast(id)
+        }
+
+        fun take(key: RestoreSmsKey, flags: RestoreReadFlags): Boolean {
+            val rows = pending[key to flags] ?: return false
+            while (rows.isNotEmpty()) {
+                if (excluded.add(rows.removeFirst())) return true
+            }
+            return false
+        }
+    }
+}

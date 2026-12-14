@@ -263,12 +263,20 @@ class Prefs(context: Context) {
 
     /** Import can only occupy an empty slot. Bump its generation so a composer
      * that opened before the restore cannot overwrite the newly restored draft. */
+    internal enum class DraftInstall { INSTALLED, KEPT_LOCAL, WRITE_FAILED }
+
     internal fun installDraftIfEmpty(
         convoId: Long, text: String, attachments: String, start: Int, end: Int,
         recipients: String?, recipientQuery: String, groupMode: Int?, durable: Boolean = false
-    ): Boolean = synchronized(draftGuard) {
+    ): Boolean = installDraftResult(convoId, text, attachments, start, end, recipients,
+        recipientQuery, groupMode, durable) == DraftInstall.INSTALLED
+
+    internal fun installDraftResult(
+        convoId: Long, text: String, attachments: String, start: Int, end: Int,
+        recipients: String?, recipientQuery: String, groupMode: Int?, durable: Boolean
+    ): DraftInstall = synchronized(draftGuard) {
         val current = storedDraft(convoId)
-        if (current.hasContent) return@synchronized false
+        if (current.hasContent) return@synchronized DraftInstall.KEPT_LOCAL
         val editor = sp.edit().putLong("draft_generation_$convoId", current.generation + 1L)
             .putString("draft_$convoId", text).putString("draft_att_$convoId", attachments)
             .putInt("draft_start_$convoId", start.coerceIn(0, text.length))
@@ -278,8 +286,8 @@ class Prefs(context: Context) {
             .putInt("draft_group_mode_$convoId", groupMode ?: -1)
         if (!durable) {
             editor.apply()
-            true
-        } else if (editor.commit()) true
+            DraftInstall.INSTALLED
+        } else if (editor.commit()) DraftInstall.INSTALLED
         else {
             // Failed commit changes SharedPreferences' in-memory map before
             // returning false. Restore the prior empty slot under the same lock.
@@ -291,7 +299,7 @@ class Prefs(context: Context) {
                 .putString("draft_recipients_$convoId", current.recipients)
                 .putString("draft_recipient_query_$convoId", current.recipientQuery)
                 .putInt("draft_group_mode_$convoId", current.groupMode ?: -1).commit()
-            false
+            DraftInstall.WRITE_FAILED
         }
     }
 

@@ -246,29 +246,57 @@ class Repo private constructor(private val context: Context) {
         }
     }
 
-    private suspend fun trimCompletedHistory(convoId: Long, keep: Int): Boolean = restoreInterlock.retain(false) {
-        if (keep < 1) return@retain false
+    private suspend fun trimCompletedHistory(convoId: Long, keep: Int): Boolean = withContext(Dispatchers.IO) {
+        val prefs = Prefs.get(context)
+        if (keep < 1 || !prefs.autoDeleteOld || prefs.autoDeleteKeep != keep) return@withContext false
+        val messages = db.messages()
+        val maxId = messages.retentionLatestId()
+        var cursor = messages.retentionAnchor(convoId, maxId, keep - 1) ?: return@withContext false
         var changed = false
-        for (m in db.messages().messagesBeyondKeep(convoId, keep)) {
-            val parts = db.withTransaction {
-                // A user can lock a row while an older victim snapshot is in
-                // flight. Recheck before touching its files or provider copy.
-                val current = db.messages().retentionVictim(m.id) ?: return@withTransaction null
-                if (current.convoId != convoId) return@withTransaction null
-                val owned = db.parts().byMessage(current.id)
-                // Automatic retention must not claim a deletion that the phone refused.
-                if (!deleteFromTelephony(current)) return@withTransaction null
-                db.parts().deleteByMessage(current.id)
-                db.elements().deleteByMessage(current.id)
-                db.messages().hardDelete(current.id)
-                owned
-            } ?: continue
-            changed = true
-            for (part in parts) {
-                if (db.parts().countByPath(part.filePath) == 0) runCatching { File(part.filePath).delete() }
+        while (prefs.autoDeleteOld && prefs.autoDeleteKeep == keep && !restoreInterlock.restoring) {
+            val page = messages.retentionPage(convoId, maxId, cursor.date, cursor.id, 32)
+            if (page.isEmpty()) break
+            // Advance even if a locked, unread, or unwritable row was skipped.
+            // A later pass can look again without this pass looping on it.
+            cursor = page.last()
+            for (candidate in page) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (!prefs.autoDeleteOld || prefs.autoDeleteKeep != keep || restoreInterlock.restoring) break
+                val deleted = restoreInterlock.retain(false) {
+                    attachmentStorageMutex.withLock {
+                        val parts = db.withTransaction {
+                            if (!prefs.autoDeleteOld || prefs.autoDeleteKeep != keep) return@withTransaction null
+                            val current = messages.retentionVictim(candidate.id) ?: return@withTransaction null
+                            if (current.convoId != convoId || current.date != candidate.date ||
+                                !messages.stillBeyondRetention(convoId, maxId, current.date, current.id, keep - 1)
+                            ) return@withTransaction null
+                            val owned = db.parts().byMessage(current.id)
+                            if (!deleteFromTelephony(current)) return@withTransaction null
+                            db.parts().deleteByMessage(current.id)
+                            db.elements().deleteByMessage(current.id)
+                            messages.hardDelete(current.id)
+                            owned
+                        } ?: return@withLock false
+                        discardUnreferencedRetentionParts(parts, prefs)
+                        true
+                    }
+                }
+                changed = changed || deleted
             }
         }
         changed
+    }
+
+    /** Call only while holding attachmentStorageMutex and after deleting the durable references. */
+    private suspend fun discardUnreferencedRetentionParts(parts: List<PartEntity>, prefs: Prefs) {
+        for (part in parts) {
+            val file = runCatching { localAttachment(part) }.getOrNull() ?: continue
+            if (db.parts().countByPath(part.filePath) == 0 &&
+                (file.path == part.filePath || db.parts().countByPath(file.path) == 0)
+            ) prefs.ifNoDraftPartReference(part.filePath) {
+                prefs.ifNoDraftPartReference(file.path) { runCatching { file.delete() }.getOrDefault(false) }
+            }
+        }
     }
 
     private fun senderNameOf(m: MessageEntity, convo: ConversationEntity?): String {
@@ -323,6 +351,7 @@ class Repo private constructor(private val context: Context) {
     }
 
     private suspend fun snippetFor(m: MessageEntity): String {
+        if (m.mmsIncomplete) return context.getString(com.shomer.messages.R.string.mms_incomplete)
         if (MmsStub.isStub(m.body)) return context.getString(
             com.shomer.messages.R.string.snippet_mms_pending)
         if (m.body.isNotBlank()) {
@@ -404,6 +433,8 @@ class Repo private constructor(private val context: Context) {
 
     /** Store an incoming SMS. Also writes it to the system provider (default-app duty).
      *  Returns the stored message + its conversation, or null when the sender is number-blocked. */
+    internal suspend fun withRestoreSmsWrite(write: () -> Unit) = smsInsertMutex.withLock { write() }
+
     suspend fun receiveSms(
         address: String, body: String, date: Long, subId: Int, sentAt: Long = 0L, pduDigest: String? = null
     ): Pair<MessageEntity, ConversationEntity>? = withContext(Dispatchers.IO) {
@@ -495,8 +526,9 @@ class Repo private constructor(private val context: Context) {
                 autoReplyMutex.withLock {
                     val live = db.messages().byId(msg.id) ?: return@withLock
                     val current = db.conversations().byId(convo.id) ?: return@withLock
-                    if (live.convoId != current.id || live.deletedAt != null || live.isMine ||
-                        live.blockedByKeyword || current.hidden || NotesChat.isNotes(current) ||
+                    if (!sameAutoReplySource(msg, live) || live.convoId != current.id || live.deletedAt != null ||
+                        live.isMine || live.blockedByKeyword || current.hidden || NotesChat.isNotes(current) ||
+                        current.isGroup != convo.isGroup || !current.matchesForwardTarget(convo) ||
                         db.messages().newest(current.id)?.id != live.id ||
                         !Sender.canUseSubscription(context, live.subId)
                     ) return@withLock
@@ -517,7 +549,22 @@ class Repo private constructor(private val context: Context) {
                     )
                     queueText(destination.id, action.text, null, requiredLine = live.subId,
                         exactRecipient = sender, explainBlocked = false, forwardTarget = destination,
-                        evidence = evidence)
+                        evidence = evidence, autoReplyAdmission = {
+                            val latest = db.messages().byId(live.id)
+                            val source = db.conversations().byId(current.id)
+                            val target = db.conversations().byId(destination.id)
+                            latest != null && source != null && target != null &&
+                                sameAutoReplySource(msg, latest) && !source.hidden && !NotesChat.isNotes(source) &&
+                                source.isGroup == current.isGroup && source.matchesForwardTarget(current) &&
+                                !target.isGroup && !NotesChat.isNotes(target) && target.matchesForwardTarget(destination) &&
+                                target.addressList().singleOrNull()?.let(AutoReply::key) == AutoReply.key(sender) &&
+                                AutoReply.senderForReply(prefs, source, latest) == sender &&
+                                db.messages().newest(source.id)?.id == latest.id &&
+                                !db.messages().hasOutboundAfter(source.id, target.id, latest.id, latest.date) &&
+                                chooseOutgoingLine(latest.subId, explain = false) == latest.subId &&
+                                !isNumberBlocked(sender) && !matchesKeyword(latest.body, sender) &&
+                                AutoReply.decide(prefs, source, latest) == action
+                        })
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -528,38 +575,72 @@ class Repo private constructor(private val context: Context) {
         }
     }
 
-    /** Follow the exact provider result. An observer may already have imported
-     * the row, but only one live callback can claim its notification. */
-    suspend fun notePersistedIncomingMms(messageUri: Uri, manualDownload: Boolean = false) = withContext(Dispatchers.IO) {
-        if (messageUri.scheme != "content" || messageUri.authority != "mms") return@withContext
-        val mmsId = messageUri.lastPathSegment?.toLongOrNull()?.takeIf { it > 0 } ?: return@withContext
-        val source = ProviderMessageIdentity.read(context, true, mmsId) ?: return@withContext
-        // Verify eligibility from the same capture used to pin the provider identity.
+    // Read/notification/element metadata may change during the delay; the actual incoming message may not.
+    private fun sameAutoReplySource(original: MessageEntity, live: MessageEntity): Boolean =
+        !live.mmsIncomplete && original.id == live.id && original.convoId == live.convoId && original.address == live.address &&
+            original.body == live.body && original.date == live.date && original.subId == live.subId &&
+            original.isMms == live.isMms && original.telephonyId == live.telephonyId &&
+            original.providerFingerprint == live.providerFingerprint && original.inboundPduDigest == live.inboundPduDigest
+
+    /** True means the exact local payload is complete. A durable callback
+     * intent carries the original manual/automatic decision across retries. */
+    suspend fun notePersistedIncomingMms(messageUri: Uri, manualDownload: Boolean = false,
+        expectedParts: Int? = null): Boolean {
+        if (messageUri.scheme != "content" || messageUri.authority != "mms") return false
+        val mmsId = messageUri.lastPathSegment?.toLongOrNull()?.takeIf { it > 0 } ?: return false
+        return finishIncomingMms(mmsId, if (manualDownload) NativeMmsRead.MANUAL else NativeMmsRead.AUTOMATIC, expectedParts)
+    }
+
+    private suspend fun finishIncomingMms(mmsId: Long, callback: Int? = null, expectedParts: Int? = null): Boolean = withContext(Dispatchers.IO) {
+        val source = ProviderMessageIdentity.read(context, true, mmsId) ?: return@withContext false
         if (!source.isIncoming || source.cells["m_type"]?.toIntOrNull() !=
             com.google.android.mms.pdu_alt.PduHeaders.MESSAGE_TYPE_RETRIEVE_CONF ||
             com.shomer.messages.util.BroadcastCopies.suppressed(context, source)
-        ) return@withContext
+        ) return@withContext false
         val date = source.cells["date"]?.toLongOrNull()
-            ?.takeIf { it in 1L..(Long.MAX_VALUE / 1000) }?.times(1000) ?: return@withContext
+            ?.takeIf { it in 1L..(Long.MAX_VALUE / 1000) }?.times(1000) ?: return@withContext false
         val fingerprint = source.fingerprint
-        val result = mmsIngestMutex.withLock {
-            val inbox = Telephony.Mms.MESSAGE_BOX_INBOX
-            val ingested = ingestMmsLocked(mmsId, date, inbox, bulk = false,
-                expectedFingerprint = fingerprint)
+        var notice: Triple<MessageEntity, ConversationEntity, Boolean>? = null
+        val complete = mmsIngestMutex.withLock {
+            val ingested = if (callback == null) null else ingestMmsLocked(mmsId, date,
+                Telephony.Mms.MESSAGE_BOX_INBOX, bulk = false, expectedFingerprint = fingerprint, expectedParts = expectedParts)
             val msg = (ingested?.first ?: linkedProviderRow(source))
                 ?.takeIf { !it.isMine && !MmsStub.isStub(it.body) && it.deletedAt == null &&
-                    it.providerFingerprint == fingerprint } ?: return@withLock null
-            // Even a linked row may now be stale after a separate provider writer.
-            val current = ProviderMessageIdentity.read(context, true, mmsId)
-            if (current != source) return@withLock null
-            val convo = ingested?.second ?: db.conversations().byId(msg.convoId) ?: return@withLock null
-            if (db.messages().claimIncomingNotice(msg.id) != 1) null else msg to convo
-        } ?: return@withContext
-        val (msg, convo) = result
-        if (!msg.blockedByKeyword && !manualDownload) {
-            com.shomer.messages.notify.NotificationHelper.notifyMessage(context, convo, msg)
+                    it.providerFingerprint == fingerprint } ?: return@withLock false
+            if (!ownsNativeMms(source)) return@withLock false
+            if (callback != null) db.messages().rememberMmsNotice(msg.id, fingerprint, callback)
+            val mode = if (msg.mmsNoticeMode != 0) msg.mmsNoticeMode else callback
+            if (msg.mmsIncomplete) return@withLock false
+            if (mode != null) {
+                val convo = ingested?.second ?: db.conversations().byId(msg.convoId)
+                if (convo != null && db.messages().claimIncomingNotice(msg.id) == 1)
+                    notice = Triple(msg, convo, mode == NativeMmsRead.MANUAL)
+            }
+            true
         }
-        maybeAutoReply(convo, msg)
+        notice?.let { (msg, convo, manual) ->
+            if (!msg.blockedByKeyword && !manual)
+                com.shomer.messages.notify.NotificationHelper.notifyMessage(context, convo, msg)
+            maybeAutoReply(convo, msg)
+        }
+        complete
+    }
+
+    /** An explicit local retry never starts a second carrier transfer. */
+    suspend fun retryIncompleteMms(localId: Long): Boolean = withContext(Dispatchers.IO) {
+        val before = db.messages().byId(localId)?.takeIf { it.deletedAt == null && it.mmsIncomplete }
+            ?: return@withContext false
+        val id = before.telephonyId ?: return@withContext false
+        val source = ProviderMessageIdentity.read(context, true, id)
+            ?.takeIf { it.fingerprint == before.providerFingerprint } ?: return@withContext false
+        mmsIngestMutex.withLock {
+            val current = db.messages().byId(localId)
+                ?.takeIf { it.deletedAt == null && it.mmsIncomplete && it.providerFingerprint == source.fingerprint }
+            if (current != null) healExistingMms(current, source)
+        }
+        val complete = db.messages().byId(localId)?.let { !it.mmsIncomplete && it.deletedAt == null } == true
+        if (complete && source.isIncoming && finishIncomingMms(id)) MmsPushReceiver.finishLocalRecovery(context, id)
+        complete
     }
 
     /** Record a number as belonging to THIS phone (learned from sent messages). */
@@ -627,40 +708,14 @@ class Repo private constructor(private val context: Context) {
         out
     }
 
-    /** Re-read an MMS's text content (parts + subject) — used to heal blank rows. */
-    private fun mmsBodyFor(mmsId: Long): String {
-        var body = ""
-        try {
-            context.contentResolver.query(
-                Uri.parse("content://mms/part"), arrayOf("_id", "ct", "text"),
-                "mid = ?", arrayOf(mmsId.toString()), null
-            )?.use { c ->
-                while (c.moveToNext()) {
-                    if (MmsContentPolicy.partKind(c.getString(1).orEmpty()) != "text/plain") continue
-                    val pid = c.getLong(0)
-                    val t = c.getString(2)?.takeIf { it.isNotEmpty() } ?: try {
-                        context.contentResolver.openInputStream(Uri.parse("content://mms/part/$pid"))
-                            ?.use { it.readBytes().toString(Charsets.UTF_8) }
-                    } catch (_: Exception) { null }
-                    if (!t.isNullOrBlank()) body = if (body.isBlank()) t else body + "\n" + t
-                }
-            }
-        } catch (_: Exception) {}
-        val subject = mmsSubject(mmsId)
-        if (subject.isNotBlank() && !body.contains(subject)) {
-            body = if (body.isBlank()) subject else subject + "\n" + body
-        }
-        return body
-    }
-
     /** MMS subject, charset-decoded. Many senders put the actual message text here. */
     private fun mmsSubject(mmsId: Long): String {
         return try {
             context.contentResolver.query(
-                Uri.parse("content://mms"), arrayOf("sub", "sub_cs"),
+                Uri.parse("content://mms"), arrayOf("sub", "sub_cs", "_id"),
                 "_id = ?", arrayOf(mmsId.toString()), null
             )?.use { c ->
-                if (!c.moveToFirst()) return ""
+                if (!c.moveToFirst() || c.getLong(2) != mmsId) return ""
                 val raw = c.getString(0) ?: return ""
                 if (raw.isBlank()) return ""
                 val cs = c.getInt(1)
@@ -693,7 +748,7 @@ class Repo private constructor(private val context: Context) {
 
     private suspend fun ingestMmsLocked(
         mmsId: Long, dateMs: Long, msgBox: Int, bulk: Boolean, repairOnly: Boolean = false,
-        forceStub: Boolean = false, expectedFingerprint: String? = null
+        forceStub: Boolean = false, expectedFingerprint: String? = null, expectedParts: Int? = null
     ): Pair<MessageEntity, ConversationEntity>? = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         // Read flags and all identity cells from the very same provider cursor.
@@ -732,7 +787,12 @@ class Repo private constructor(private val context: Context) {
                 } catch (_: Exception) { 0 }
                 applyBoxHeal(existing, boxNow)
             }
-            healExistingMms(existing, mmsId)
+            val recovery = if (expectedParts != null && existing.providerFingerprint == snapshot.fingerprint &&
+                existing.mmsExpectedParts < 0) {
+                db.messages().requireMmsParts(existing.id, snapshot.fingerprint, expectedParts)
+                existing.copy(mmsExpectedParts = expectedParts, mmsIncomplete = true)
+            } else existing
+            healExistingMms(recovery, snapshot)
             return@withContext null
         }
 
@@ -840,54 +900,9 @@ class Repo private constructor(private val context: Context) {
             return@withContext null
         }
 
-        // parts
-        var bodyText = ""
-        val binaryParts = ArrayList<RawPart>()
-        try {
-            val cursor = resolver.query(
-                Uri.parse("content://mms/part"),
-                arrayOf("_id", "ct", "text", "name", "cl"),
-                "mid = ?", arrayOf(mmsId.toString()), null
-            )
-            if (strictContent && cursor == null) error("Phone MMS store returned no content cursor")
-            cursor?.use { c ->
-                while (c.moveToNext()) {
-                    val pid = c.getLong(0)
-                    val ct = c.getString(1) ?: "application/octet-stream"
-                    val text = c.getString(2)
-                    val name = c.getString(3) ?: c.getString(4) ?: "part_$pid"
-                    when {
-                        MmsContentPolicy.partKind(ct) == "text/plain" -> {
-                            // large text parts store their content in the part file,
-                            // leaving the text column null — read the file in that case
-                            val t = text?.takeIf { it.isNotEmpty() } ?: try {
-                                resolver.openInputStream(Uri.parse("content://mms/part/$pid"))
-                                    ?.use { it.readBytes().toString(Charsets.UTF_8) }
-                            } catch (e: Exception) {
-                                if (strictContent || e is CancellationException) throw e
-                                null
-                            }
-                            if (!t.isNullOrBlank()) bodyText =
-                                if (bodyText.isBlank()) t else bodyText + "\n" + t
-                        }
-                        MmsContentPolicy.partKind(ct) == "application/smil" -> { /* layout description, skip */ }
-                        else -> binaryParts.add(RawPart(pid, ct, name, null))
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            if (strictContent || e is CancellationException) throw e
-        }
-
-        // messages sent as "subject only" (or subject + attachment) showed up blank:
-        // fold the subject into the body text
-        val subject = mmsSubject(mmsId)
-        if (subject.isNotBlank() && !bodyText.contains(subject)) {
-            bodyText = if (bodyText.isBlank()) subject else subject + "\n" + bodyText
-        }
-        if (notDownloaded && bodyText.isBlank()) {
-            bodyText = MmsStub.encode(location.orEmpty(), trId.orEmpty(), receivingSim)
-        }
+        val parts = if (MmsContentPolicy.payloadType(mType)) readNativeMms(snapshot) else null
+        val bodyText = if (notDownloaded) MmsStub.encode(location.orEmpty(), trId.orEmpty(), receivingSim)
+            else parts?.body ?: mmsSubject(mmsId)
 
         // Addresses/text/subject came from child queries. If the parent moved,
         // vanished or changed in the meantime, don't publish a blended row.
@@ -928,7 +943,8 @@ class Repo private constructor(private val context: Context) {
             convoId = convo.id, address = senderAddress, body = bodyText, date = providerDateMs,
             isMine = isMine, status = status, read = isMine || readAtSnapshot,
             isMms = true, blockedByKeyword = blocked, subId = snapshot.line,
-            telephonyId = mmsId, telephonyIsMms = true, providerFingerprint = snapshot.fingerprint
+            telephonyId = mmsId, telephonyIsMms = true, providerFingerprint = snapshot.fingerprint,
+            mmsIncomplete = !notDownloaded, mmsExpectedParts = expectedParts ?: -1
         )
         val id = db.messages().insert(fixed)
         if (!isMine) {
@@ -940,137 +956,255 @@ class Repo private constructor(private val context: Context) {
             )
         }
 
-        copyMmsBinaryParts(id, binaryParts)
-
-        // A notification-ind stub and its retrieved payload share a physical line,
-        // content location and transaction. Only remove the exact app-side stub;
-        // don't delete a previously retrieved provider row to pick richer media.
-        if (!repairOnly && mType == 132 && !trId.isNullOrBlank()) {
-            for (copy in carrierCopies) {
-                if (copy.id == mmsId || copy.type != 130) continue
-                val oldSource = ProviderMessageIdentity.read(context, true, copy.id) ?: continue
-                val stub = linkedProviderRow(oldSource) ?: continue
-                if (MmsStub.isStub(stub.body)) {
-                    db.messages().hardDelete(stub.id)
-                    refreshConversation(stub.convoId)
-                }
-            }
-        }
-
-        if (!bulk && !fixed.isMine) com.shomer.messages.ui.IncomingArrivals.record(context)
+        val complete = parts != null && saveNativeMmsParts(fixed.copy(id = id), snapshot, parts)
+        if (complete) db.messages().setMmsIncomplete(id, snapshot.fingerprint, false)
+        if (!bulk && !fixed.isMine && (complete || notDownloaded))
+            com.shomer.messages.ui.IncomingArrivals.record(context)
         extractElements(id, bodyText)
         // bulk import (restore / re-import): the per-chat summary is done ONCE
         // per chat at the end, and the screens are pinged once — doing it per
         // message made every open screen reload on each MMS
         if (!bulk) {
-            refreshConversation(convo.id)
+            refreshConversation(convo.id, allowTrim = complete || notDownloaded)
             ChangeBus.ping()
         }
-        return@withContext Pair(fixed.copy(id = id), convo)
+        return@withContext Pair(fixed.copy(id = id, mmsIncomplete = !notDownloaded && !complete), convo)
     }
 
     private data class RawPart(val id: Long, val ct: String, val name: String, val text: String?)
-    private suspend fun copyMmsBinaryParts(id: Long, binaryParts: List<RawPart>): Int {
-        val resolver = context.contentResolver
-        // copy binary parts into app storage for instant loading
-        var copied = 0
-        val existing = db.parts().byMessage(id)
-        // Restored/app-composed attachments without provider-part IDs cannot
-        // safely be matched. Preserve them rather than adding guessed duplicates.
-        if (existing.any { !MmsContentPolicy.managedPart(File(it.filePath).name, id) }) return 0
-        val dir = File(context.filesDir, "parts").apply { mkdirs() }
-        for (p in binaryParts) {
-            try {
-                val prefix = "m${id}_p${p.id}"
-                val old = existing.firstOrNull { MmsContentPolicy.copiedPart(File(it.filePath).name, id, p.id) }
-                if (old != null && File(old.filePath).let { it.isFile && it.length() > 0L }) continue
-                val ext = extensionFor(p.ct, p.name)
-                // Never overwrite an old attachment while repairing late content.
-                val base = File(dir, "$prefix$ext")
-                val outFile = if (base.exists()) File(dir, "${prefix}_repair${System.nanoTime()}$ext") else base
-                // One app-owned, unreferenced staging file per provider part.
-                // Failed reads cannot expose partial attachments or accumulate
-                // a new orphan on every observer retry; completed old files stay.
-                val pending = File(dir, ".${prefix}.pending")
-                val input = resolver.openInputStream(Uri.parse("content://mms/part/${p.id}")) ?: continue
-                input.use { stream -> pending.outputStream().use { output -> stream.copyTo(output) } }
-                if (pending.length() <= 0L || !pending.renameTo(outFile)) continue
-                if (outFile.exists() && outFile.length() > 0) {
-                    // trust the bytes over the carrier's label for audio parts
-                    var finalFile = outFile
-                    var finalMime = p.ct
-                    val nameLc = (p.name ?: "").lowercase()
-                    val looksAudio = p.ct.startsWith("audio", ignoreCase = true) ||
-                        p.ct.contains("octet", ignoreCase = true) ||
-                        p.ct.contains("qcelp", ignoreCase = true) ||
-                        p.ct.contains("qcp", ignoreCase = true) ||
-                        nameLc.endsWith(".qcp") || nameLc.endsWith(".amr") ||
-                        nameLc.endsWith(".3gp") || nameLc.endsWith(".dat")
-                    if (looksAudio) {
-                        val sniffed = com.shomer.messages.util.AudioSniff.sniff(outFile)
-                        com.shomer.messages.util.DiagLog.log(
-                            context, "mms-part",
-                            "audio candidate: declared=${p.ct} name=${p.name} " +
-                                "magic=${com.shomer.messages.util.AudioSniff.magicHex(outFile)} " +
-                                "sniff=${sniffed?.second ?: "none"}"
-                        )
-                        if (sniffed != null) {
-                            val (sExt, sMime) = sniffed
-                            com.shomer.messages.util.DiagLog.log(
-                                context, "mms-part",
-                                "audio sniff: declared=${p.ct} actual=$sMime"
-                            )
-                            if (!outFile.name.endsWith(sExt, ignoreCase = true)) {
-                                val renamed = File(dir, outFile.nameWithoutExtension + sExt)
-                                if (outFile.renameTo(renamed)) finalFile = renamed
-                            }
-                            finalMime = sMime
-                        }
-                    }
-                    val dims = imageDims(finalMime, finalFile.absolutePath)
-                    if (old == null) {
-                        db.parts().insert(PartEntity(messageId = id, mimeType = finalMime,
-                            filePath = finalFile.absolutePath, fileName = p.name, size = finalFile.length(),
-                            width = dims.first, height = dims.second))
-                    } else {
-                        db.parts().updateFile(old.id, finalFile.absolutePath, finalMime, p.name, finalFile.length())
-                        db.parts().setDims(old.id, dims.first, dims.second)
-                    }
-                    copied++
-                }
-            } catch (_: Exception) {}
-        }
+    private data class NativeMms(val manifest: List<RawPart>?, val body: String, val readable: Boolean)
 
-        return copied
+    /** Verify the physical parent, not merely the selected part ID. */
+    private fun ownsNativeMms(source: ProviderMessageIdentity.Snapshot) =
+        ProviderMessageIdentity.readMmsForImport(context, source.id)?.identity == source
+
+    private fun nativeManifest(source: ProviderMessageIdentity.Snapshot): List<RawPart>? {
+        return try {
+            if (!ownsNativeMms(source)) return null
+            context.contentResolver.query(Uri.parse("content://mms/part"),
+                arrayOf("_id", "mid", "ct", "name", "cl", "text"), "mid = ?",
+                arrayOf(source.id.toString()), "_id ASC")?.use { c ->
+                val rows = ArrayList<RawPart>()
+                val ids = HashSet<Long>()
+                while (c.moveToNext()) {
+                    val id = if (c.isNull(0)) 0L else c.getLong(0)
+                    if (c.isNull(1) || c.getLong(1) != source.id ||
+                        !NativeMmsRead.acceptPart(id, rows.size, ids)) return null
+                    val ct = c.getString(2).orEmpty()
+                    val text = c.getString(5)
+                    if (ct.isBlank() || (text?.length ?: 0) > NativeMmsRead.MAX_TEXT) return null
+                    rows.add(RawPart(id, ct, c.getString(3) ?: c.getString(4) ?: "part_$id", text))
+                }
+                rows.sortedBy { it.id }
+            }?.takeIf { ownsNativeMms(source) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
-    /** Reconcile the SAME provider row after late address/part writes. No new
-     * message, network operation, deletion, arbitrary merge or thread guessing. */
-    private suspend fun healExistingMms(existing: MessageEntity, mmsId: Long) {
-        val resolver = context.contentResolver
-        var threadId = 0L
-        val type = try { resolver.query(Uri.parse("content://mms/$mmsId"), arrayOf("m_type","thread_id"),null,null,null)?.use {
-            if (it.moveToFirst()) { threadId = it.getLong(1); it.getInt(0) } else 0
-        } ?: 0 } catch (_: Exception) { 0 }
-        if (!MmsContentPolicy.payloadType(type)) return // notification/protocol/incomplete header retained unchanged
-        var changed = false
-        if (existing.body.isBlank() || MmsStub.isStub(existing.body)) {
-            val body = mmsBodyFor(mmsId)
-            if (body.isNotBlank() || MmsStub.isStub(existing.body)) {
-                db.messages().updateBody(existing.id, body)
-                if (body.isNotBlank()) extractElements(existing.id, body)
-                changed = true
+    /** Collection selection is not sufficient to prove the single-part URI
+     * still refers to the same child immediately before and after its read. */
+    private fun ownsNativePart(source: ProviderMessageIdentity.Snapshot, part: RawPart): Boolean =
+        ownsNativeMms(source) && context.contentResolver.query(
+            Uri.parse("content://mms/part/${part.id}"), arrayOf("_id", "mid", "ct"),
+            null, null, null)?.use { row ->
+            row.moveToFirst() && !row.isNull(0) && !row.isNull(1) &&
+                row.getLong(0) == part.id && row.getLong(1) == source.id &&
+                row.getString(2) == part.ct && !row.moveToNext()
+        } == true
+
+    private fun readNativePart(source: ProviderMessageIdentity.Snapshot, part: RawPart,
+                               output: java.io.OutputStream, limit: Long): Long? {
+        if (!ownsNativePart(source, part)) return null
+        val fd = context.contentResolver.openAssetFileDescriptor(
+            Uri.parse("content://mms/part/${part.id}"), "r") ?: return null
+        return fd.use {
+            val length = it.length
+            if (length !in 1L..limit) return null
+            val copied = it.createInputStream().use { stream ->
+                NativeMmsRead.copy(stream, output, length, limit)
+            }
+            length.takeIf { copied && ownsNativePart(source, part) }
+        }
+    }
+
+    private fun nativeMmsSize(source: ProviderMessageIdentity.Snapshot): Long? = try {
+        context.contentResolver.query(ProviderMessageIdentity.uri(true, source.id), arrayOf("_id", "m_size"),
+            null, null, null)?.use { row ->
+            if (row.moveToFirst() && row.getLong(0) == source.id && !row.isNull(1)) row.getLong(1) else null
+        }
+    } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+
+    private fun readNativeMms(source: ProviderMessageIdentity.Snapshot): NativeMms {
+        val rows = nativeManifest(source)
+        val subject = mmsSubject(source.id)
+        val text = ArrayList<String>()
+        var left = NativeMmsRead.MAX_TEXT
+        var readable = NativeMmsRead.hasPayload(rows?.map { MmsContentPolicy.partKind(it.ct) }.orEmpty(),
+            subject, nativeMmsSize(source))
+        for (p in rows.orEmpty()) {
+            val kind = MmsContentPolicy.partKind(p.ct)
+            if (!NativeMmsRead.isBodyText(kind)) continue
+            try {
+                val value = p.text ?: java.io.ByteArrayOutputStream().let { out ->
+                    if (readNativePart(source, p, out, left.toLong()) == null) null
+                    else out.toString(Charsets.UTF_8.name())
+                }
+                if (value == null || value.length > left) readable = false
+                else {
+                    left -= value.length
+                    // Android providers can store HTML as inline text. Use
+                    // its plain representation; never render an HTML page.
+                    val plain = if (kind == "text/html") androidx.core.text.HtmlCompat.fromHtml(
+                        value, androidx.core.text.HtmlCompat.FROM_HTML_MODE_LEGACY
+                    ).toString() else value
+                    if (plain.length > value.length) {
+                        val expansion = plain.length - value.length
+                        if (expansion > left) {
+                            readable = false
+                            continue
+                        }
+                        left -= expansion
+                    }
+                    if (plain.isNotBlank()) text.add(plain)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                readable = false
             }
         }
-        val parts = ArrayList<RawPart>()
-        if (!existing.isMine) try { resolver.query(Uri.parse("content://mms/part"),arrayOf("_id","ct","name","cl"),"mid = ?",arrayOf(mmsId.toString()),"_id ASC")?.use { c ->
-            while (c.moveToNext()) {
-                val ct = c.getString(1).orEmpty()
-                if (MmsContentPolicy.partKind(ct) !in listOf("application/smil","text/plain"))
-                    parts.add(RawPart(c.getLong(0),ct,c.getString(2) ?: c.getString(3) ?: "part_${c.getLong(0)}",null))
+        if (rows == null) readable = false
+        val body = text.joinToString("\n")
+        val withSubject = if (subject.isBlank() || body.contains(subject)) body
+            else if (body.isBlank()) subject else "$subject\n$body"
+        return NativeMms(rows, withSubject, readable)
+    }
+
+    private suspend fun saveNativeMmsParts(msg: MessageEntity, source: ProviderMessageIdentity.Snapshot,
+                                           content: NativeMms): Boolean = attachmentStorageMutex.withLock {
+        val all = content.manifest ?: return@withLock false
+        val binaries = all.filter {
+            val kind = MmsContentPolicy.partKind(it.ct)
+            kind != "application/smil" && !NativeMmsRead.isBodyText(kind)
+        }
+        val existing = db.parts().byMessage(msg.id)
+        // Never guess correspondence for app-created or restored attachments.
+        if (existing.any { !MmsContentPolicy.managedPart(File(it.filePath).name, msg.id) }) return@withLock false
+        val dir = File(context.filesDir, "parts").apply { mkdirs() }
+        var complete = content.readable && NativeMmsRead.matchesPduCount(msg.mmsExpectedParts, all.size)
+        var left = NativeMmsRead.MAX_BYTES
+        for (p in binaries) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            var pending: File? = null
+            var unpublished: File? = null
+            try {
+                val prefix = "m${msg.id}_p${p.id}"
+                val matches = existing.filter { MmsContentPolicy.copiedPart(File(it.filePath).name, msg.id, p.id) }
+                if (matches.size > 1) {
+                    complete = false
+                    continue
+                }
+                val old = matches.singleOrNull()
+                val temp = File.createTempFile(".mms-ingest-", ".pending", dir)
+                pending = temp
+                val length = temp.outputStream().use { readNativePart(source, p, it, left) }
+                if (length == null) {
+                    complete = false
+                    continue
+                }
+                left -= length
+                if (old?.let(::localAttachment)?.let { it.length() == length && it.inputStream().use { a ->
+                        temp.inputStream().use { b -> NativeMmsRead.sameBytes(a, b, length) }
+                    } } == true) continue
+                val sniff = if (p.ct.startsWith("audio", true) || p.ct.contains("octet", true) ||
+                    p.ct.contains("qcelp", true) || p.ct.contains("qcp", true) ||
+                    p.name.substringAfterLast('.').lowercase() in setOf("qcp", "amr", "3gp", "dat"))
+                    com.shomer.messages.util.AudioSniff.sniff(temp) else null
+                val ext = sniff?.first ?: extensionFor(p.ct, p.name)
+                val mime = sniff?.second ?: p.ct
+                val base = File(dir, "$prefix$ext")
+                val file = if (base.exists()) File(dir, "${prefix}_repair${System.nanoTime()}$ext") else base
+                if (!ownsNativePart(source, p) || !temp.renameTo(file)) {
+                    complete = false
+                    continue
+                }
+                unpublished = file
+                val dims = imageDims(mime, file.absolutePath)
+                db.withTransaction {
+                    val current = db.messages().byId(msg.id)
+                    if (current?.providerFingerprint != source.fingerprint || current?.deletedAt != null)
+                        throw MissingMessageAttachment()
+                    if (old == null) db.parts().insert(PartEntity(messageId = msg.id, mimeType = mime,
+                        filePath = file.absolutePath, fileName = p.name, size = length,
+                        width = dims.first, height = dims.second))
+                    else {
+                        db.parts().updateFile(old.id, file.absolutePath, mime, p.name, length)
+                        db.parts().setDims(old.id, dims.first, dims.second)
+                    }
+                }
+                unpublished = null
+                if (old != null && old.filePath != file.absolutePath &&
+                    db.parts().countByPath(old.filePath) == 0) {
+                    val previous = File(old.filePath)
+                    if (previous.canonicalFile.parentFile == dir.canonicalFile &&
+                        MmsContentPolicy.copiedPart(previous.name, msg.id, p.id)) previous.delete()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                complete = false
+            } finally {
+                pending?.delete()
+                // A cancelled Room call can have committed before returning.
+                unpublished?.let { candidate ->
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        try {
+                            if (db.parts().countByPath(candidate.absolutePath) == 0) candidate.delete()
+                        } catch (_: Exception) { /* Preserve when commit status is unknown. */ }
+                    }
+                }
             }
-        } } catch (_: Exception) {}
-        if (copyMmsBinaryParts(existing.id, parts) > 0) changed = true
+        }
+        val saved = db.parts().byMessage(msg.id)
+        complete && saved.size == binaries.size && nativeManifest(source) == all
+    }
+
+    /** Reconcile the same exact physical provider row after late writes. */
+    private suspend fun healExistingMms(existing: MessageEntity, source: ProviderMessageIdentity.Snapshot) {
+        val mmsId = source.id
+        val type = source.cells["m_type"]?.toIntOrNull() ?: 0
+        val threadId = try {
+            context.contentResolver.query(ProviderMessageIdentity.uri(true, mmsId), arrayOf("_id", "thread_id"),
+                null, null, null)?.use { if (it.moveToFirst() && it.getLong(0) == mmsId) it.getLong(1) else 0L } ?: 0L
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { 0L }
+        val resolver = context.contentResolver
+        // Loose legacy matches cannot supply child ownership for recovery.
+        if (!MmsContentPolicy.payloadType(type) || existing.providerFingerprint != source.fingerprint) return
+        var changed = false
+        if (existing.mmsIncomplete || existing.body.isBlank() || MmsStub.isStub(existing.body)) {
+            val content = readNativeMms(source)
+            val countBefore = db.parts().byMessage(existing.id).size
+            val complete = saveNativeMmsParts(existing, source, content)
+            if (!ownsNativeMms(source)) return
+            // Never replace available text with a smaller incomplete subset.
+            val body = NativeMmsRead.repairedBody(existing.body, content.body, complete)
+            if (body != existing.body || complete == existing.mmsIncomplete) {
+                db.withTransaction {
+                    if (body != existing.body) {
+                        db.messages().updateBody(existing.id, body)
+                        if (!existing.isMine && !existing.blockedByKeyword && matchesKeyword(body, existing.address))
+                            db.messages().blockByKeyword(existing.id)
+                    }
+                    db.messages().setMmsIncomplete(existing.id, source.fingerprint, !complete)
+                }
+                if (body != existing.body) extractElements(existing.id, body)
+                changed = true
+            }
+            if (db.parts().byMessage(existing.id).size != countBefore) changed = true
+        }
         var destination = existing.convoId
         val unresolvedConvo = db.conversations().byId(existing.convoId)?.addressList()?.all { MmsContentPolicy.unresolved(it) } == true
         if (!existing.isMine && (MmsContentPolicy.unresolved(existing.address) || unresolvedConvo)) {
@@ -1128,7 +1262,7 @@ class Repo private constructor(private val context: Context) {
         // sender-supplied filename extension first, then the mime map — which
         // now covers mp3/ogg/wav/etc instead of dumping them to ".bin"
         val fromName = name.substringAfterLast('.', "")
-        if (fromName.isNotBlank() && fromName.length <= 4) return ".$fromName"
+        if (NativeMmsRead.safeExtension(fromName)) return ".$fromName"
         return com.shomer.messages.util.MimeExt.forMime(mime)
     }
 
@@ -1405,14 +1539,18 @@ class Repo private constructor(private val context: Context) {
     private suspend fun queueText(
         convoId: Long, text: String, groupModeOverride: Int?,
         requiredLine: Int? = null, exactRecipient: String? = null, explainBlocked: Boolean = true,
-        forwardTarget: ConversationEntity? = null, evidence: ForwardWriteEvidence? = null
+        forwardTarget: ConversationEntity? = null, evidence: ForwardWriteEvidence? = null,
+        autoReplyAdmission: (suspend () -> Boolean)? = null
     ): Long? {
         outgoingRecovery.await()
         val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return null
         if (!convo.matchesForwardTarget(forwardTarget)) return null
         // The notes chat never uses a radio or requires an active SIM.
-        if (NotesChat.isNotes(convo)) return if (evidence == null) saveNote(convoId, text)
-            else saveForwardNote(convoId, text, emptyList(), evidence)
+        if (NotesChat.isNotes(convo)) {
+            if (autoReplyAdmission != null) return null
+            return if (evidence == null) saveNote(convoId, text)
+                else saveForwardNote(convoId, text, emptyList(), evidence)
+        }
         if (text.isBlank()) return null
         val line = chooseOutgoingLine(requiredLine, explainBlocked) ?: return null
         val addresses = exactRecipient?.let { listOf(it) } ?: sendTargets(convo, line)
@@ -1432,8 +1570,14 @@ class Repo private constructor(private val context: Context) {
             isMine = true, status = MsgStatus.SENDING, isMms = asGroupMms, subId = line,
             dispatchMode = convo.groupMode, recipientStatuses = initialStatuses
         )
-        evidence?.started = true
-        val id = db.messages().insert(msg)
+        suspend fun insertOutbox(): Long {
+            evidence?.started = true
+            return db.messages().insert(msg)
+        }
+        val id = if (autoReplyAdmission == null) insertOutbox() else db.withTransaction {
+            if (!autoReplyAdmission()) return@withTransaction null
+            insertOutbox()
+        } ?: return null
         evidence?.acceptedId = id
         if (asGroupMms) {
             Sender.sendMms(context, id, text, addresses, emptyList())
@@ -2192,8 +2336,9 @@ class Repo private constructor(private val context: Context) {
     }
 
     /** Called only after the exact provider notification is removed. */
-    internal suspend fun removeDownloadedMmsStub(mmsId: Long) = mmsIngestMutex.withLock {
-        val stub = db.messages().byTelephonyMms(mmsId) ?: return@withLock
+    internal suspend fun removeDownloadedMmsStub(mmsId: Long, fingerprint: String) = mmsIngestMutex.withLock {
+        val stub = db.messages().providerCandidates(mmsId, true)
+            .singleOrNull { it.providerFingerprint == fingerprint } ?: return@withLock
         if (MmsStub.isStub(stub.body)) {
             db.messages().hardDelete(stub.id)
             refreshAndPing(stub.convoId)
@@ -2504,6 +2649,7 @@ class Repo private constructor(private val context: Context) {
     private suspend fun claimScheduledSend(messageId: Long, sendNow: Boolean) {
         outgoingRecovery.await()
         var blockedConvo: Long? = null
+        var earlyAlarmAt: Long? = null
         val scheduled = db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction null
             val at = m.scheduledAt ?: return@withTransaction null
@@ -2513,7 +2659,10 @@ class Repo private constructor(private val context: Context) {
                 return@withTransaction null
             }
             if (!sendNow) when (ScheduledDelivery.decision(at, now)) {
-                ScheduledDelivery.Decision.WAIT -> return@withTransaction null
+                ScheduledDelivery.Decision.WAIT -> {
+                    earlyAlarmAt = at
+                    return@withTransaction null
+                }
                 ScheduledDelivery.Decision.HOLD -> {
                     if (db.messages().holdMissedSchedule(messageId, earliest) == 1) blockedConvo = m.convoId
                     return@withTransaction null
@@ -2524,22 +2673,31 @@ class Repo private constructor(private val context: Context) {
             if (NotesChat.isNotes(convo)) return@withTransaction null
             val addresses = m.address.split("|").filter { it.isNotBlank() }
             if (addresses.isEmpty()) return@withTransaction null
-            if (chooseOutgoingLine(m.subId, explain = sendNow) == null) {
-                // A due alarm doesn't wait and surprise-send on another line or after role regain.
-                // Keep future schedules intact when only the user's early Send now was blocked.
-                if (m.scheduledAt <= now && db.messages().interruptDueSchedule(messageId, now) == 1)
+            val canSend = chooseOutgoingLine(m.subId, explain = sendNow) != null
+            // The SIM/role checks can block: a clock move can now make this
+            // broadcast early again, or put it past the late-send cutoff.
+            val claimTime = System.currentTimeMillis()
+            val claimEarliest = ScheduledDelivery.earliestAutomatic(claimTime)
+            if (!sendNow) when (ScheduledDelivery.decision(at, claimTime)) {
+                ScheduledDelivery.Decision.WAIT -> {
+                    earlyAlarmAt = at
+                    return@withTransaction null
+                }
+                ScheduledDelivery.Decision.HOLD -> {
+                    if (db.messages().holdMissedSchedule(messageId, claimEarliest) == 1) blockedConvo = m.convoId
+                    return@withTransaction null
+                }
+                ScheduledDelivery.Decision.SEND -> Unit
+            }
+            if (!canSend) {
+                // Due alarms never wait to surprise-send on a different line or
+                // after role regain. An early explicit Send now can leave it armed.
+                if (at <= claimTime && db.messages().interruptDueSchedule(messageId, claimTime) == 1)
                     blockedConvo = m.convoId
                 return@withTransaction null
             }
             // Mode, recipients, line and SMS/MMS choice were frozen when accepted.
             val asMms = m.isMms
-            // Read the clock again after checking the SIM, which can block on its provider.
-            val claimTime = System.currentTimeMillis()
-            val claimEarliest = ScheduledDelivery.earliestAutomatic(claimTime)
-            if (!sendNow && ScheduledDelivery.decision(at, claimTime) == ScheduledDelivery.Decision.HOLD) {
-                if (db.messages().holdMissedSchedule(messageId, claimEarliest) == 1) blockedConvo = m.convoId
-                return@withTransaction null
-            }
             if (db.messages().claimScheduled(messageId, claimTime, addresses.joinToString("|"), asMms, sendNow, claimEarliest) == 0) {
                 return@withTransaction null
             }
@@ -2549,6 +2707,9 @@ class Repo private constructor(private val context: Context) {
             }
             Triple(m, addresses, asMms)
         } ?: run {
+            // The old one-shot alarm was consumed. Arm its exact still-pending row
+            // outside the claim transaction, in the normal alarm-write lock order.
+            earlyAlarmAt?.let { rearmPendingAlarm(messageId, it) }
             blockedConvo?.let { cancelAlarm(messageId); refreshAndPing(it) }
             return
         }
@@ -2576,28 +2737,35 @@ class Repo private constructor(private val context: Context) {
                 // The same clock and SQL cutoff used by a real alarm applies here.
                 if (!futureOnly) fireScheduled(m.id)
             } else {
-                var changed = false
-                scheduleWriteMutex.withLock {
-                    val live = db.messages().byId(m.id) ?: return@withLock
-                    if (live.status != MsgStatus.SCHEDULED || live.deletedAt != null || live.scheduledAt != at ||
-                        (futureOnly && at <= System.currentTimeMillis())) {
-                        return@withLock
-                    }
-                    try {
-                        setAlarm(m.id, at)
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        // Any previously registered broadcast will now be unable to claim the row.
-                        changed = db.messages().markScheduleAlarmFailed(m.id, at) == 1
-                        runCatching { cancelAlarm(m.id) }
-                        com.shomer.messages.util.DiagLog.log(context, "schedule",
-                            "alarm could not be registered: ${e.javaClass.simpleName}")
-                    }
-                }
-                if (changed) ChangeBus.ping()
+                rearmPendingAlarm(m.id, at, strictlyFuture = futureOnly)
             }
         }
+    }
+
+    private suspend fun rearmPendingAlarm(messageId: Long, at: Long, strictlyFuture: Boolean = false) {
+        val changed = scheduleWriteMutex.withLock {
+            db.withTransaction {
+                val live = db.messages().byId(messageId) ?: return@withTransaction false
+                if (live.status != MsgStatus.SCHEDULED || !live.isMine || live.deletedAt != null ||
+                    live.scheduledAt != at || (strictlyFuture && at <= System.currentTimeMillis())
+                ) return@withTransaction false
+                try {
+                    // If the clock moved forward again before re-registration, a new
+                    // broadcast will still have to pass the normal due/late claim checks.
+                    setAlarm(messageId, at)
+                    false
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val failed = db.messages().markScheduleAlarmFailed(messageId, at) == 1
+                    runCatching { cancelAlarm(messageId) }
+                    com.shomer.messages.util.DiagLog.log(context, "schedule",
+                        "alarm could not be registered: ${e.javaClass.simpleName}")
+                    failed
+                }
+            }
+        }
+        if (changed) ChangeBus.ping()
     }
 
     enum class ScheduleAlarmRetry { REGISTERED, PAST_DUE, UNAVAILABLE }
@@ -2836,34 +3004,53 @@ class Repo private constructor(private val context: Context) {
         true
     }
 
-    suspend fun hardDeleteMessage(messageId: Long, allowTrim: Boolean = true) = withContext(Dispatchers.IO) {
-        val m = attachmentStorageMutex.withLock {
-            val row = db.messages().byId(messageId) ?: return@withLock null
-            db.parts().byMessage(messageId).forEach {
-                if (db.parts().countByPath(it.filePath) == 1) runCatching { localAttachment(it)?.delete() }
+    suspend fun hardDeleteMessage(messageId: Long, allowTrim: Boolean = true, expiredBefore: Long? = null) =
+        withContext(Dispatchers.IO) {
+            val m = attachmentStorageMutex.withLock {
+                val removed = db.withTransaction {
+                    val row = db.messages().byId(messageId) ?: return@withTransaction null
+                    // Manual Empty Bin and startup cleanup both start from lists
+                    // that can become stale while the user restores another row.
+                    val deletedAt = row.deletedAt ?: return@withTransaction null
+                    if (expiredBefore != null && deletedAt >= expiredBefore) return@withTransaction null
+                    val owned = db.parts().byMessage(messageId)
+                    db.parts().deleteByMessage(messageId)
+                    db.elements().deleteByMessage(messageId)
+                    db.messages().hardDelete(messageId)
+                    row to owned
+                } ?: return@withLock null
+                discardUnreferencedRetentionParts(removed.second, Prefs.get(context))
+                removed.first
             }
-            db.parts().deleteByMessage(messageId)
-            db.elements().deleteByMessage(messageId)
-            db.messages().hardDelete(messageId)
-            row
-        }
-        m?.let {
-            if (allowTrim) refreshAndPing(it.convoId) else {
-                refreshConversation(it.convoId, allowTrim = false)
-                ChangeBus.ping()
+            m?.let {
+                if (allowTrim) refreshAndPing(it.convoId) else {
+                    refreshConversation(it.convoId, allowTrim = false)
+                    ChangeBus.ping()
+                }
             }
+            Unit
         }
-        Unit
-    }
 
     /** Auto-empty: does NOT respect locks (lock is already cleared when a message enters the bin). */
     fun cleanRecycleBin() {
         scope.launch {
-            val days = Prefs.get(context).binRetentionDays
+            val prefs = Prefs.get(context)
+            val days = prefs.binRetentionDays
             if (days <= 0) return@launch
             val cutoff = System.currentTimeMillis() - days * 86_400_000L
-            restoreInterlock.retain(Unit) {
-                db.messages().expiredBinIds(cutoff).forEach { hardDeleteMessage(it, allowTrim = false) }
+            val messages = db.messages()
+            val maxId = messages.retentionLatestId()
+            var after = 0L
+            while (prefs.binRetentionDays == days && !restoreInterlock.restoring) {
+                val page = messages.expiredBinPage(cutoff, after, maxId, 32)
+                if (page.isEmpty()) break
+                for (id in page) {
+                    if (prefs.binRetentionDays != days || restoreInterlock.restoring) break
+                    restoreInterlock.retain(Unit) {
+                        hardDeleteMessage(id, allowTrim = false, expiredBefore = cutoff)
+                    }
+                }
+                after = page.last()
             }
         }
     }
@@ -3163,9 +3350,13 @@ class Repo private constructor(private val context: Context) {
                             System.currentTimeMillis() - c.getLong(1) * 1000 < 15_000L
                         ) continue
                         ingestMms(id, c.getLong(1) * 1000L, c.getInt(2))
+                        if (boxNow == Telephony.Mms.MESSAGE_BOX_INBOX &&
+                            db.messages().hasDeferredMmsNotice(id) && finishIncomingMms(id))
+                            MmsPushReceiver.finishLocalRecovery(context, id)
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {}
             ChangeBus.ping()
         }
     }
