@@ -14,7 +14,8 @@ class SettingsSearchActivity : BaseActivity() {
     data class Entry(val xml: Int, val key: String, val title: String, val detail: String)
     private val entries = ArrayList<Entry>()
     private var openedSetting = false
-    private var queryBeforeEdit = ""
+    private var submittedQuery: String? = null
+    private var searchField: EditText? = null
     private var resultsList: ListView? = null
 
     // one row per Up/Down press on the results; at the top, Up goes back to the field
@@ -28,7 +29,12 @@ class SettingsSearchActivity : BaseActivity() {
         if (openedSetting) recreate()
     }
     override fun onSaveInstanceState(out: Bundle) {
-        out.putString("query", queryBeforeEdit)
+        out.putString("submitted_query", submittedQuery)
+        out.putString("draft_query", searchField?.text?.toString())
+        val list = resultsList
+        if (list?.hasFocus() == true && list.selectedItemPosition >= 0) {
+            out.putString("selected_setting", (list.selectedItem as? Entry)?.key)
+        }
         super.onSaveInstanceState(out)
     }
     override fun onCreate(state: Bundle?) {
@@ -36,6 +42,7 @@ class SettingsSearchActivity : BaseActivity() {
         val b = com.shomer.messages.databinding.ActivitySearchBinding.inflate(layoutInflater)
         setContentView(b.root)
         b.searchInput.hint = "Find a setting"
+        searchField = b.searchInput
         b.btnBack.visibility = View.GONE
         b.btnSearchGo.visibility = View.GONE
         val list = ListView(this).apply { divider = null; Dpad.clearSelector(this) }
@@ -74,8 +81,12 @@ class SettingsSearchActivity : BaseActivity() {
             }
         }
         var shown = emptyList<Entry>()
-        fun search() {
-            val q = b.searchInput.text.toString().trim()
+        fun search(
+            q: String = b.searchInput.text.toString().trim(),
+            restoreKey: String? = null,
+            focusResults: Boolean = true,
+        ) {
+            submittedQuery = q
             shown = entries.filter { q.isBlank() || (it.title + " " + it.detail).contains(q, true) }.distinctBy { it.key }
             list.adapter = object : ArrayAdapter<Entry>(this, android.R.layout.simple_list_item_2, android.R.id.text1, shown) {
                 override fun getView(pos: Int, old: View?, parent: android.view.ViewGroup): View {
@@ -86,11 +97,14 @@ class SettingsSearchActivity : BaseActivity() {
                     return v
                 }
             }
-            if (shown.isNotEmpty()) { list.requestFocus(); list.setSelection(0) }
+            if (shown.isNotEmpty() && focusResults) {
+                val position = shown.indexOfFirst { it.key == restoreKey }.coerceAtLeast(0)
+                list.requestFocus()
+                list.setSelection(position)
+            }
         }
         list.setOnItemClickListener { _, _, pos, _ ->
             val e = shown[pos]
-            queryBeforeEdit = b.searchInput.text.toString()
             openedSetting = true
             startActivity(Intent(this, SettingsActivity::class.java)
                 .putExtra(SettingsActivity.SettingsFragment.ARG_XML, e.xml)
@@ -100,8 +114,10 @@ class SettingsSearchActivity : BaseActivity() {
         softkeys = Softkeys(this, b.softkeyBar).also { it.set("Back", "Select", "Search",
             onLeft = { finish() }, onCenter = { if (list.hasFocus() && list.selectedItemPosition >= 0) list.performItemClick(list.selectedView, list.selectedItemPosition, 0) else search() }, onRight = { search() }) }
         ThemeUtils.applyFocusHighlight(b.searchInput)
-        val restored = state?.getString("query").orEmpty()
-        if (restored.isNotEmpty()) { b.searchInput.setText(restored); search() }
-        else b.searchInput.requestFocus()
+        state?.getString("draft_query")?.let { b.searchInput.setText(it) }
+        val restoredKey = state?.getString("selected_setting")
+        val restoredQuery = state?.getString("submitted_query")
+        if (restoredQuery != null) search(restoredQuery, restoredKey, focusResults = restoredKey != null)
+        if (restoredKey == null || shown.isEmpty()) b.searchInput.requestFocus()
     }
 }
