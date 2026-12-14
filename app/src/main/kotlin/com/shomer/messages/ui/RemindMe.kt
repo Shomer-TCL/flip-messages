@@ -162,10 +162,14 @@ object RemindMe {
                 showList(activity)
             }
         }
+        val returnToList = {
+            if (!activity.isFinishing && !activity.isDestroyed) showList(activity)
+        }
         AlertDialog.Builder(activity)
             .setCustomTitle(Dialogs.title(activity, whenText(activity, r.at)))
             .setItems(actions.map { activity.getString(it.first) }.toTypedArray()) { _, w -> actions[w].second() }
-            .setNegativeButton(android.R.string.cancel) { _, _ -> showList(activity) }
+            .setNegativeButton(android.R.string.cancel) { _, _ -> returnToList() }
+            .setOnCancelListener { returnToList() }
             .show()
     }
 
