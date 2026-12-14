@@ -25,6 +25,7 @@ import com.shomer.messages.databinding.ItemSuggestionBinding
 import com.shomer.messages.util.Formatters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 class SearchActivity : BaseActivity() {
@@ -86,11 +87,17 @@ class SearchActivity : BaseActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!::binding.isInitialized) return
-        if (hasFocus) restoreResultFocusIfReady() else resultFocus.pause()
+        if (hasFocus) {
+            restoreResultFocusIfReady()
+        } else {
+            cancelPendingOpen()
+            resultFocus.pause()
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (::binding.isInitialized && event.action == KeyEvent.ACTION_DOWN) {
+            if (event.repeatCount == 0) cancelPendingOpen()
             if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && binding.searchInput.hasFocus() &&
                 (searchJob?.isActive == true || adapter.itemCount > 0)) {
                 resultFocus.enterResults()
@@ -103,7 +110,10 @@ class SearchActivity : BaseActivity() {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) resultFocus.clear()
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            cancelPendingOpen()
+            resultFocus.clear()
+        }
         return super.dispatchTouchEvent(event)
     }
 
@@ -276,6 +286,11 @@ class SearchActivity : BaseActivity() {
             ?.let { run(it, keepRestore = true) }
     }
 
+    private fun cancelPendingOpen() {
+        openJob?.cancel()
+        openJob = null
+    }
+
     private fun open(row: SearchRow) {
         if (openJob?.isActive == true) return
         val generation = requests.next()
@@ -290,6 +305,8 @@ class SearchActivity : BaseActivity() {
                 }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { false }
+            // Navigation may have superseded this tap while the database was checking it.
+            ensureActive()
             if (!requests.isCurrent(generation) || !hasWindowFocus()) return@launch
             if (!allowed) {
                 refreshVisibleResults()
