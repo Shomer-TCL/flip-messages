@@ -94,6 +94,7 @@ object MediaPickerDialog {
             override fun getItemId(p: Int) = items[p].id
             override fun getView(p: Int, convert: View?, parent: ViewGroup): View {
                 val root = (convert as? FrameLayout) ?: FrameLayout(activity).apply {
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
                     layoutParams = android.widget.AbsListView.LayoutParams(cell, cell)
                     val img = ImageView(activity).apply {
                         scaleType = ImageView.ScaleType.CENTER_CROP
@@ -128,6 +129,9 @@ object MediaPickerDialog {
                             cornerRadius = dp(activity, 10).toFloat() }
                     }
                     addView(frame, FrameLayout.LayoutParams(cell - dp(activity, 6), cell - dp(activity, 6), Gravity.CENTER))
+                    for (index in 0 until childCount) {
+                        getChildAt(index).importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    }
                 }
                 val img = root.getChildAt(0) as ImageView
                 val vid = root.getChildAt(1) as TextView
@@ -136,6 +140,12 @@ object MediaPickerDialog {
                 val it = items[p]
                 root.tag = MediaPickerCell(generation, it.id, it.video)
                 val n = selected.indexOfFirst { s -> s.id == it.id && s.video == it.video }
+                val itemLabel = activity.getString(when {
+                    it.video && n >= 0 -> R.string.media_a11y_video_picked
+                    it.video -> R.string.media_a11y_video
+                    n >= 0 -> R.string.media_a11y_photo_picked
+                    else -> R.string.media_a11y_photo
+                }, p + 1)
                 badge.visibility = if (n >= 0) View.VISIBLE else View.GONE
                 // a tick, like the phone's Gallery (the count is in the title
                 // and on the Done key)
@@ -143,9 +153,14 @@ object MediaPickerDialog {
                 frame.visibility = badge.visibility
                 img.alpha = if (n >= 0) 0.75f else 1f
                 vid.visibility = if (it.video) View.VISIBLE else View.GONE
-                if (it.video) {
+                // Bind the spoken description on every bind, including recycled grid cells.
+                root.contentDescription = if (it.video) {
                     val s = (it.durationMs / 1000).toInt()
-                    vid.text = "\u25B6 %d:%02d".format(s / 60, s % 60)
+                    val duration = "%d:%02d".format(s / 60, s % 60)
+                    vid.text = "\u25B6 $duration"
+                    activity.getString(R.string.media_a11y_with_duration, itemLabel, duration)
+                } else {
+                    itemLabel
                 }
                 img.dispose()
                 img.setImageDrawable(null)
