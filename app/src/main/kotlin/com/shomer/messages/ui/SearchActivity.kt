@@ -6,6 +6,7 @@ import android.text.InputFilter
 import android.view.WindowManager
 import android.view.KeyEvent
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.View
 import androidx.core.widget.doAfterTextChanged
@@ -39,9 +40,7 @@ class SearchActivity : BaseActivity() {
     private val requests = UiRequestGate()
     private var lastSubmittedQuery: String? = null
     private var hasStopped = false
-    private var requestResultsFocus = false
-    private var restoreResultId: Long? = null
-    private var focusEpoch = 0L
+    private val resultFocus = SearchResultFocus()
     private var renderedSearch = false
     private val searchPrefs get() = androidx.preference.PreferenceManager.getDefaultSharedPreferences(this)
     private val notesListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -54,35 +53,32 @@ class SearchActivity : BaseActivity() {
     private fun refreshVisibleResults() {
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
         val term = lastSubmittedQuery ?: return
-        focusedResultId()?.let { restoreResultId = it }
+        focusedResultId()?.let(resultFocus::restore)
         run(term, keepRestore = true)
-    }
-
-    private fun cancelResultFocus() {
-        focusEpoch++
-        requestResultsFocus = false
-        restoreResultId = null
     }
 
     private fun restoreResultFocusIfReady() {
         if (!hasWindowFocus() || !renderedSearch) return
         val list = binding.resultList
-        if (!requestResultsFocus && restoreResultId == null) return
         val origin = currentFocus
-        if (requestResultsFocus && !binding.searchInput.hasFocus()) { cancelResultFocus(); return }
-        val id = restoreResultId ?: adapter.idAt(0) ?: return
-        val pos = adapter.positionOf(id)
-        if (pos < 0) { cancelResultFocus(); return }
-        val epoch = ++focusEpoch
-        list.scrollToPosition(pos)
+        val ticket = resultFocus.acquire(adapter.idAt(0), binding.searchInput.hasFocus()) {
+            adapter.positionOf(it) >= 0
+        } ?: return
+        list.scrollToPosition(adapter.positionOf(ticket.id))
         fun retry(count: Int) {
-            if (focusEpoch != epoch || !hasWindowFocus() || !list.isAttachedToWindow || !renderedSearch ||
-                (currentFocus != null && currentFocus !== origin && !list.hasFocus())) return
-            val view = list.findViewHolderForItemId(id)?.itemView
+            if (!resultFocus.isCurrent(ticket)) return
+            val focus = currentFocus
+            val view = list.findViewHolderForItemId(ticket.id)?.itemView
+            if (!hasWindowFocus() || !list.isAttachedToWindow || !renderedSearch ||
+                (focus != null && focus !== origin && !list.hasFocus())) {
+                // A different control took focus before the RecyclerView finished laying out.
+                resultFocus.complete(ticket)
+                return
+            }
             if (view != null && (view.hasFocus() || view.requestFocus())) {
-                cancelResultFocus()
+                resultFocus.complete(ticket)
             } else if (count > 0) list.postOnAnimation { retry(count - 1) }
-            else cancelResultFocus()
+            else resultFocus.complete(ticket)
         }
         list.postOnAnimation { retry(4) }
     }
@@ -90,24 +86,25 @@ class SearchActivity : BaseActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!::binding.isInitialized) return
-        if (hasFocus) restoreResultFocusIfReady() else {
-            focusEpoch++
-            requestResultsFocus = false
-        }
+        if (hasFocus) restoreResultFocusIfReady() else resultFocus.pause()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (::binding.isInitialized && event.action == KeyEvent.ACTION_DOWN) {
             if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && binding.searchInput.hasFocus() &&
                 (searchJob?.isActive == true || adapter.itemCount > 0)) {
-                requestResultsFocus = true
-                restoreResultId = null
+                resultFocus.enterResults()
                 restoreResultFocusIfReady()
                 return true
             }
-            cancelResultFocus()
+            resultFocus.clear()
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) resultFocus.clear()
+        return super.dispatchTouchEvent(event)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -172,7 +169,7 @@ class SearchActivity : BaseActivity() {
     }
 
     private fun clearResults(keepRestore: Boolean = false) {
-        if (!keepRestore) cancelResultFocus()
+        if (keepRestore) resultFocus.rerender() else resultFocus.clear()
         renderedSearch = false
         requests.invalidate()
         searchJob?.cancel()
@@ -231,7 +228,7 @@ class SearchActivity : BaseActivity() {
                 throw e
             } catch (_: Exception) {
                 if (requests.isCurrent(generation)) {
-                    cancelResultFocus()
+                    resultFocus.clear()
                     binding.emptyLabel.setText(R.string.messages_search_retry)
                     binding.emptyLabel.visibility = View.VISIBLE
                 }
@@ -243,10 +240,9 @@ class SearchActivity : BaseActivity() {
         // A conversation can become hidden while its thread is open or the search is in Recents.
         hasStopped = true
         searchPrefs.unregisterOnSharedPreferenceChangeListener(notesListener)
-        focusedResultId()?.let { restoreResultId = it }
+        focusedResultId()?.let(resultFocus::restore)
         renderedSearch = false
-        focusEpoch++
-        requestResultsFocus = false
+        resultFocus.pause()
         requests.invalidate()
         searchJob?.cancel()
         openJob?.cancel()
@@ -267,14 +263,14 @@ class SearchActivity : BaseActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         lastSubmittedQuery?.let { outState.putString("submitted_search", it) }
-        (focusedResultId() ?: restoreResultId)?.let { outState.putLong("focused_result_id", it) }
+        (focusedResultId() ?: resultFocus.restoreId)?.let { outState.putLong("focused_result_id", it) }
         super.onSaveInstanceState(outState)
     }
 
     override fun onRestoreInstanceState(savedInstanceState: Bundle) {
         super.onRestoreInstanceState(savedInstanceState)
-        restoreResultId = savedInstanceState.getLong("focused_result_id", RecyclerView.NO_ID)
-            .takeUnless { it == RecyclerView.NO_ID }
+        savedInstanceState.getLong("focused_result_id", RecyclerView.NO_ID)
+            .takeUnless { it == RecyclerView.NO_ID }?.let(resultFocus::restore)
         savedInstanceState.getString("submitted_search")
             ?.takeIf { binding.searchInput.text?.toString()?.trim() == it }
             ?.let { run(it, keepRestore = true) }
@@ -299,7 +295,7 @@ class SearchActivity : BaseActivity() {
                 refreshVisibleResults()
                 return@launch
             }
-            restoreResultId = row.id
+            resultFocus.restore(row.id)
             startActivity(Intent(this@SearchActivity, ThreadActivity::class.java).apply {
                 putExtra(ThreadActivity.EXTRA_CONVO_ID, row.convoId)
                 putExtra(ConversationPrivacy.EXTRA_SECURE_SOURCE, hiddenOnly)

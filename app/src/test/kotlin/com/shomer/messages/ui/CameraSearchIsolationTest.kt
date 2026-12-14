@@ -53,6 +53,9 @@ class CameraSearchIsolationTest {
         assertTrue(search.contains("resultList.itemAnimator = null"))
         assertTrue(search.contains("val (combined, titles) = repo.db.withTransaction"))
         assertTrue(search.contains("visibleById(row.convoId, row.id)"))
-        assertTrue(search.contains("focusedResultId()?.let { restoreResultId = it }"))
+        val refresh = search.substringAfter("private fun refreshVisibleResults()")
+            .substringBefore("private fun restoreResultFocusIfReady()")
+        assertTrue(refresh.contains("focusedResultId()?.let(resultFocus::restore)"))
+        assertTrue(refresh.contains("run(term, keepRestore = true)"))
     }
 }
