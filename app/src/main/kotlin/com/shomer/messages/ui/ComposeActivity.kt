@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
@@ -42,7 +43,7 @@ class ComposeActivity : BaseActivity() {
     private var contactNamesByIdentity = emptyMap<String, String>()
     private var suggestionSearch: kotlinx.coroutines.Job? = null
     private var queryGeneration = 0L
-    private var pendingSuggestionEntry = false
+    private val suggestionEntry = RecipientSuggestionEntry()
 
     private data class RecipientPress(val key: Int, val device: Int, val time: Long, val text: String, val picking: Boolean)
     private var recipientPress: RecipientPress? = null
@@ -135,7 +136,7 @@ class ComposeActivity : BaseActivity() {
         binding.recipientInput.setOnFocusChangeListener { _, focused ->
             if (!focused) {
                 recipientPress = null
-                pendingSuggestionEntry = false
+                suggestionEntry.clear()
             }
         }
         binding.bodyInput.setOnFocusChangeListener { _, focused -> if (!focused) holdToRecord.cancel() }
@@ -563,6 +564,9 @@ class ComposeActivity : BaseActivity() {
         suggestionSearch?.cancel()
         val generation = ++queryGeneration
         val picking = pickMode
+        // Contact refresh may restart the same query, but a different editor
+        // value or picker presentation cannot inherit an earlier Down press.
+        suggestionEntry.retainFor(q, picking)
         val index = contactIndex
         val typed = q.trim()
         val lower = typed.lowercase()
@@ -572,7 +576,7 @@ class ComposeActivity : BaseActivity() {
         if (suggestionsSuppressed && q != suppressedQuery) suggestionsSuppressed = false
         suggestionAdapter.submit(emptyList())
         if (typed.isBlank() && !picking || suggestionsSuppressed) {
-            pendingSuggestionEntry = false
+            suggestionEntry.clear()
             setSuggestionsShown(false)
             return
         }
@@ -612,10 +616,10 @@ class ComposeActivity : BaseActivity() {
             suggestionAdapter.hlT9 = matchT9
             suggestionAdapter.submit(matches)
             setSuggestionsShown(picking || matches.isNotEmpty())
-            if (pendingSuggestionEntry && matches.isNotEmpty() && binding.recipientInput.hasFocus() && hasWindowFocus()) {
+            val enter = suggestionEntry.consume(q, picking)
+            if (enter && matches.isNotEmpty() && binding.recipientInput.hasFocus() && hasWindowFocus()) {
                 moveSuggestionFocus(0, binding.recipientInput)
             }
-            pendingSuggestionEntry = false
         }
     }
 
@@ -1062,9 +1066,23 @@ class ComposeActivity : BaseActivity() {
         }
     }
 
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            suggestionEntry.clear()
+            cancelSuggestionFocus()
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
     @Deprecated("Deprecated in Java")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (!::binding.isInitialized) return super.dispatchKeyEvent(event)
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode != KeyEvent.KEYCODE_DPAD_DOWN) {
+            suggestionEntry.clear()
+            if (event.keyCode != KeyEvent.KEYCODE_DPAD_UP || binding.recipientInput.hasFocus()) {
+                cancelSuggestionFocus()
+            }
+        }
         if (holdToRecord.dispatch(event)) return true
         if (binding.recipientInput.hasFocus() && Dpad.isOk(event.keyCode)) {
             when (event.action) {
@@ -1086,15 +1104,22 @@ class ComposeActivity : BaseActivity() {
         if (event.action == KeyEvent.ACTION_DOWN) recipientPress = null
         if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && binding.recipientInput.hasFocus() &&
             binding.suggestionList.isShown) {
+            if (event.isCanceled) {
+                suggestionEntry.clear()
+                cancelSuggestionFocus()
+                return true
+            }
             if (event.action == KeyEvent.ACTION_DOWN) {
-                if (suggestionAdapter.itemCount == 0 && suggestionSearch?.isActive == true) pendingSuggestionEntry = true
+                if (event.repeatCount == 0 && hasWindowFocus() &&
+                    suggestionAdapter.itemCount == 0 && suggestionSearch?.isActive == true
+                ) suggestionEntry.request(binding.recipientInput.text?.toString().orEmpty(), pickMode)
                 val pending = pendingSuggestionPosition?.takeIf { pendingSuggestionOrigin === binding.recipientInput }
                 val next = if (pending == null) 0 else (pending + 1).coerceAtMost(suggestionAdapter.itemCount - 1)
                 if (next >= 0 && next != pending) moveSuggestionFocus(next, binding.recipientInput)
             }
             return true
         }
-        if (event.action == KeyEvent.ACTION_DOWN) pendingSuggestionEntry = false
+        if (event.action == KeyEvent.ACTION_DOWN) suggestionEntry.clear()
         if (pickMode) {
             // BACK leaves the pick screen (there is no list to minimize here)
             if (event.keyCode == KeyEvent.KEYCODE_BACK) {
@@ -1111,7 +1136,7 @@ class ComposeActivity : BaseActivity() {
                 suggestionsSuppressed = true
                 queryGeneration++
                 suggestionSearch?.cancel()
-                pendingSuggestionEntry = false
+                suggestionEntry.clear()
                 suppressedQuery = binding.recipientInput.text?.toString().orEmpty()
                 setSuggestionsShown(false)
                 // focus returns to the typing box, not the back arrow
@@ -1535,7 +1560,7 @@ class ComposeActivity : BaseActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
             recipientPress = null
-            pendingSuggestionEntry = false
+            suggestionEntry.clear()
             cancelSuggestionFocus()
             holdToRecord.cancel()
         }
