@@ -8,6 +8,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
+import coil.dispose
 import coil.load
 import coil.request.videoFrameMillis
 import kotlinx.coroutines.launch
@@ -53,6 +54,7 @@ class MessageAdapter(
     }
 
     var rows: List<MessageRow> = emptyList()
+    private val thumbnailSizes = ThumbnailSizes()
 
     /** The first message that was unread when the conversation was opened —
      *  the "New messages" line renders above it for the whole visit. */
@@ -69,12 +71,12 @@ class MessageAdapter(
                 override fun areItemsTheSame(o: Int, n: Int) =
                     old[o].msg.id == newRows[n].msg.id
                 override fun areContentsTheSame(o: Int, n: Int) =
-                    old[o].signature() == newRows[n].signature()
+                    old[o] == newRows[n]
                 override fun getChangePayload(o: Int, n: Int): Any? {
                     // if everything EXCEPT the meta line (status/time) is equal,
                     // send a lightweight payload so only the meta text updates
                     val a = old[o]; val b = newRows[n]
-                    return if (a.bodySignature() == b.bodySignature()) "meta" else null
+                    return if (messageRowMetaOnly(a, b)) "meta" else null
                 }
             }, false
         )
@@ -97,7 +99,17 @@ class MessageAdapter(
         holder.cancelPress?.invoke()
         holder.cancelPress = null
         holder.b.attachLabel.setTag(R.id.dsms_vcard_part, null)
+        clearThumbnail(holder)
         super.onViewRecycled(holder)
+    }
+
+    private fun clearThumbnail(holder: VH) {
+        with(holder.b.thumb) {
+            tag = null
+            dispose()
+            setImageDrawable(null)
+            foreground = null
+        }
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
@@ -162,6 +174,7 @@ class MessageAdapter(
             holder.itemView.setOnKeyListener(null)
             holder.b.senderName.visibility = View.GONE
             holder.b.thumb.visibility = View.GONE
+            clearThumbnail(holder)
             holder.b.attachLabel.visibility = View.GONE
             holder.b.metaRow.visibility = View.GONE
             holder.b.reactionsLine.visibility = View.GONE
@@ -398,12 +411,14 @@ class MessageAdapter(
             // THIS part: during fast scroll the decode can complete after the
             // holder was recycled to a different row, and resizing that row
             // (then its own bind correcting it) was a visible jump loop.
-            holder.b.thumb.tag = visual.id
+            val source = ThumbnailSource.of(visual)
+            if (holder.b.thumb.tag != source) clearThumbnail(holder)
+            holder.b.thumb.tag = source
             // dims persisted at ingest beat the session cache: known before
             // the FIRST decode, so even a fresh install pre-sizes exactly
             val dims0 = if (visual.width > 0 && visual.height > 0)
                 visual.width to visual.height
-            else thumbSizeCache[visual.id]
+            else thumbnailSizes[source]
             val tw = thumbWidthFor(dims0, tmax)
             val th0 = thumbHeightFor(dims0, tmax)
             if (holder.b.thumb.layoutParams.height != th0 ||
@@ -417,9 +432,9 @@ class MessageAdapter(
                 listener(onSuccess = { _, res ->
                     val d = res.drawable
                     val dims = d.intrinsicWidth to d.intrinsicHeight
-                    val first = thumbSizeCache.put(visual.id, dims) == null &&
-                        (visual.width <= 0 || visual.height <= 0)
-                    val stale = holder.b.thumb.tag != visual.id
+                    if (holder.b.thumb.tag != source) return@listener
+                    val first = (visual.width <= 0 || visual.height <= 0) &&
+                        thumbnailSizes.remember(source, dims)
                     if (first) {
                         // legacy part (pre-dims schema): backfill the DB so
                         // every future session knows the size up front
@@ -427,10 +442,9 @@ class MessageAdapter(
                             .get(holder.itemView.context).scope.launch {
                                 com.shomer.messages.data.Repo
                                     .get(holder.itemView.context).db.parts()
-                                    .setDims(visual.id, dims.first, dims.second)
+                                    .backfillDims(source.id, source.messageId, source.path, source.size,
+                                        source.mime, dims.first, dims.second)
                             }
-                    }
-                    if (first && !stale) {
                         val w2 = thumbWidthFor(dims, tmax)
                         val h2 = thumbHeightFor(dims, tmax)
                         if (holder.b.thumb.layoutParams.height != h2 ||
@@ -442,7 +456,7 @@ class MessageAdapter(
                                 // never resize mid-scroll: the cache (and now
                                 // the DB) has the size — the next bind applies
                                 // it without shifting anything under the user
-                                if (holder.b.thumb.tag == visual.id &&
+                                if (holder.b.thumb.tag == source &&
                                     rv?.scrollState ==
                                     androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_IDLE
                                 ) {
@@ -450,9 +464,9 @@ class MessageAdapter(
                                         .layoutParams.apply { width = w2; height = h2 }
                                 }
                             }
-                        } }
+                        }
+                    }
                 })
-                size(tmax, tmax)
                 // videos: grab a frame from 1s in — frame zero is often black
                 if (visual.isVideo()) videoFrameMillis(1000)
             }
@@ -471,7 +485,7 @@ class MessageAdapter(
             }
         } else {
             holder.b.thumb.visibility = View.GONE
-            holder.b.thumb.setImageDrawable(null)
+            clearThumbnail(holder)
         }
         val nonVisual = row.parts.filter { !it.isImage() && !it.isVideo() }
         val multiNonVisual = nonVisual.size > 1
@@ -715,28 +729,6 @@ class MessageAdapter(
 
     }
 
-}
-
-/** Content fingerprint for DiffUtil: any field the row DISPLAYS. When two
- *  rows share an id but differ here, exactly that row rebinds. */
-fun MessageRow.signature(): String = buildString {
-    append(msg.status); append('|')
-    append(msg.body); append('|')
-    append(msg.date); append('|')
-    append(msg.locked); append('|')
-    append(msg.scheduledAt ?: 0L); append('|')
-    append(parts.size); append('|')
-    append(MessageReactions.summarize(reactions))
-}
-
-/** Signature of everything the full bind renders EXCEPT the meta line, so a
- *  status/time-only change can be applied as a partial update (no flash). */
-fun MessageRow.bodySignature(): String = buildString {
-    append(msg.body); append('|')
-    append(msg.locked); append('|')
-    append(parts.size); append('|')
-    append(msg.isMine); append('|')
-    append(MessageReactions.summarize(reactions))
 }
 
 fun MessageRow.toReactionItem(): MessageReactions.Item {
@@ -1149,10 +1141,6 @@ class BottomTailBubbleDrawable(
     @Deprecated("Deprecated in Java")
     override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
 }
-
-// picture intrinsic sizes learned at first decode, so rebinding rows during
-// scroll can pre-size exactly and never shift the layout (session-scoped)
-private val thumbSizeCache = HashMap<Long, Pair<Int, Int>>()
 
 private fun thumbHeightFor(dims: Pair<Int, Int>?, tmax: Int): Int {
     val (w, h) = dims ?: return tmax

@@ -844,6 +844,11 @@ interface PartDao {
     @Query("UPDATE parts SET width = :w, height = :h WHERE id = :id")
     suspend fun setDims(id: Long, w: Int, h: Int)
 
+    @Query("""UPDATE parts SET width = :w, height = :h
+        WHERE id = :id AND messageId = :messageId AND filePath = :path AND size = :size
+            AND mimeType = :mime AND (width <= 0 OR height <= 0)""")
+    suspend fun backfillDims(id: Long, messageId: Long, path: String, size: Long, mime: String, w: Int, h: Int)
+
     @Query("SELECT * FROM parts WHERE width = 0 AND mimeType LIKE 'image/%'")
     suspend fun needingDims(): List<PartEntity>
 

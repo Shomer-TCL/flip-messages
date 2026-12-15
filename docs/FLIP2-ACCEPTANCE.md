@@ -238,3 +238,15 @@ gate; the host tests cover only when draft-save warnings are shown.
   outcome. If the finishing phase already owns the operation, Cancel must
   be unavailable and the task must complete using the existing merge and
   recovery rules. Check that the keypad can still reach Run in background.
+
+## Live attachment and delivery-label updates
+
+- With synthetic attachments, use Repair on an incomplete test MMS while its
+  chat remains open. If the restored file keeps the same attachment ID,
+  confirm the preview, filename, aspect ratio and incomplete label update
+  without reopening the chat. Scroll fast through other test rows while the
+  decode completes; no row should gain the other file's preview or dimensions.
+- Change a test group-delivery count without changing the message body, and
+  change a test contact's display name while the thread is open. Verify each
+  affected label refreshes in place. A status-only update should not flash
+  the attachment; a changed empty-MMS status should refresh the body label.

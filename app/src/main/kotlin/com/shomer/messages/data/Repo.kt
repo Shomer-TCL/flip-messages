@@ -2088,7 +2088,9 @@ class Repo private constructor(private val context: Context) {
                     if (page.isEmpty()) break
                     for (part in page) {
                         val d = imageDims(part.mimeType, part.filePath)
-                        if (d.first > 0) db.parts().setDims(part.id, d.first, d.second)
+                        if (d.first > 0 && d.second > 0) db.parts().backfillDims(
+                            part.id, part.messageId, part.filePath, part.size, part.mimeType, d.first, d.second
+                        )
                         after = part.id
                     }
                     kotlinx.coroutines.yield()
