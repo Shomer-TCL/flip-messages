@@ -1,30 +1,32 @@
 package com.shomer.messages.ui
 
-import java.io.File
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QuickReplyInsertionTest {
+    private fun apply(draft: String, at: Int, reply: String, maxInsert: Int = Int.MAX_VALUE): Pair<String, Int> {
+        val edit = planQuickReplyInsertion(draft, at, reply)
+        // A synthetic filter that only accepts the first N UTF-16 units.
+        val filtered = edit.insertion.take(maxInsert)
+        val final = draft.substring(0, edit.at) + filtered + draft.substring(edit.at)
+        return final to edit.caretAfterInsertion(draft.length, final.length)
+    }
+
     @Test fun insertingBeforeAWordSeparatesAndKeepsTheCaretAfterTheReply() {
-        assertEquals(QuickReplyDraft("Please Thanks call", 13), quickReplyInsertion("Please call", 7, "Thanks"))
-        assertEquals(QuickReplyDraft("Thanks call", 6), quickReplyInsertion("call", 0, "Thanks"))
-        assertEquals(QuickReplyDraft("תודה היום", 4), quickReplyInsertion("היום", 0, "תודה"))
-        assertEquals(QuickReplyDraft("Thanks \uD801\uDC00", 6), quickReplyInsertion("\uD801\uDC00", 0, "Thanks"))
+        assertEquals("Please Thanks call" to 13, apply("Please call", 7, "Thanks"))
+        assertEquals("Thanks call" to 6, apply("call", 0, "Thanks"))
+        assertEquals("תודה היום" to 4, apply("היום", 0, "תודה"))
+        assertEquals("Thanks \uD801\uDC00" to 6, apply("\uD801\uDC00", 0, "Thanks"))
     }
 
     @Test fun existingSpacingPunctuationAndAppendingStayIntact() {
-        assertEquals(QuickReplyDraft("Please Thanks, call", 13), quickReplyInsertion("Please, call", 6, "Thanks"))
-        assertEquals(QuickReplyDraft("Please Thanks call", 13), quickReplyInsertion("Please call", 6, "Thanks"))
-        assertEquals(QuickReplyDraft("Please Thanks", 13), quickReplyInsertion("Please", 6, "Thanks"))
+        assertEquals("Please Thanks, call" to 13, apply("Please, call", 6, "Thanks"))
+        assertEquals("Please Thanks call" to 13, apply("Please call", 6, "Thanks"))
+        assertEquals("Please Thanks" to 13, apply("Please", 6, "Thanks"))
     }
 
-    @Test fun androidDraftInsertionUsesTheTestedTextAndCaret() {
-        val path = "src/main/kotlin/com/shomer/messages/ui/QuickReplies.kt"
-        val source = listOf(File(path), File("app/$path")).first { it.isFile }.readText()
-        val insert = source.substringAfter("fun insert(field: EditText, text: String)")
-        assertTrue(insert.contains("quickReplyInsertion(cur, field.selectionEnd, text)"))
-        assertTrue(insert.contains("field.setText(inserted.text)"))
-        assertTrue(insert.contains("field.setSelection(inserted.caret)"))
+    @Test fun filteredInsertionDoesNotTruncateDraftSuffixOrSkipCaretAhead() {
+        assertEquals("Please Thcall" to 9, apply("Please call", 7, "Thanks", maxInsert = 2))
+        assertEquals("Please call" to 7, apply("Please call", 7, "Thanks", maxInsert = 0))
     }
 }

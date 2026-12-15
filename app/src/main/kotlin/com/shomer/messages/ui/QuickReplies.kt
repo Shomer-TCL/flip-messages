@@ -68,9 +68,11 @@ object QuickReplies {
 
     /** Drop the picked reply into the field at the cursor, space-separated. */
     fun insert(field: EditText, text: String) {
-        val cur = field.text?.toString() ?: ""
-        val inserted = quickReplyInsertion(cur, field.selectionEnd, text)
-        field.setText(inserted.text)
-        field.setSelection(inserted.caret)
+        val draft = field.text ?: return
+        val oldLength = draft.length
+        val edit = planQuickReplyInsertion(draft, field.selectionEnd, text)
+        // Let the field's own filters limit only the new text, not the draft suffix.
+        draft.insert(edit.at, edit.insertion)
+        field.setSelection(edit.caretAfterInsertion(oldLength, field.text.length))
     }
 }

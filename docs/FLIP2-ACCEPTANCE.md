@@ -265,3 +265,17 @@ gate; the host tests cover only when draft-save warnings are shown.
   seek; confirm the new decoder uses the latest target and the old decoder
   does not change the UI. A stuck seek must not leave the dialog indefinitely
   pretending to respond. Confirm normal audio focus loss still pauses.
+
+## Emoji and Quick Reply draft editing
+
+- Open Emoji from an unsent test draft. An OK press begun in the previous
+  window, or released after its page or highlighted emoji changed, must not
+  toggle another item. No row should be selected if the grid has no resolved
+  highlight. Verify a fresh OK chooses exactly one item. Back in the grid
+  still returns to categories with picks intact, and explicit Done or Back
+  from categories still inserts the chosen emoji in the draft without sending.
+- Select a draft range in both directions and insert an emoji. It should
+  replace the same range, with the cursor after the text actually inserted.
+  Near the forwarded-draft length limit, pick a canned reply in the middle
+  of the draft. It should insert only what fits and leave the existing suffix
+  alone; an entirely rejected insertion should not advance the cursor.
