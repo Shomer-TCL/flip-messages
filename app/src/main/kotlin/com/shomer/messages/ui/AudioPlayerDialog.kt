@@ -331,34 +331,38 @@ object AudioPlayerDialog {
             (code == mapped && code != KeyEvent.KEYCODE_BACK &&
                 code != KeyEvent.KEYCODE_DPAD_CENTER && code != KeyEvent.KEYCODE_ENTER)
 
+        val playbackPress = PanelSoftkeyPress()
+        outer.viewTreeObserver.addOnWindowFocusChangeListener { focused ->
+            if (!focused) playbackPress.clear()
+        }
         dialog.setOnKeyListener { _, code, event ->
-            val up = event.action == KeyEvent.ACTION_UP && !event.isCanceled
-            when (code) {
-                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                    if (up) togglePlay(); return@setOnKeyListener true
-                }
-                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    if (up) {
-                        val rtl = activity.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
-                        val back = (code == KeyEvent.KEYCODE_DPAD_LEFT) xor rtl
-                        seek(if (back) -SEEK_MS else SEEK_MS)
+            val action: (() -> Unit)? = when (code) {
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> togglePlay
+                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> ({
+                    val rtl = activity.resources.configuration.layoutDirection == android.view.View.LAYOUT_DIRECTION_RTL
+                    val back = (code == KeyEvent.KEYCODE_DPAD_LEFT) xor rtl
+                    seek(if (back) -SEEK_MS else SEEK_MS)
+                })
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> null
+                else -> when {
+                    isSoft(code, prefs.softkeyLeftCode, KeyEvent.KEYCODE_SOFT_LEFT) -> toggleEar
+                    isSoft(code, prefs.softkeyRightCode, KeyEvent.KEYCODE_SOFT_RIGHT) -> showOptions
+                    code == KeyEvent.KEYCODE_MENU -> return@setOnKeyListener true // firmware echo
+                    else -> {
+                        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) playbackPress.clear()
+                        return@setOnKeyListener false
                     }
-                    return@setOnKeyListener true
                 }
-                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> return@setOnKeyListener true
             }
-            // soft keys are decided HERE, the same way playing or paused.
-            // They used to go through the screen bar's shared handler first;
-            // its MENU logic (a key mapped to MENU, or the delayed MENU of a
-            // MENU+softkey pair) could fire the screen's own menu action,
-            // i.e. Options, instead of the borrowed Ear action.
-            val action: (() -> Unit)? = when {
-                isSoft(code, prefs.softkeyLeftCode, KeyEvent.KEYCODE_SOFT_LEFT) -> toggleEar
-                isSoft(code, prefs.softkeyRightCode, KeyEvent.KEYCODE_SOFT_RIGHT) -> showOptions
-                code == KeyEvent.KEYCODE_MENU -> null   // stray echo: swallow
-                else -> return@setOnKeyListener false
+            val available = action != null && optionsRef?.isShowing != true && !closed &&
+                dialog.isShowing && dialog.window?.decorView?.hasWindowFocus() == true
+            val key = KeypadPressIdentity(code, event.deviceId, event.downTime)
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                playbackPress.down(key, event.repeatCount, available && !event.isCanceled)
+            } else if (event.action == KeyEvent.ACTION_UP &&
+                playbackPress.up(key, event.isCanceled || event.repeatCount != 0, available)) {
+                action?.invoke()
             }
-            if (up && event.repeatCount == 0) action?.invoke()
             true
         }
 
@@ -369,13 +373,17 @@ object AudioPlayerDialog {
         }
         val lifecycle = (activity as? LifecycleOwner)?.lifecycle
         val lifecycleObserver = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP && !closed) pausePlayback()
+            if (event == Lifecycle.Event.ON_STOP) {
+                playbackPress.clear()
+                if (!closed) pausePlayback()
+            }
             if (event == Lifecycle.Event.ON_DESTROY) dialog.dismiss()
         }
         var noisyRegistered = false
         fun dispose() {
             if (closed) return
             closed = true
+            playbackPress.clear()
             optionsRef?.dismiss()
             lifecycle?.removeObserver(lifecycleObserver)
             if (noisyRegistered) runCatching { activity.unregisterReceiver(noisy) }

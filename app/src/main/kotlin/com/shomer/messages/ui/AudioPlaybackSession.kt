@@ -23,9 +23,10 @@ internal class AudioPlaybackSession(
     private var player: MediaPlayer? = null // worker only
     private var ready = false
     private var wanted = false
-    private var position = AudioPosition()
+    private var position = AudioSeekQueue()
     private var clock: Runnable? = null
     private var timeout: Runnable? = null
+    private var seekTimeout: Runnable? = null
 
     /** Keep the old position on a route change; drop all callbacks from the old decoder. */
     fun open(ear: Boolean, oldOutputStopped: (() -> Unit)? = null) {
@@ -38,7 +39,7 @@ internal class AudioPlaybackSession(
             if (oldOutputStopped != null) main.post {
                 if (generation.owns(token)) oldOutputStopped()
             }
-            position = AudioPosition(last)
+            position = AudioSeekQueue(last)
             post(token, Snapshot(position = last))
             try {
                 val mp = MediaPlayer()
@@ -50,8 +51,7 @@ internal class AudioPlaybackSession(
                         timeout?.let(worker::removeCallbacks)
                         timeout = null
                         ready = true
-                        val target = position.target(exact.duration)
-                        if (target != 0) exact.seekTo(target)
+                        position.prepared(exact.duration)?.let { seekTo(exact, token, it) }
                         syncPlaying(exact, token)
                     }
                 }
@@ -63,14 +63,19 @@ internal class AudioPlaybackSession(
                     if (!owns(token, exact)) return@setOnCompletionListener
                     guarded(token) {
                         wanted = false
-                        position = AudioPosition()
-                        exact.seekTo(0)
+                        position.rewind(exact.duration)?.let { seekTo(exact, token, it) }
                         syncPlaying(exact, token)
                         main.post { if (generation.owns(token)) finished(false) }
                     }
                 }
                 mp.setOnSeekCompleteListener { exact ->
-                    if (owns(token, exact)) guarded(token) { publish(exact, token) }
+                    if (owns(token, exact)) guarded(token) {
+                        seekTimeout?.let(worker::removeCallbacks)
+                        seekTimeout = null
+                        val next = position.settled(exact.duration)
+                        if (next != null) seekTo(exact, token, next)
+                        else publish(exact, token)
+                    }
                 }
                 // Open and set the source off the main thread too. A descriptor lets
                 // Qualcomm sniff legacy QCELP containers independently of extension.
@@ -108,9 +113,7 @@ internal class AudioPlaybackSession(
             if (mp == null || !ready) {
                 position.shift(delta)
             } else guarded(token) {
-                position = AudioPosition(mp.currentPosition).apply { shift(delta) }
-                mp.seekTo(position.target(mp.duration))
-                publish(mp, token)
+                position.shift(delta, mp.currentPosition, mp.duration)?.let { seekTo(mp, token, it) }
             }
         }
     }
@@ -130,10 +133,15 @@ internal class AudioPlaybackSession(
         try { block() } catch (_: Exception) { fail(token) }
     }
 
-    private fun currentPosition(): Int = runCatching {
-        if (ready) player?.currentPosition ?: position.target(Int.MAX_VALUE)
-        else position.target(Int.MAX_VALUE)
-    }.getOrElse { position.target(Int.MAX_VALUE) }
+    private fun currentPosition(): Int =
+        position.carry(if (ready) runCatching { player?.currentPosition }.getOrNull() else null)
+
+    private fun seekTo(mp: MediaPlayer, token: Long, target: Int) {
+        mp.seekTo(target)
+        seekTimeout?.let(worker::removeCallbacks)
+        seekTimeout = Runnable { if (owns(token, mp)) fail(token) }
+            .also { worker.postDelayed(it, 20_000) }
+    }
 
     private fun syncPlaying(mp: MediaPlayer, token: Long) {
         if (wanted && !mp.isPlaying) mp.start()
@@ -171,8 +179,10 @@ internal class AudioPlaybackSession(
     private fun release() {
         clock?.let(worker::removeCallbacks)
         timeout?.let(worker::removeCallbacks)
+        seekTimeout?.let(worker::removeCallbacks)
         clock = null
         timeout = null
+        seekTimeout = null
         ready = false
         val old = player
         player = null // even a queued callback cannot regain ownership

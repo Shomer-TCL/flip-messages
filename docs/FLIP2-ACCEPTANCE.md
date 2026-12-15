@@ -250,3 +250,18 @@ gate; the host tests cover only when draft-save warnings are shown.
   change a test contact's display name while the thread is open. Verify each
   affected label refreshes in place. A status-only update should not flash
   the attachment; a changed empty-MMS status should refresh the body label.
+
+## Voice attachment keypad and seek
+
+- In an offline test conversation with a disposable voice clip, open the
+  player with a keypad press that begins in the thread. An orphan release
+  must neither start playback nor toggle route. Repeat while the Options
+  dialog owns focus and while leaving/returning to the player. A fresh OK,
+  Left/Right, or soft-key press should still act once; touch controls and
+  Back remain usable.
+- Pause near the middle of a longer test clip and tap Forward several times
+  before the decoder settles. The taps should accumulate, including after
+  reversing direction or reaching the start/end. Change route during the
+  seek; confirm the new decoder uses the latest target and the old decoder
+  does not change the UI. A stuck seek must not leave the dialog indefinitely
+  pretending to respond. Confirm normal audio focus loss still pauses.
