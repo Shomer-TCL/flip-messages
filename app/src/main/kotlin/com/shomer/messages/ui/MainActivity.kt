@@ -48,8 +48,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
      *  launch and whenever a conversation (or New message) is opened, so
      *  coming back shows the newest chats; consumed by that one load. */
     private var scrollTopOnNextLoad = true
-    private var restoreListState: android.os.Parcelable? = null
-    private var restoreFocusedConversationId = RecyclerView.NO_ID
+    private val savedInboxViewport = InboxViewportRestore<android.os.Parcelable>()
     /** Instead of "always back to the top" after a chat:
      *  the chat just left keeps the cursor. If it moved to the top (a
      *  message sent / arrived), the list goes to the top with it; if it
@@ -66,8 +65,10 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
             if (savedInstanceState.containsKey("background_conversation")) {
                 bgTargetConvoId = savedInstanceState.getLong("background_conversation")
             }
-            restoreListState = savedInstanceState.getParcelable("chat_list_state")
-            restoreFocusedConversationId = savedInstanceState.getLong("chat_list_focused_id", RecyclerView.NO_ID)
+            savedInboxViewport.remember(
+                savedInstanceState.getParcelable("chat_list_state"),
+                savedInstanceState.getLong("chat_list_focused_id", RecyclerView.NO_ID)
+            )
             scrollTopOnNextLoad = false
         }
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -253,7 +254,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         val generation = arrivals.getLong("generation", 0L)
         if (generation > arrivals.getLong("list_seen", generation)) {
             scrollTopOnNextLoad = true
-            restoreListState = null
+            savedInboxViewport.discard()
             followConvoId = null
         }
         arrivals.edit().putLong("list_seen", generation).apply()
@@ -486,12 +487,10 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
             val followIdx = if (follow != null &&
                 android.os.SystemClock.uptimeMillis() < followUntil)
                 list.indexOfFirst { it.id == follow } else -1
-            val restored = restoreListState
-            if (restored != null && !scrollTopOnNextLoad && list.isNotEmpty()) {
-                binding.convoList.layoutManager?.onRestoreInstanceState(restored)
-                restoreListState = null
-                val pos = list.indexOfFirst { it.id == restoreFocusedConversationId }
-                restoreFocusedConversationId = RecyclerView.NO_ID
+            val restored = savedInboxViewport.takeWhenReady(list.isNotEmpty() && !scrollTopOnNextLoad)
+            if (restored != null) {
+                binding.convoList.layoutManager?.onRestoreInstanceState(restored.layout)
+                val pos = list.indexOfFirst { it.id == restored.focusedConversationId }
                 if (pos >= 0) scroller?.postFocusPosition(pos)
             } else if (followIdx >= 0 && !scrollTopOnNextLoad) {
                 followConvoId = null // returning from a thread gets one restoration, not a repeated focus steal
@@ -1156,6 +1155,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         if (!databaseReady) return super.dispatchKeyEvent(event)
         if (event.action == KeyEvent.ACTION_DOWN && (event.keyCode == KeyEvent.KEYCODE_BACK ||
                 event.keyCode in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT)) {
+            savedInboxViewport.discard()
             followConvoId = null
             scrollTopOnNextLoad = false
             scroller?.cancelPendingFocus()
