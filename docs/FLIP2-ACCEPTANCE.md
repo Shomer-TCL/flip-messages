@@ -206,3 +206,20 @@ gate; the host tests cover only when draft-save warnings are shown.
   remain responsive and no stale confirmation should appear over the next
   screen. Verify an available file still opens the normal confirmation for
   the selected restore type; do not start a restore for this UI check.
+
+## Panel release, search notice, and custom tone
+
+- In a synthetic conversation, open the forward chooser and tick two test
+  conversations, but do not submit. Releasing a soft key after focus has
+  left the chooser, after another dialog opens, or with no matching press in
+  the chooser should not confirm the selection. In the media picker, a
+  separate fresh soft-key tap should still attach the selected test photo to
+  the unsent draft. Verify touch labels and physical Back still behave as before.
+- Submit an over-limit search, then edit the query without submitting again.
+  The warning for the old input should disappear. Submit a valid query and
+  verify normal results; changing it again should not leave old snippets visible.
+- From both app-wide and per-chat tone settings, choose disposable test audio
+  with and without a provider's persistable read grant. On failure the old
+  tone must remain, with no success message. If the activity was recreated
+  during selection and no longer owns the request, don't change any tone.
+  A successfully saved test tone should still be playable after restarting.

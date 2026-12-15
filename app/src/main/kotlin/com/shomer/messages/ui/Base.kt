@@ -497,7 +497,10 @@ abstract class BaseActivity : AppCompatActivity() {
                 addCategory(android.content.Intent.CATEGORY_OPENABLE)
                 type = "audio/*"
             }, 977)
-        } catch (_: Exception) { audioPickCallback = null }
+        } catch (_: Exception) {
+            audioPickCallback = null
+            DsmsToast.makeText(this, R.string.no_file_picker, android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
@@ -505,14 +508,19 @@ abstract class BaseActivity : AppCompatActivity() {
         if (requestCode == 977) {
             val cb = audioPickCallback; audioPickCallback = null
             val uri = data?.data
-            if (resultCode == RESULT_OK && uri != null && cb != null) {
-                try {
+            if (resultCode != RESULT_OK) return
+            val granted = uri != null && cb != null && keepCustomTone(
+                requestRead = {
                     contentResolver.takePersistableUriPermission(
                         uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
                     )
-                } catch (_: Exception) {}
-                cb(uri.toString())
-            }
+                },
+                hasRead = {
+                    contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+                }
+            )
+            if (granted && cb != null && uri != null) cb(uri.toString())
+            else DsmsToast.makeText(this, R.string.tone_file_not_saved, android.widget.Toast.LENGTH_LONG).show()
         }
     }
 

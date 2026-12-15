@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="tone_keep_current">Keep current tone</string>
+    <string name="tone_file_not_saved">Custom sound not saved. Your previous notification tone is unchanged.</string>
 </resources>

@@ -164,7 +164,9 @@ class SearchActivity : BaseActivity() {
         ThemeUtils.applyFocusHighlight(binding.searchInput)
 
         binding.searchInput.doAfterTextChanged {
-            if (lastSubmittedQuery != null && it?.toString()?.trim().orEmpty() != lastSubmittedQuery) clearResults()
+            // A rejected term has no submitted query, but its limit warning
+            // still belongs to the old text and must clear on editing.
+            if (it?.toString()?.trim().orEmpty() != lastSubmittedQuery) clearResults()
         }
 
         if (savedInstanceState == null) {
