@@ -882,7 +882,7 @@
     <string name="mms_incomplete">MMS incomplete. Some content is not available yet.</string>
     <string name="mms_content_unavailable_short">MMS content unavailable</string>
     <string name="mms_content_unavailable">MMS content is not available yet. It may still be downloading or could not be read.</string>
-    <string name="media_read_error">Could not read media. Check permission and reopen the picker.</string>
+    <string name="media_read_error">Could not read media. Select this tab again to retry, or check media access.</string>
     <string name="mms_content_failed">MMS failed. No readable content is available.</string>
     <string name="details_send_separately">Send separately</string>
     <string name="details_group_conversation">Group conversation</string>

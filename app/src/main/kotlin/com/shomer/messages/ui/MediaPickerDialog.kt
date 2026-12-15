@@ -262,9 +262,11 @@ object MediaPickerDialog {
                 else activity.getString(R.string.media_picked_n, selected.size))
         }
 
+        var readFailed = false
         fun load(video: Boolean) {
             activation.clear()
             tabShortcut.clear()
+            readFailed = false
             videoTab = video; styleTabs()
             val gen = ++generation
             querySignal?.cancel()
@@ -276,6 +278,7 @@ object MediaPickerDialog {
                 val list = query(activity, video, signal)
                 main.post {
                     if (gen != generation) return@post
+                    readFailed = list == null
                     items = list.orEmpty()
                     adapter.notifyDataSetChanged()
                     if (list == null) {
@@ -288,8 +291,8 @@ object MediaPickerDialog {
             }
         }
 
-        photosTab.setOnClickListener { if (videoTab) load(false) }
-        videosTab.setOnClickListener { if (!videoTab) load(true) }
+        photosTab.setOnClickListener { if (videoTab || (readFailed && panel.dialog.isShowing)) load(false) }
+        videosTab.setOnClickListener { if (!videoTab || (readFailed && panel.dialog.isShowing)) load(true) }
         // on the tab row LEFT/RIGHT switches straight away (focus = that tab)
         val tabFocus = View.OnFocusChangeListener { v, has ->
             if (!has) tabShortcut.clear()
