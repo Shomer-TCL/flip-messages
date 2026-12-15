@@ -11,7 +11,7 @@ import com.shomer.messages.ui.settings.SettingsActivity
 
 /** A keypad-first setting index, independent of private message search. */
 class SettingsSearchActivity : BaseActivity() {
-    data class Entry(val xml: Int, val key: String, val title: String, val detail: String)
+    data class Entry(val xml: Int, val screenTitle: Int, val key: String, val title: String, val detail: String)
     private val entries = ArrayList<Entry>()
     private var openedSetting = false
     private var submittedQuery: String? = null
@@ -52,8 +52,22 @@ class SettingsSearchActivity : BaseActivity() {
         b.resultList.visibility = View.GONE
         val sp = PreferenceManager.getDefaultSharedPreferences(this)
         val ns = "http://schemas.android.com/apk/res/android"
-        val screens = listOf(R.xml.preferences, R.xml.preferences_advanced, R.xml.preferences_advanced_display, R.xml.preferences_messages, R.xml.preferences_delivery, R.xml.preferences_message_color, R.xml.preferences_mms_advanced, R.xml.preferences_softkeys, R.xml.preferences_notifications, R.xml.preferences_appearance, R.xml.preferences_blocked, R.xml.preferences_storage, R.xml.preferences_backup)
-        for (id in screens) resources.getXml(id).use { parser ->
+        val screens = listOf(
+            R.xml.preferences to R.string.st_settings,
+            R.xml.preferences_advanced to R.string.st_advanced,
+            R.xml.preferences_advanced_display to R.string.st_more_display,
+            R.xml.preferences_messages to R.string.st_messages,
+            R.xml.preferences_delivery to R.string.st_reports,
+            R.xml.preferences_message_color to R.string.st_message_colors,
+            R.xml.preferences_mms_advanced to R.string.st_carrier,
+            R.xml.preferences_softkeys to R.string.st_keys,
+            R.xml.preferences_notifications to R.string.st_notifications,
+            R.xml.preferences_appearance to R.string.st_appearance,
+            R.xml.preferences_blocked to R.string.st_blocked,
+            R.xml.preferences_storage to R.string.st_storage,
+            R.xml.preferences_backup to R.string.st_backup,
+        )
+        for ((id, screenTitle) in screens) resources.getXml(id).use { parser ->
             while (parser.next() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
                 if (parser.eventType != org.xmlpull.v1.XmlPullParser.START_TAG) continue
                 val key = parser.getAttributeValue(ns, "key") ?: continue
@@ -77,7 +91,7 @@ class SettingsSearchActivity : BaseActivity() {
                     val i = resources.getStringArray(values).indexOf(stored)
                     resources.getStringArray(labels).getOrNull(i) ?: stored
                 } else when (stored) { "true" -> "On"; "false" -> "Off"; else -> stored }
-                entries.add(Entry(id, key, title, listOf(value, text("summary").replace("%s", value)).filter { it.isNotBlank() }.distinct().joinToString(" — ")))
+                entries.add(Entry(id, screenTitle, key, title, listOf(value, text("summary").replace("%s", value)).filter { it.isNotBlank() }.distinct().joinToString(" — ")))
             }
         }
         var shown = emptyList<Entry>()
@@ -112,6 +126,7 @@ class SettingsSearchActivity : BaseActivity() {
             openedSetting = true
             startActivity(Intent(this, SettingsActivity::class.java)
                 .putExtra(SettingsActivity.SettingsFragment.ARG_XML, e.xml)
+                .putExtra(SettingsActivity.SettingsFragment.ARG_TITLE, e.screenTitle)
                 .putExtra("focus_preference", e.key))
         }
         b.searchInput.setOnEditorActionListener { _, _, _ -> search(); true }
