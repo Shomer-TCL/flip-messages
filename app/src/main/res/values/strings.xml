@@ -4,6 +4,8 @@
 
     <!-- gate / first run -->
     <string name="gate_message">Flip Messages needs to be your default messaging app to send and receive SMS and MMS.</string>
+    <string name="sms_role_picker_unavailable">Could not open the messaging app chooser. Try Settings → Apps → Default apps.</string>
+    <string name="background_picture_not_saved">Could not save this background. Choose an image up to 32 MB and try again.</string>
     <string name="gate_button">Set as default SMS app</string>
     <string name="import_title">Importing messages</string>
     <string name="import_running">Copying your existing messages into Flip Messages in the background.</string>

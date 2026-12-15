@@ -2293,23 +2293,20 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if ((requestCode == REQ_CHAT_BG ||
-             requestCode == com.shomer.messages.ui.ChatBackground.REQ_BG_GALLERY)
-            && resultCode == RESULT_OK
-        ) {
-            val uri = data?.data ?: return
-            lifecycleScope.launch {
-                try {
-                    val dir = File(filesDir, "backgrounds").apply { mkdirs() }
-                    val dest = File(dir, "bg_$convoId")
-                    contentResolver.openInputStream(uri)?.use { input ->
-                        dest.outputStream().use { input.copyTo(it) }
+        if (requestCode == REQ_CHAT_BG || requestCode == ChatBackground.REQ_BG_GALLERY ||
+            requestCode == ChatBackground.REQ_BG_DARK) {
+            if (resultCode == RESULT_OK) {
+                val uri = data?.data
+                val target = backgroundPictureTarget(convoId, common = false,
+                    dark = requestCode == ChatBackground.REQ_BG_DARK)
+                if (uri != null && target != null) {
+                    lifecycleScope.launch {
+                        if (importBackgroundPicture(uri, target)) applyChatBackground()
                     }
-                    if (dest.exists() && dest.length() > 0) {
-                        prefs.setChatBg(convoId, dest.absolutePath)
-                        applyChatBackground()
-                    }
-                } catch (_: Exception) {}
+                } else {
+                    DsmsToast.makeText(this, R.string.background_picture_not_saved,
+                        android.widget.Toast.LENGTH_LONG).show()
+                }
             }
             return
         }

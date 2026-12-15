@@ -1,7 +1,6 @@
 package com.shomer.messages.ui
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.graphics.Color
 import android.text.Editable
 import android.text.TextWatcher
@@ -14,7 +13,8 @@ import android.widget.TextView
 import com.shomer.messages.R
 import com.shomer.messages.util.ContactsHelper
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -34,6 +34,7 @@ object NumberListPicker {
         val dp = { v: Int -> (v * activity.resources.displayMetrics.density).toInt() }
         val chosen = ArrayList(initial.filter { it.isNotBlank() })
         var contacts: List<ContactsHelper.Contact> = emptyList()
+        val chosenLabels = ArrayList<Pair<String, TextView>>()
 
         val column = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -74,6 +75,7 @@ object NumberListPicker {
 
         fun refreshChosen(focusAfterRemoval: Int? = null) {
             chosenList.removeAllViews()
+            chosenLabels.clear()
             listHeader.visibility = if (chosen.isEmpty()) View.GONE else View.VISIBLE
             val removeTargets = ArrayList<View>(chosen.size)
             for (num in chosen) {
@@ -83,6 +85,7 @@ object NumberListPicker {
                     setPadding(0, dp(4), 0, dp(4))
                 }
                 row.addView(TextView(activity).apply {
+                    chosenLabels.add(num to this)
                     text = labelFor(num)
                     textSize = 14f
                     layoutParams = LinearLayout.LayoutParams(
@@ -123,13 +126,15 @@ object NumberListPicker {
             input.requestFocus()
         }
 
-        fun refreshSuggestions(q: String) {
-            suggestions.removeAllViews()
+        fun refreshSuggestions(q: String, contactsJustLoaded: Boolean = false) {
+            // Before the first contacts result the list can already have a focused
+            // typed-number row. Append contact results without rebuilding that row.
+            if (!contactsJustLoaded) suggestions.removeAllViews()
             if (q.isBlank()) return
             val lower = q.lowercase()
             val qDigits = q.filter { it.isDigit() }
             val typedOk = q.trim().contains("@") || qDigits.length >= 3
-            if (typedOk) {
+            if (typedOk && !contactsJustLoaded) {
                 // the raw typed value is always addable, contact or not
                 suggestions.addView(TextView(activity).apply {
                     text = activity.getString(R.string.add_number_row) + "  " + q.trim()
@@ -190,19 +195,22 @@ object NumberListPicker {
 
         refreshChosen()
 
-        // contacts load off the main thread, then labels/suggestions refresh
-        GlobalScope.launch(Dispatchers.Main) {
-            contacts = withContext(Dispatchers.IO) { ContactsHelper.loadAll(activity) }
-            refreshChosen()
-            refreshSuggestions(input.text?.toString().orEmpty())
-        }
-
         val scroll = ScrollView(activity).apply { addView(column) }
-        DsmsFrameworkAlertBuilder(activity)
+        val dialog = DsmsFrameworkAlertBuilder(activity)
             .setCustomTitle(Dialogs.title(activity, activity.getString(titleRes)))
             .setView(scroll)
             .setPositiveButton(R.string.save) { _, _ -> onDone(chosen.toList()) }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+
+        val loadScope = CoroutineScope(Dispatchers.Main)
+        dialog.setOnDismissListener { loadScope.cancel() }
+        loadScope.launch {
+            val loaded = withContext(Dispatchers.IO) { ContactsHelper.loadAll(activity.applicationContext) }
+            if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@launch
+            contacts = loaded
+            for ((number, view) in chosenLabels) view.text = labelFor(number)
+            refreshSuggestions(input.text?.toString().orEmpty(), contactsJustLoaded = true)
+        }
     }
 }

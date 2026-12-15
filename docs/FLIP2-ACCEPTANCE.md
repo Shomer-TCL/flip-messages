@@ -179,3 +179,30 @@ gate; the host tests cover only when draft-save warnings are shown.
 - Hold a synthetic shared attachment in its recovery screen. Back should
   background the recoverable task; returning should not discard the share
   or overwrite a regular draft. Repeat with the flip lid and physical Back.
+
+## Onboarding, number picker, and chat pictures
+
+- On a fresh test profile, request the SMS role with and without a working
+  modern chooser. A legacy chooser may be offered if the modern one cannot
+  launch. When neither can open, a visible message should point to Default apps.
+  Accept or deny the initial permissions, including with the app recreated
+  while the permission prompt is open. The battery and softkey setup should
+  not open over the permission prompt. Continue through Later or an
+  unavailable battery settings activity.
+- Open a number-list editor with synthetic entries and delay the contacts
+  query. Focus an existing Remove row or the manually typed Add row before
+  contacts arrive. Confirm that the same row still owns Center afterward,
+  and that contact matches are appended for the current query. Dismiss
+  before the query returns; reopening must start a separate picker.
+- Select a chat picture from the inbox context menu. Recreate the inbox
+  with the picker open and return its result; only that chat should change.
+  Select dark-theme pictures from the inbox, the thread and Settings.
+  Check that the normal picture remains separate. Try an unavailable,
+  interrupted, non-image, or oversized file with a valid picture already
+  set. The previous picture should remain and the failed choice should
+  report a warning. None of these checks needs a live message or contact.
+- Choose a restore file from a deliberately slow test document provider, but
+  cancel or leave Settings before its display name returns. The window should
+  remain responsive and no stale confirmation should appear over the next
+  screen. Verify an available file still opens the normal confirmation for
+  the selected restore type; do not start a restore for this UI check.

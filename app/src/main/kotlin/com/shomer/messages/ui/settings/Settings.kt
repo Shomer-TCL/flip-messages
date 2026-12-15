@@ -25,6 +25,10 @@ import com.shomer.messages.data.Repo
 import com.shomer.messages.databinding.ActivityListBinding
 import com.shomer.messages.databinding.ItemSuggestionBinding
 import com.shomer.messages.ui.BaseActivity
+import com.shomer.messages.ui.ChatBackground
+import com.shomer.messages.ui.DsmsToast
+import com.shomer.messages.ui.backgroundPictureTarget
+import com.shomer.messages.ui.importBackgroundPicture
 import com.shomer.messages.ui.ThemeUtils
 import com.shomer.messages.ui.ThreadActivity
 import com.shomer.messages.util.Formatters
@@ -83,49 +87,14 @@ class SettingsActivity : BaseActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        // dark-theme background picture: stored against its own pref so the
-        // light-theme background is left alone
-        if (requestCode == com.shomer.messages.ui.ChatBackground.REQ_BG_DARK
-            && resultCode == RESULT_OK
-        ) {
-            val uri = data?.data
-            if (uri != null) {
-                lifecycleScope.launch {
-                    try {
-                        val dir = java.io.File(filesDir, "backgrounds").apply { mkdirs() }
-                        val dest = java.io.File(dir, "bg_dark")
-                        contentResolver.openInputStream(uri)?.use { input ->
-                            dest.outputStream().use { input.copyTo(it) }
-                        }
-                        if (dest.exists() && dest.length() > 0) {
-                            com.shomer.messages.util.Prefs
-                                .get(this@SettingsActivity).darkChatBg = dest.absolutePath
-                        }
-                    } catch (_: Exception) {}
-                }
-            }
-            return
-        }
-        if ((requestCode == com.shomer.messages.ui.ChatBackground.REQ_BG_DOC_ALL ||
-             requestCode == com.shomer.messages.ui.ChatBackground.REQ_BG_GALLERY_ALL)
-            && resultCode == RESULT_OK
-        ) {
-            val uri = data?.data ?: return
-            lifecycleScope.launch {
-                try {
-                    val dir = java.io.File(filesDir, "backgrounds").apply { mkdirs() }
-                    val dest = java.io.File(dir, "bg_-1")
-                    contentResolver.openInputStream(uri)?.use { input ->
-                        dest.outputStream().use { input.copyTo(it) }
-                    }
-                    if (dest.exists() && dest.length() > 0) {
-                        com.shomer.messages.util.Prefs.get(this@SettingsActivity)
-                            .setChatBg(com.shomer.messages.ui.ChatBackground.ALL_THREADS,
-                                dest.absolutePath)
-                    }
-                } catch (_: Exception) {}
-            }
-        }
+        val dark = requestCode == ChatBackground.REQ_BG_DARK
+        val common = requestCode == ChatBackground.REQ_BG_DOC_ALL ||
+            requestCode == ChatBackground.REQ_BG_GALLERY_ALL
+        val target = backgroundPictureTarget(null, common, dark) ?: return
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data
+        if (uri != null) lifecycleScope.launch { importBackgroundPicture(uri, target) }
+        else DsmsToast.makeText(this, R.string.background_picture_not_saved, Toast.LENGTH_LONG).show()
     }
 
     class SettingsFragment : PreferenceFragmentCompat() {
@@ -996,18 +965,38 @@ class SettingsActivity : BaseActivity() {
                 // A late result from an older version must never overwrite a document.
                 301 -> com.shomer.messages.ui.DsmsToast.makeText(requireContext(), R.string.backup_use_new_file,
                     android.widget.Toast.LENGTH_LONG).show()
-                REQ_PICK_BACKUP -> confirmRestore(BackupHelper.FileKind.BACKUP, uri, displayName(uri))
-                REQ_PICK_SETTINGS -> confirmRestore(BackupHelper.FileKind.SETTINGS, uri, displayName(uri))
+                REQ_PICK_BACKUP -> preparePickedRestore(BackupHelper.FileKind.BACKUP, uri)
+                REQ_PICK_SETTINGS -> preparePickedRestore(BackupHelper.FileKind.SETTINGS, uri)
             }
         }
 
-        private fun displayName(uri: android.net.Uri): String {
-            try {
-                requireContext().contentResolver.query(uri,
-                    arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null
-                )?.use { c -> if (c.moveToFirst()) c.getString(0)?.let { return it } }
-            } catch (_: Exception) {}
-            return uri.lastPathSegment ?: uri.toString()
+        private var pickedRestoreNameJob: kotlinx.coroutines.Job? = null
+
+        private fun preparePickedRestore(kind: BackupHelper.FileKind, uri: android.net.Uri) {
+            val resolver = requireContext().applicationContext.contentResolver
+            pickedRestoreNameJob?.cancel()
+            pickedRestoreNameJob = viewLifecycleOwner.lifecycleScope.launch {
+                val name = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    // Even if a provider delays the query, the settings window stays usable.
+                    // Cancelled work must never open a stale confirmation on return.
+                    val label = try {
+                        resolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                            null, null, null)?.use { cursor ->
+                            if (cursor.moveToFirst()) cursor.getString(0) else null
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    label?.takeUnless { it.isBlank() } ?: uri.lastPathSegment ?: uri.toString()
+                }
+                ensureActive()
+                if (isAdded && !requireActivity().isFinishing &&
+                    viewLifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                    confirmRestore(kind, uri, name)
+                }
+            }
         }
 
         private fun backupToDownloads(

@@ -29,7 +29,6 @@ import com.shomer.messages.data.Repo
 import com.shomer.messages.util.ContactsHelper
 import com.shomer.messages.databinding.ActivityMainBinding
 import kotlinx.coroutines.launch
-import java.io.File
 
 class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host {
 
@@ -39,6 +38,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     private val inboxSchedule by lazy { androidx.lifecycle.ViewModelProvider(this)[InboxScheduleDraft::class.java] }
     private var inboxScheduleDialog: AlertDialog? = null
     private var inboxSchedulePicking = false
+    private var onboardingPermissionsPending = false
     private var scroller: DpadScroller? = null
     private var databaseReady = false
     private var openDatabaseJob: kotlinx.coroutines.Job? = null
@@ -61,6 +61,10 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState != null) {
+            onboardingPermissionsPending = savedInstanceState.getBoolean("onboarding_permissions_pending")
+            if (savedInstanceState.containsKey("background_conversation")) {
+                bgTargetConvoId = savedInstanceState.getLong("background_conversation")
+            }
             restoreListState = savedInstanceState.getParcelable("chat_list_state")
             restoreFocusedConversationId = savedInstanceState.getLong("chat_list_focused_id", RecyclerView.NO_ID)
             scrollTopOnNextLoad = false
@@ -160,6 +164,8 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("onboarding_permissions_pending", onboardingPermissionsPending)
+        bgTargetConvoId?.let { outState.putLong("background_conversation", it) }
         outState.putParcelable("chat_list_state", binding.convoList.layoutManager?.onSaveInstanceState())
         val focusedId = binding.convoList.focusedChild
             ?.let(binding.convoList::getChildViewHolder)?.itemId ?: RecyclerView.NO_ID
@@ -274,7 +280,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         if (isDefault) {
             prefs.wasDefaultSms = true
             askFirstRunPermissions()
-            runOnboardingChain()
+            if (!onboardingPermissionsPending) runOnboardingChain()
             loadConversations()
             repo.cleanRecycleBin()
             repo.refreshContactNames()
@@ -293,29 +299,48 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         Telephony.Sms.getDefaultSmsPackage(this) == packageName
 
     private fun requestDefaultSmsRole() {
-        try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                val rm = getSystemService(RoleManager::class.java)
-                if (rm.isRoleAvailable(RoleManager.ROLE_SMS)) {
-                    startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_SMS), 101)
-                    return
+        val launched = launchSmsRoleRequest(
+            modern = {
+                if (Build.VERSION.SDK_INT < 29) false
+                else {
+                    val rm = getSystemService(RoleManager::class.java)
+                    if (rm?.isRoleAvailable(RoleManager.ROLE_SMS) != true) false
+                    else {
+                        startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_SMS), 101)
+                        true
+                    }
                 }
+            },
+            legacy = {
+                val i = Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT)
+                i.putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
+                startActivityForResult(i, 101)
             }
-            val i = Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT)
-            i.putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
-            startActivityForResult(i, 101)
-        } catch (_: Exception) {}
+        )
+        if (!launched) {
+            DsmsToast.makeText(this, R.string.sms_role_picker_unavailable,
+                android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if ((requestCode == com.shomer.messages.ui.ChatBackground.REQ_BG_DOC_ALL ||
-             requestCode == com.shomer.messages.ui.ChatBackground.REQ_BG_GALLERY ||
-             requestCode == com.shomer.messages.ui.ChatBackground.REQ_BG_GALLERY_ALL)
-            && resultCode == RESULT_OK
-        ) {
-            data?.data?.let { copyBackgroundFrom(it) }
+        val commonPicture = requestCode == ChatBackground.REQ_BG_DOC_ALL ||
+            requestCode == ChatBackground.REQ_BG_GALLERY_ALL
+        val darkPicture = requestCode == ChatBackground.REQ_BG_DARK
+        if (commonPicture || darkPicture || requestCode == ChatBackground.REQ_BG_GALLERY) {
+            val target = backgroundPictureTarget(bgTargetConvoId, commonPicture, darkPicture)
+            bgTargetConvoId = null
+            if (resultCode == RESULT_OK) {
+                val uri = data?.data
+                if (target != null && uri != null) {
+                    lifecycleScope.launch { importBackgroundPicture(uri, target) }
+                } else {
+                    DsmsToast.makeText(this, R.string.background_picture_not_saved,
+                        android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
             return
         }
         if (requestCode == 101 && resultCode == Activity.RESULT_OK) {
@@ -333,12 +358,27 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
-        if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), 102)
+        if (wanted.isNotEmpty()) {
+            onboardingPermissionsPending = true
+            try {
+                requestPermissions(wanted.toTypedArray(), 102)
+            } catch (_: IllegalStateException) {
+                onboardingPermissionsPending = false
+            }
+        }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 102) repo.refreshContactNames(force = true)
+        if (requestCode == 102) {
+            val wasPending = onboardingPermissionsPending
+            onboardingPermissionsPending = false
+            repo.refreshContactNames(force = true)
+            if (wasPending && !isFinishing && !isDestroyed && isDefaultSmsApp() &&
+                lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                runOnboardingChain()
+            }
+        }
     }
 
     /** First-run order: battery optimization prompt -> softkey setup (skippable) -> import. */
@@ -357,7 +397,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
                                 Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
                                     .setData(Uri.parse("package:$packageName"))
                             )
-                        } catch (_: Exception) {}
+                        } catch (_: Exception) { runOnboardingChain() }
                     }
                     .setNegativeButton(R.string.later) { _, _ -> runOnboardingChain() }
                     .show()
@@ -979,7 +1019,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     }
 
     // ---------------- chat background (from long-press) ----------------
-    private var bgTargetConvoId = -1L
+    private var bgTargetConvoId: Long? = null
 
     override fun applyBackgroundForCurrent() {
         // the main list has no backdrop of its own; nothing to repaint here.
@@ -992,25 +1032,11 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
             val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE); type = "image/*"
             }
-            startActivityForResult(i, com.shomer.messages.ui.ChatBackground.REQ_BG_DOC_ALL)
+            startActivityForResult(i, if (convoId == ChatBackground.ALL_THREADS)
+                ChatBackground.REQ_BG_DOC_ALL else ChatBackground.REQ_BG_GALLERY)
         } catch (_: Exception) {
             com.shomer.messages.ui.DsmsToast.makeText(this, R.string.no_file_picker,
                 android.widget.Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun copyBackgroundFrom(uri: Uri) {
-        lifecycleScope.launch {
-            try {
-                val dir = File(filesDir, "backgrounds").apply { mkdirs() }
-                val dest = File(dir, "bg_$bgTargetConvoId")
-                contentResolver.openInputStream(uri)?.use { input ->
-                    dest.outputStream().use { input.copyTo(it) }
-                }
-                if (dest.exists() && dest.length() > 0) {
-                    prefs.setChatBg(bgTargetConvoId, dest.absolutePath)
-                }
-            } catch (_: Exception) {}
         }
     }
 
