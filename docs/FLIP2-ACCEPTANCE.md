@@ -279,3 +279,18 @@ gate; the host tests cover only when draft-save warnings are shown.
   Near the forwarded-draft length limit, pick a canned reply in the middle
   of the draft. It should insert only what fits and leave the existing suffix
   alone; an entirely rejected insertion should not advance the cursor.
+
+## SIM chooser and media tab keypad navigation
+
+- On a spare dual-SIM test profile, open SIM messages, focus a known fixture
+  row, choose Reload, then press Back from the SIM chooser. The app should
+  freshly read only the previously selected SIM and restore focus only if
+  that same unambiguous record still exists. Repeating while the old SIM has
+  disappeared or lost access should show the read failure, not old contents
+  or a different SIM's records. Initial Cancel with no prior SIM should
+  return a clear Reload hint. Do not perform any deletion for this check.
+- In the attachment picker with synthetic fixtures, press 0 and leave the
+  window or change focus before releasing. An unmatched release must not
+  switch Photos/Videos. A fresh 0 press in either tab or the grid should
+  switch once; D-pad tab navigation and the selected items must still work.
+  Closing Done or Back must still follow its existing attachment behavior.

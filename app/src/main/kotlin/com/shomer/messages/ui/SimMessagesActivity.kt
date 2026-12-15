@@ -3,7 +3,9 @@ package com.shomer.messages.ui
 import android.os.Bundle
 import android.view.View
 import android.widget.*
+import com.shomer.messages.R
 import com.shomer.messages.dpad.Dpad
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -55,6 +57,8 @@ class SimMessagesActivity : BaseActivity() {
 
     private fun chooseSim() {
         if (busy) return
+        val previous = target
+        val focused = rows.getOrNull(list.selectedItemPosition)
         rows = emptyList(); list.adapter = null; target = null
         try {
             reader.gate()?.let { status.text = failure(it); return }
@@ -66,19 +70,35 @@ class SimMessagesActivity : BaseActivity() {
                     val chosen = sims.getOrNull(pos) ?: return
                     if (!SimReadPolicy.matches(chosen, reader.active())) { status.text = failure(SimFailure.STALE); return }
                     target = chosen
-                    reload(chosen)
+                    reload(chosen, focused?.takeIf { it.target == chosen })
                 } catch (_: SecurityException) { status.text = failure(SimFailure.DENIED) }
                 catch (_: Exception) { status.text = failure(SimFailure.PROVIDER) }
             }
             if (sims.size == 1) select(0) else {
                 status.text = "Choose the SIM to read."
+                var chose = false
                 DsmsAlertBuilder(this).setTitle("Choose SIM")
-                    .setItems(sims.map { "SIM ${it.slot + 1}" }.toTypedArray()) { _, pos -> select(pos) }.show()
+                    .setItems(sims.map { "SIM ${it.slot + 1}" }.toTypedArray()) { _, pos ->
+                        chose = true
+                        select(pos)
+                    }
+                    .setOnDismissListener {
+                        val active = !isFinishing && !isDestroyed &&
+                            lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                        val back = simBrowseReturn(previous, focused, chose, active)
+                        if (back != null) {
+                            // Don't reveal the pre-chooser snapshot. Read the same
+                            // pinned SIM again with the usual role and identity checks.
+                            target = back.target
+                            reload(back.target, back.focus)
+                        } else if (!chose && !isDestroyed) status.setText(R.string.sim_reload_to_choose)
+                    }
+                    .show()
             }
         } catch (_: SecurityException) { status.text = failure(SimFailure.DENIED) }
         catch (_: Exception) { status.text = failure(SimFailure.PROVIDER) }
     }
-    private fun reload(chosen: SimTarget? = target) {
+    private fun reload(chosen: SimTarget? = target, previousFocus: SimRecord? = null) {
         if (chosen == null) return
         busy = true; rows = emptyList(); list.adapter = null; status.text = "Reading SIM ${chosen.slot + 1}…"
         lifecycleScope.launch {
@@ -100,6 +120,7 @@ class SimMessagesActivity : BaseActivity() {
                             }
                         }
                         list.requestFocus()
+                        simBrowseFocus(rows, previousFocus)?.let { list.setSelection(it) }
                     }
                 }
             } finally { busy = false }

@@ -906,4 +906,5 @@
     <string name="thread_page_load_failed">Could not load more messages. Try again.</string>
     <string name="chat_target_load_failed">Could not load chats</string>
     <string name="inbox_call_target_unavailable">No phone number is available for this chat.</string>
+    <string name="sim_reload_to_choose">Press Reload to choose a SIM.</string>
 </resources>
