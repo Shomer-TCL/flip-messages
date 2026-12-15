@@ -1683,12 +1683,9 @@ class SoftkeyConfigActivity : BaseActivity() {
                     KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN,
                     KeyEvent.KEYCODE_POWER, KeyEvent.KEYCODE_CAMERA,
                     KeyEvent.KEYCODE_CLEAR, KeyEvent.KEYCODE_DEL,
-                    KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_SPACE,
+                    KeyEvent.KEYCODE_SPACE,
                     KeyEvent.KEYCODE_TAB, KeyEvent.KEYCODE_SYM,
                     KeyEvent.KEYCODE_HEADSETHOOK,
-                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
-                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
-                    KeyEvent.KEYCODE_DPAD_CENTER,
                     KeyEvent.KEYCODE_COMMA, KeyEvent.KEYCODE_PERIOD,
                     KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT,
                     KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT
@@ -1772,7 +1769,7 @@ class SoftkeyConfigActivity : BaseActivity() {
             .setView(com.shomer.messages.ui.Dialogs.inputPanel(this, input, getString(R.string.key_code_hint)))
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 val code = input.text?.toString()?.toIntOrNull() ?: return@setPositiveButton
-                if (code <= 0 || code in BLOCKED_KEYS) {
+                if (!SoftkeyCapturePolicy.canCapture(code, BLOCKED_KEYS)) {
                     com.shomer.messages.ui.DsmsToast.makeText(this, R.string.not_a_softkey, Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
@@ -1828,27 +1825,20 @@ class SoftkeyConfigActivity : BaseActivity() {
                 true else super.dispatchKeyEvent(event)
         }
         val code = event.keyCode
-        val navKeys = setOf(
-            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT,
-            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER
-        )
-        if (code != KeyEvent.KEYCODE_BACK && code !in navKeys) {
-            lastSeenCode = code
-            render()
-        }
-        if (code == KeyEvent.KEYCODE_BACK) {
-            finishFlow(save = false)
-            return true
-        }
-        // let the D-pad still reach the Skip button; block it from being captured
-        if (code in BLOCKED_KEYS) {
-            if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN ||
-                code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT ||
-                code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER
-            ) {
-                return super.dispatchKeyEvent(event)
+        when (SoftkeyCapturePolicy.physicalDown(code, event.repeatCount, event.isCanceled, BLOCKED_KEYS)) {
+            SoftkeyCapturePolicy.Result.BACK -> {
+                finishFlow(save = false)
+                return true
             }
-            com.shomer.messages.ui.DsmsToast.makeText(this, R.string.not_a_softkey, Toast.LENGTH_SHORT).show()
+            SoftkeyCapturePolicy.Result.NAVIGATION -> return super.dispatchKeyEvent(event)
+            SoftkeyCapturePolicy.Result.IGNORE -> return true
+            SoftkeyCapturePolicy.Result.REJECT, SoftkeyCapturePolicy.Result.CAPTURE -> {
+                lastSeenCode = code
+                render()
+            }
+        }
+        if (!SoftkeyCapturePolicy.canCapture(code, BLOCKED_KEYS)) {
+            DsmsToast.makeText(this, R.string.not_a_softkey, Toast.LENGTH_SHORT).show()
             return true
         }
         acceptCode(code)
