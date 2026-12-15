@@ -22,10 +22,9 @@ internal class MediaPagePress {
     }
 
     fun up(key: KeypadPressIdentity, partId: Long?, action: Action, canceled: Boolean, active: Boolean): Boolean {
-        val press = current?.takeIf { it.physical.code == key.code } ?: return false
+        val press = current?.takeIf { it.physical == key } ?: return false
         current = null
-        return active && press.partId == partId && press.action == action &&
-            press.physical.acceptsRelease(key.code, key.device, key.downTime, canceled)
+        return !canceled && active && press.partId == partId && press.action == action
     }
 }
 

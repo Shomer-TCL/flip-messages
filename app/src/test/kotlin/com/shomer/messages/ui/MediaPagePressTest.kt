@@ -29,9 +29,11 @@ class MediaPagePressTest {
         for (release in listOf(ok.copy(device = 4), ok.copy(downTime = 123), right)) {
             press.down(ok, 2, Action.PLAY_OR_ZOOM, repeat = false, active = true)
             assertFalse(press.up(release, 2, Action.PLAY_OR_ZOOM, canceled = false, active = true))
+            assertTrue(press.up(ok, 2, Action.PLAY_OR_ZOOM, canceled = false, active = true))
         }
         press.down(ok, 2, Action.PLAY_OR_ZOOM, repeat = false, active = true)
         assertFalse(press.up(ok, 2, Action.PLAY_OR_ZOOM, canceled = true, active = true))
+        assertFalse(press.up(ok, 2, Action.PLAY_OR_ZOOM, canceled = false, active = true))
         press.down(ok, 2, Action.PLAY_OR_ZOOM, repeat = false, active = true)
         assertFalse(press.up(ok, 2, Action.PLAY_OR_ZOOM, canceled = false, active = false))
     }
@@ -46,5 +48,15 @@ class MediaPagePressTest {
         press.cancel()
         assertFalse(press.down(right, 2, Action.NEXT, repeat = true, active = true))
         assertFalse(press.up(right, 2, Action.NEXT, canceled = false, active = true))
+    }
+
+    @Test fun oldCanceledReleaseFromAnotherDeviceDoesNotStealNewPlayPress() {
+        val press = MediaPagePress()
+        val accessory = ok.copy(device = 7, downTime = 105)
+        press.down(ok, 2, Action.PLAY_OR_ZOOM, repeat = false, active = true)
+        press.down(accessory, 2, Action.PLAY_OR_ZOOM, repeat = false, active = true)
+        assertFalse(press.up(ok, 2, Action.PLAY_OR_ZOOM, canceled = true, active = true))
+        assertTrue(press.up(accessory, 2, Action.PLAY_OR_ZOOM, canceled = false, active = true))
+        assertFalse(press.up(accessory, 2, Action.PLAY_OR_ZOOM, canceled = false, active = true))
     }
 }

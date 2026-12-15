@@ -9,10 +9,10 @@ internal class ThreadBoundaryJumpPress {
     }
 
     fun up(key: KeypadPressIdentity, navigation: Long, canceled: Boolean): Boolean {
-        val press = pending
+        val press = pending ?: return false
+        if (press.first != key) return false
         cancel()
-        return press != null && press.second == navigation &&
-            press.first.acceptsRelease(key.code, key.device, key.downTime, canceled)
+        return !canceled && press.second == navigation
     }
 
     fun cancel() {
