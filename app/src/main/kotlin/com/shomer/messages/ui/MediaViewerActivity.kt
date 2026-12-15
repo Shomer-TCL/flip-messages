@@ -462,6 +462,9 @@ class MediaViewerActivity : BaseActivity() {
                 poster?.visibility = View.GONE
                 badge?.visibility = View.GONE
                 updateMediaSoftkeys(forcePlaying = true)
+                // The first tick can run while VideoView is still preparing.
+                // Queue a fresh tick after the current player becomes ready.
+                startProgressTicker()
             }
             vv.setOnCompletionListener {
                 if (activeVideoPartId != p.id || currentPart()?.id != p.id) return@setOnCompletionListener
