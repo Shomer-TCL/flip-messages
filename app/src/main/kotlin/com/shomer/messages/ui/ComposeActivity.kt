@@ -1235,8 +1235,11 @@ class ComposeActivity : BaseActivity() {
         }
     }
 
+    private val composeBackPress = ComposeBackPress()
+
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            composeBackPress.interrupt()
             suggestionEntry.clear()
             cancelSuggestionFocus()
         }
@@ -1246,6 +1249,8 @@ class ComposeActivity : BaseActivity() {
     @Deprecated("Deprecated in Java")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (!::binding.isInitialized || admissionHeld) return super.dispatchKeyEvent(event)
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+            event.keyCode != KeyEvent.KEYCODE_BACK) composeBackPress.interrupt()
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode != KeyEvent.KEYCODE_DPAD_DOWN) {
             suggestionEntry.clear()
             if (event.keyCode != KeyEvent.KEYCODE_DPAD_UP || binding.recipientInput.hasFocus()) {
@@ -1289,29 +1294,34 @@ class ComposeActivity : BaseActivity() {
             return true
         }
         if (event.action == KeyEvent.ACTION_DOWN) suggestionEntry.clear()
-        if (pickMode) {
-            // BACK leaves the pick screen (there is no list to minimize here)
-            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
-                if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) goBack()
-                return true
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+            val key = KeypadPressIdentity(event.keyCode, event.deviceId, event.downTime)
+            val mode = when {
+                pickMode -> ComposeBackPress.Mode.PICKER
+                binding.suggestionList.visibility == View.VISIBLE -> ComposeBackPress.Mode.SUGGESTIONS
+                else -> ComposeBackPress.Mode.PLATFORM
             }
-
-        }
-        // BACK while suggestions are up: minimize the list, stay on the screen
-        if (event.keyCode == KeyEvent.KEYCODE_BACK &&
-            binding.suggestionList.visibility == View.VISIBLE
-        ) {
-            if (event.action == KeyEvent.ACTION_DOWN) {
-                suggestionsSuppressed = true
-                queryGeneration++
-                suggestionSearch?.cancel()
-                suggestionEntry.clear()
-                suppressedQuery = binding.recipientInput.text?.toString().orEmpty()
-                setSuggestionsShown(false)
-                // focus returns to the typing box, not the back arrow
-                binding.recipientInput.requestFocus()
+            val available = hasWindowFocus() && !event.isCanceled
+            val action = when (event.action) {
+                KeyEvent.ACTION_DOWN -> composeBackPress.down(key, mode, event.repeatCount, available)
+                KeyEvent.ACTION_UP -> composeBackPress.up(key, mode, available)
+                else -> ComposeBackPress.Action.PLATFORM
             }
-            return true
+            when (action) {
+                ComposeBackPress.Action.HIDE_SUGGESTIONS -> {
+                    suggestionsSuppressed = true
+                    queryGeneration++
+                    suggestionSearch?.cancel()
+                    suggestionEntry.clear()
+                    suppressedQuery = binding.recipientInput.text?.toString().orEmpty()
+                    setSuggestionsShown(false)
+                    binding.recipientInput.requestFocus()
+                    return true
+                }
+                ComposeBackPress.Action.EXIT_PICKER -> { goBack(); return true }
+                ComposeBackPress.Action.CONSUME -> return true
+                ComposeBackPress.Action.PLATFORM -> Unit
+            }
         }
         // D-pad-up from the button below the list re-enters it at the LAST row
         if (event.action == KeyEvent.ACTION_DOWN &&
@@ -1878,6 +1888,7 @@ class ComposeActivity : BaseActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
+            composeBackPress.interrupt()
             recipientPress = null
             suggestionEntry.clear()
             cancelSuggestionFocus()

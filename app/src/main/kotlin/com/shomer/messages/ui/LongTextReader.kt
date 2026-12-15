@@ -52,17 +52,23 @@ object LongTextReader {
         val page = { (scroll.height - line()).coerceAtLeast(line()) }
 
         val releaseGate = ReaderReleaseGate()
+        scroll.viewTreeObserver.addOnWindowFocusChangeListener { focused ->
+            if (!focused) releaseGate.clear()
+        }
+        dialog.setOnDismissListener { releaseGate.clear() }
         dialog.setOnKeyListener { _, keyCode, ev ->
             fun release(): Boolean {
                 val key = KeypadPressIdentity(keyCode, ev.deviceId, ev.downTime)
-                if (ev.action == KeyEvent.ACTION_DOWN) releaseGate.down(key, ev.repeatCount)
+                val focused = dialog.isShowing && dialog.window?.decorView?.hasWindowFocus() == true
+                if (ev.action == KeyEvent.ACTION_DOWN) releaseGate.down(key, ev.repeatCount, focused && !ev.isCanceled)
                 return ev.action == KeyEvent.ACTION_UP && releaseGate.up(
-                    key, ev.isCanceled, dialog.window?.decorView?.hasWindowFocus() == true,
+                    key, ev.isCanceled || ev.repeatCount != 0, focused,
                 )
             }
             when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
                     if (ev.action == KeyEvent.ACTION_DOWN) {
+                        releaseGate.clear()
                         val accel = (1 + ev.repeatCount / 4).coerceAtMost(6)
                         val dy = line() * accel
                         scroll.smoothScrollBy(0, if (keyCode == KeyEvent.KEYCODE_DPAD_UP) -dy else dy)
@@ -101,7 +107,10 @@ object LongTextReader {
                     if (linksKey && onOk != null) {
                         if (release()) onOk.invoke()
                         true
-                    } else false   // BACK closes (default)
+                    } else {
+                        if (ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) releaseGate.clear()
+                        false // BACK closes (default)
+                    }
                 }
             }
         }

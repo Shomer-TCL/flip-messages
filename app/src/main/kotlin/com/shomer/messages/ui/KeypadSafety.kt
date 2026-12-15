@@ -10,9 +10,11 @@ internal data class KeypadPressIdentity(val code: Int, val device: Int, val down
 internal class ReaderReleaseGate {
     private var owner: KeypadPressIdentity? = null
 
-    fun down(key: KeypadPressIdentity, repeatCount: Int) {
-        if (repeatCount == 0) owner = key
+    fun down(key: KeypadPressIdentity, repeatCount: Int, focused: Boolean = true) {
+        if (repeatCount == 0) owner = key.takeIf { focused }
     }
+
+    fun clear() { owner = null }
 
     fun up(key: KeypadPressIdentity, canceled: Boolean, focused: Boolean): Boolean {
         val pending = owner ?: return false

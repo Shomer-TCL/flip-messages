@@ -309,3 +309,18 @@ gate; the host tests cover only when draft-save warnings are shown.
   audio row available, the existing list and Record row should still work.
   For this picker UI check, stop at opening the recorder; do not record a
   real message or send anything.
+
+## Compose Back and long-reader command ownership
+
+- Show recipient suggestions in a synthetic new draft and press Back once.
+  Suggestions should hide and focus should return to the recipient field; the
+  remaining held repeats/release must not leave the editor. A new Back press
+  should follow ordinary draft exit. In the standalone recipient picker,
+  a Back release begun in a different window must not leave the picker.
+  A new clean Back press still leaves through its existing guarded path.
+- Open a long synthetic message. Hold Page, OK, or the links/menu key, then
+  switch focus away and return before releasing. That release must not page,
+  close the reader or open links. Starting a line-scroll gesture likewise
+  abandons the older action. Fresh Page, OK, and links actions, default Back,
+  and held vertical scroll should still work. Do not open or dial any real
+  link/number for this check.

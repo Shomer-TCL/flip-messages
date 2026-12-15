@@ -27,6 +27,17 @@ class ReaderReleaseGateTest {
         assertFalse(gate.up(page, canceled = false, focused = true))
     }
 
+    @Test fun focusLossOrOtherReaderGestureDisarmsExistingPress() {
+        val gate = ReaderReleaseGate()
+        gate.down(page, repeatCount = 0, focused = false)
+        assertFalse(gate.up(page, canceled = false, focused = true))
+        gate.down(page, repeatCount = 0, focused = true)
+        gate.clear()
+        assertFalse(gate.up(page, canceled = false, focused = true))
+        gate.down(page, repeatCount = 0, focused = true)
+        assertTrue(gate.up(page, canceled = false, focused = true))
+    }
+
     @Test fun strayDeviceOrEarlierKeyCannotStealTheNewPress() {
         val gate = ReaderReleaseGate()
         gate.down(page, repeatCount = 0)
