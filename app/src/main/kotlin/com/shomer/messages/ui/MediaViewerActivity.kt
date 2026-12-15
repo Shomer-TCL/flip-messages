@@ -172,8 +172,7 @@ class MediaViewerActivity : BaseActivity() {
     private val barsHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var barsShown = true
     private val hideBarsRunnable = Runnable { setBars(false) }
-    private var revealSwallowCode = 0
-    private var revealAt = 0L
+    private val barsPress = MediaBarsPress()
 
     private fun goFullScreen() {
         androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -209,11 +208,12 @@ class MediaViewerActivity : BaseActivity() {
         scheduleHideBars()
     }
 
-    private fun isRevealOnlyKey(code: Int): Boolean = code != KeyEvent.KEYCODE_BACK && (
-        code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_SOFT_LEFT ||
-            code == KeyEvent.KEYCODE_SOFT_RIGHT ||
-            (code == prefs.softkeyLeftCode && code != KeyEvent.KEYCODE_DPAD_CENTER && code != KeyEvent.KEYCODE_ENTER) ||
-            (code == prefs.softkeyRightCode && code != KeyEvent.KEYCODE_DPAD_CENTER && code != KeyEvent.KEYCODE_ENTER))
+    private fun isRevealOnlyKey(code: Int): Boolean = code != KeyEvent.KEYCODE_BACK &&
+        !isViewerOkKey(code) && (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_SOFT_LEFT ||
+            code == KeyEvent.KEYCODE_SOFT_RIGHT || code == prefs.softkeyLeftCode || code == prefs.softkeyRightCode)
+
+    private fun isViewerOkKey(code: Int): Boolean = code == KeyEvent.KEYCODE_DPAD_CENTER ||
+        code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER
 
     override fun onDestroy() {
         barsHandler.removeCallbacksAndMessages(null)
@@ -590,7 +590,7 @@ class MediaViewerActivity : BaseActivity() {
 
     override fun onPause() {
         pagePress.cancel()
-        revealSwallowCode = 0
+        barsPress.cancel()
         super.onPause()
         stopPlayback()
     }
@@ -599,7 +599,7 @@ class MediaViewerActivity : BaseActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
             pagePress.cancel()
-            revealSwallowCode = 0
+            barsPress.cancel()
         }
     }
 
@@ -608,22 +608,17 @@ class MediaViewerActivity : BaseActivity() {
         val code = event.keyCode
         if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN)
             return super.dispatchKeyEvent(event)
-        // bars: any key shows them; while hidden a soft key only shows them
+        val key = KeypadPressIdentity(code, event.deviceId, event.downTime)
+        // Any key shows the bars. A reveal-only press and its MENU echo own distinct key events.
         if (event.action == KeyEvent.ACTION_DOWN) {
             val wasHidden = !barsShown
             showBarsBriefly()
-            if (wasHidden && isRevealOnlyKey(code) && event.repeatCount == 0) {
+            if (barsPress.down(key, event.eventTime, event.repeatCount != 0,
+                    wasHidden, isRevealOnlyKey(code), code == KeyEvent.KEYCODE_MENU)) {
                 pagePress.cancel()
-                revealSwallowCode = code; revealAt = System.currentTimeMillis()
-                return true   // this press only shows the bars
+                return true
             }
-            // the MENU echo some flips send with a soft key
-            if (code == KeyEvent.KEYCODE_MENU && System.currentTimeMillis() - revealAt < 400) {
-                pagePress.cancel()
-                revealSwallowCode = code; return true
-            }
-        } else if (event.action == KeyEvent.ACTION_UP && code == revealSwallowCode) {
-            revealSwallowCode = 0
+        } else if (event.action == KeyEvent.ACTION_UP && barsPress.up(key)) {
             return true
         }
 
@@ -647,7 +642,6 @@ class MediaViewerActivity : BaseActivity() {
             else -> null
         }
         if (action != null) {
-            val key = KeypadPressIdentity(code, event.deviceId, event.downTime)
             val partId = currentPart()?.id
             val active = hasWindowFocus() && binding.pager.scrollState == ViewPager2.SCROLL_STATE_IDLE
             val step = 48 * resources.displayMetrics.density
