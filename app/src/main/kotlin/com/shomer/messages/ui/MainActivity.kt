@@ -42,6 +42,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     private var scroller: DpadScroller? = null
     private var databaseReady = false
     private var openDatabaseJob: kotlinx.coroutines.Job? = null
+    private val reminderListRequest = ReminderListRequest()
     private val changeListener: () -> Unit = { loadConversations() }
     /** the next list load lands on the top row. Armed on
      *  launch and whenever a conversation (or New message) is opened, so
@@ -189,6 +190,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     }
 
     override fun onStop() {
+        reminderListRequest.invalidate()
         super.onStop()
         ChangeBus.unregister(changeListener)
     }
@@ -642,7 +644,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
                         }
                         ChangeBus.ping()
                     }
-                    3 -> RemindMe.showList(this)
+                    3 -> RemindMe.showList(this, reminderListRequest)
                     4 -> startActivity(Intent(this, com.shomer.messages.ui.settings.SettingsActivity::class.java))
                 }
             }

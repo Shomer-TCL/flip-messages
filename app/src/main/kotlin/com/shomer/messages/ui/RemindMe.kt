@@ -6,10 +6,12 @@ import android.text.format.DateFormat
 import android.text.format.DateUtils
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.shomer.messages.R
 import com.shomer.messages.util.Reminders
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
@@ -66,50 +68,69 @@ object RemindMe {
     }
 
     /** "Reminders" from the main menu: pending ones, soonest first. */
-    fun showList(activity: ComponentActivity) {
-        activity.lifecycleScope.launch {
-            val list = withContext(Dispatchers.IO) { runCatching { Reminders.all(activity) }.getOrNull() }
-            if (list == null) {
-                Toast.makeText(activity, R.string.remind_storage_unconfirmed, Toast.LENGTH_LONG).show()
-                return@launch
+    internal fun showList(activity: ComponentActivity, request: ReminderListRequest) {
+        fun screenStarted() = !activity.isFinishing && !activity.isDestroyed &&
+            activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        if (!screenStarted()) return
+        val owner = request.begin()
+        val job = activity.lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                loadList(activity, request) { request.canPresent(owner, screenStarted()) }
+            } finally {
+                request.finish(owner)
             }
-            val title = Dialogs.title(activity, activity.getString(R.string.reminders))
-            if (list.isEmpty()) {
-                AlertDialog.Builder(activity).setCustomTitle(title)
-                    .setMessage(R.string.reminders_none)
-                    .setPositiveButton(android.R.string.ok, null)
-                    .show()
-                return@launch
-            }
-            val now = System.currentTimeMillis()
-            val labels = list.map { r ->
-                val preview = previewOrNull(activity, r)
-                val time = whenText(activity, r.at)
-                val whenLabel = when {
-                    r.at <= now -> activity.getString(R.string.remind_overdue_fmt, time)
-                    r.registrationPending -> activity.getString(R.string.remind_waiting_alarm_fmt, time)
-                    else -> time
-                }
-                val detail = preview?.let { "${it.title}: ${it.text.take(60)}" }
-                    ?: activity.getString(R.string.remind_target_unavailable)
-                "$whenLabel\n$detail"
-            }.toTypedArray()
-            if (activity.isFinishing || activity.isDestroyed) return@launch
-            AlertDialog.Builder(activity)
-                .setCustomTitle(title)
-                .setItems(labels) { _, w -> itemMenu(activity, list[w]) }
-                .setNeutralButton(R.string.remind_overdue_help_button) { _, _ ->
-                    AlertDialog.Builder(activity)
-                        .setMessage(R.string.remind_overdue_help)
-                        .setPositiveButton(android.R.string.ok) { _, _ -> showList(activity) }
-                        .show()
-                }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
         }
+        request.attach(owner) { job.cancel() }
+        job.start()
     }
 
-    private fun itemMenu(activity: ComponentActivity, r: Reminders.Reminder) {
+    private suspend fun loadList(
+        activity: ComponentActivity,
+        request: ReminderListRequest,
+        canPresent: () -> Boolean
+    ) {
+        val list = withContext(Dispatchers.IO) { runCatching { Reminders.all(activity) }.getOrNull() }
+        if (!canPresent()) return
+        if (list == null) {
+            Toast.makeText(activity, R.string.remind_storage_unconfirmed, Toast.LENGTH_LONG).show()
+            return
+        }
+        val title = Dialogs.title(activity, activity.getString(R.string.reminders))
+        if (list.isEmpty()) {
+            AlertDialog.Builder(activity).setCustomTitle(title)
+                .setMessage(R.string.reminders_none)
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+            return
+        }
+        val now = System.currentTimeMillis()
+        val labels = list.map { r ->
+            val preview = previewOrNull(activity, r)
+            val time = whenText(activity, r.at)
+            val whenLabel = when {
+                r.at <= now -> activity.getString(R.string.remind_overdue_fmt, time)
+                r.registrationPending -> activity.getString(R.string.remind_waiting_alarm_fmt, time)
+                else -> time
+            }
+            val detail = preview?.let { "${it.title}: ${it.text.take(60)}" }
+                ?: activity.getString(R.string.remind_target_unavailable)
+            "$whenLabel\n$detail"
+        }.toTypedArray()
+        if (!canPresent()) return
+        AlertDialog.Builder(activity)
+            .setCustomTitle(title)
+            .setItems(labels) { _, w -> itemMenu(activity, request, list[w]) }
+            .setNeutralButton(R.string.remind_overdue_help_button) { _, _ ->
+                AlertDialog.Builder(activity)
+                    .setMessage(R.string.remind_overdue_help)
+                    .setPositiveButton(android.R.string.ok) { _, _ -> showList(activity, request) }
+                    .show()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun itemMenu(activity: ComponentActivity, request: ReminderListRequest, r: Reminders.Reminder) {
         val actions = mutableListOf<Pair<Int, () -> Unit>>()
         actions += R.string.remind_open_chat to {
             activity.lifecycleScope.launch {
@@ -122,7 +143,7 @@ object RemindMe {
                 }
                 if (!opened) {
                     Toast.makeText(activity, R.string.remind_target_unavailable, Toast.LENGTH_SHORT).show()
-                    showList(activity)
+                    showList(activity, request)
                 }
             }
         }
@@ -133,7 +154,7 @@ object RemindMe {
                     Toast.makeText(activity,
                         if (posted) R.string.remind_posted else R.string.remind_still_pending,
                         Toast.LENGTH_SHORT).show()
-                    showList(activity)
+                    showList(activity, request)
                 }
             }
         }
@@ -144,7 +165,7 @@ object RemindMe {
                     Toast.makeText(activity,
                         if (registered) R.string.remind_registration_restored else R.string.remind_saved_registration_pending,
                         Toast.LENGTH_SHORT).show()
-                    showList(activity)
+                    showList(activity, request)
                 }
             }
         }
@@ -159,11 +180,11 @@ object RemindMe {
                 }
                 Toast.makeText(activity, if (cancelled) R.string.remind_cancelled
                     else R.string.remind_cancel_unconfirmed, Toast.LENGTH_SHORT).show()
-                showList(activity)
+                showList(activity, request)
             }
         }
         val returnToList = {
-            if (!activity.isFinishing && !activity.isDestroyed) showList(activity)
+            showList(activity, request)
         }
         AlertDialog.Builder(activity)
             .setCustomTitle(Dialogs.title(activity, whenText(activity, r.at)))
