@@ -82,6 +82,21 @@ class BackgroundTaskStateTest {
             ui.fallback)
     }
 
+    @Test fun cancelAndClosePublishEvenWithoutNewByteProgress() {
+        val ui = Ui()
+        val run = ui.start("restore")
+        val actionStates = mutableListOf<Pair<Boolean, Boolean>>()
+        ui.state.attach(run, { actionStates += run.cancellable to run.cancelRequested },
+            { _, _ -> fail("task is still running") }, { fail("same window") })
+        ui.drain()
+        assertTrue(run.cancel())
+        ui.drain()
+        run.disallowCancel()
+        ui.drain()
+        assertEquals(listOf(true to false, true to true, false to true), actionStates)
+        assertFalse(run.cancel())
+    }
+
     @Test fun detachWhileCompletionIsQueuedSuppressesDialogButNotItsResult() {
         val ui = Ui()
         val run = ui.start("backup")

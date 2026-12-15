@@ -1331,8 +1331,8 @@ object BackupHelper {
             flushSmsBatch()
             requireDefaultSmsRole()
             if (cancelled()) throw Cancelled()
-            // The existing rebuild is not interruptible from the progress UI.
-            stopNotAllowed()
+            // The existing merge is not interruptible from the progress UI.
+            if (!beginRestoreFinishing(stopNotAllowed, cancelled)) throw Cancelled()
             reportWriting(total, total, force = true)
             tPhase1 = System.currentTimeMillis()
             // Merge the provider into the existing database. Wiping the database also

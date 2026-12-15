@@ -796,6 +796,7 @@
     <string name="browse_up">Up a folder</string>
     <string name="browse_phone_storage">Phone storage</string>
     <string name="browse_cant_open">Can\'t open %1$s.</string>
+    <string name="browse_loading">Reading folder…</string>
     <string name="browse_empty">No matching files in %1$s.</string>
     <string name="err_no_space">Not enough space</string>
     <string name="attachment_unreadable">Can\'t read %1$s. Not sent.</string>

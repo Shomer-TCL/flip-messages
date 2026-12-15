@@ -223,3 +223,18 @@ gate; the host tests cover only when draft-save warnings are shown.
   tone must remain, with no success message. If the activity was recreated
   during selection and no longer owns the request, don't change any tone.
   A successfully saved test tone should still be playable after restarting.
+
+## Pickerless browsing and restore cancellation handoff
+
+- On a test profile without a system picker, open the attachment file browser
+  on a slow or unavailable folder. The loading dialog should stay responsive to
+  Back and Cancel, and no folder list should appear after dismissal or leaving
+  the screen. Verify folders sort before matching files and an unavailable
+  folder is distinct from an empty one. Use a known test backup folder for
+  the restore fallback and confirm Up stops at the chosen folder.
+- With a disposable restore fixture, pause the provider at the boundary
+  between copying and finishing. If Cancel was accepted before finishing
+  began, keep only rows already written and report the normal cancelled
+  outcome. If the finishing phase already owns the operation, Cancel must
+  be unavailable and the task must complete using the existing merge and
+  recovery rules. Check that the keypad can still reach Run in background.

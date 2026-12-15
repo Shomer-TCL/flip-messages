@@ -31,12 +31,17 @@ internal class BackgroundTaskState<C>(
 
         fun cancel(): Boolean = synchronized(this@BackgroundTaskState) {
             if (active !== this || !cancellable) return@synchronized false
-            cancelRequested = true
+            if (!cancelRequested) {
+                cancelRequested = true
+                attachment?.let { enqueueProgress(this, it) }
+            }
             true
         }
 
-        fun disallowCancel() = synchronized(this@BackgroundTaskState) {
+        fun disallowCancel(): Unit = synchronized(this@BackgroundTaskState) {
+            if (active !== this || !cancellable) return@synchronized
             cancellable = false
+            attachment?.let { enqueueProgress(this, it) }
         }
 
         fun report(percent: Int, detail: String?) = synchronized(this@BackgroundTaskState) {

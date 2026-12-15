@@ -75,20 +75,28 @@ object TaskDialogs {
         }
         // Cancel: the task stops at its next safe point (backup: the partial
         // file is deleted; restore: what was written is kept)
-        val cancelButton = row(activity.getString(
-            if (run.cancelRequested) R.string.task_stopping else R.string.task_cancel)).apply {
+        val cancelButton = row(activity.getString(R.string.task_cancel)).apply {
             setTextColor(ThemeUtils.accentColor(activity))
-            setOnClickListener {
-                if (run.cancelRequested) return@setOnClickListener
-                if (run.cancel()) {
-                    text = activity.getString(R.string.task_stopping)
-                    bgButton.requestFocus()
-                } else {
-                    com.shomer.messages.ui.DsmsToast.makeText(activity.applicationContext,
-                        R.string.task_cant_stop, Toast.LENGTH_SHORT).show()
-                }
-            }
         }
+        fun updateCancel() {
+            val requested = run.cancelRequested
+            val open = run.cancellable
+            cancelButton.setText(when {
+                requested -> R.string.task_stopping
+                open -> R.string.task_cancel
+                else -> R.string.task_cant_stop
+            })
+            if ((!open || requested) && cancelButton.hasFocus()) bgButton.requestFocus()
+            cancelButton.isFocusable = open && !requested
+            cancelButton.isClickable = open && !requested
+        }
+        cancelButton.setOnClickListener {
+            if (run.cancelRequested) return@setOnClickListener
+            if (!run.cancel()) com.shomer.messages.ui.DsmsToast.makeText(activity.applicationContext,
+                R.string.task_cant_stop, Toast.LENGTH_SHORT).show()
+            updateCancel()
+        }
+        updateCancel()
         // equal padding on every side; the bar spans the same width as the
         // text, so its left and right margins are equal
         val box = LinearLayout(activity).apply {
@@ -101,7 +109,7 @@ object TaskDialogs {
                 LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = pad / 4 })
             addView(bgButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = pad / 2 })
-            // import / re-import can't stop safely: no Cancel row there
+            // Tasks that were never cancellable don't have a Cancel row.
             if (run.cancellable || run.cancelRequested) addView(cancelButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT))
         }
@@ -125,6 +133,7 @@ object TaskDialogs {
         val listener = bt.attach(run,
             update = { progress ->
                 val (p, d) = progress
+                updateCancel()
                 if (p < 0) {
                     bar.isIndeterminate = true
                 } else {
