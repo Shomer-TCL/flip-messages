@@ -200,20 +200,28 @@ object InAppPickers {
     const val REQ_MEDIA_PERMISSION = 73
     const val REQ_CONTACTS_PERMISSION = 74
 
-    private var afterGrant: (() -> Unit)? = null
+    private data class PendingAccess(val permissions: List<String>, val open: () -> Unit)
+    private val pickerPermissions = PickerPermissions<Activity, PendingAccess>()
+
+    fun dropPendingPermission(activity: Activity) = pickerPermissions.clear(activity)
 
     /** BaseActivity forwards permission results here. */
     fun onPermissionResult(activity: Activity, requestCode: Int, granted: Boolean) {
-        if (requestCode != REQ_MEDIA_PERMISSION && requestCode != REQ_CONTACTS_PERMISSION) return
-        val next = afterGrant
-        afterGrant = null
-        if (granted) next?.invoke()
-        else DsmsAlertBuilder(activity)
+        val request = pickerPermissions.take(activity, requestCode) ?: return
+        if (activity.isFinishing || activity.isDestroyed) return
+        if (granted && request.permissions.all {
+                activity.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+            }) {
+            request.open()
+        } else showPermissionDenied(activity, requestCode)
+    }
+
+    private fun showPermissionDenied(activity: Activity, requestCode: Int) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        DsmsAlertBuilder(activity)
             .setMessage(if (requestCode == REQ_MEDIA_PERMISSION) R.string.media_permission_denied
                 else R.string.contacts_permission_denied)
             .setPositiveButton(android.R.string.ok, null)
-            // "don't ask again" leaves no way back from here: offer the
-            // app's settings page, where the permission can be turned on
             .setNeutralButton(R.string.open_settings) { _, _ ->
                 try {
                     activity.startActivity(android.content.Intent(
@@ -255,8 +263,15 @@ object InAppPickers {
         DsmsAlertBuilder(activity)
             .setMessage(why)
             .setPositiveButton(R.string.allow) { _, _ ->
-                afterGrant = then
-                activity.requestPermissions(perms, code)
+                if (activity.isFinishing || activity.isDestroyed ||
+                    !pickerPermissions.begin(activity, code, PendingAccess(perms.toList(), then))) {
+                    return@setPositiveButton
+                }
+                try {
+                    activity.requestPermissions(perms, code)
+                } catch (_: RuntimeException) {
+                    onPermissionResult(activity, code, granted = false)
+                }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
@@ -286,16 +301,23 @@ object InAppPickers {
                     }
                 }
             } catch (_: Exception) {}
-            val items = listOf(activity.getString(R.string.attach_menu_record)) + labels
-            DsmsAlertBuilder(activity)
+            val dialog = DsmsAlertBuilder(activity)
                 .setCustomTitle(Dialogs.title(activity, activity.getString(R.string.attach_menu_audio)))
-                .setItems(items.toTypedArray()) { _, which ->
+            if (labels.isEmpty()) {
+                // AlertController shows the message instead of a list when both
+                // are set. Keep the Record action as a button in this state.
+                dialog.setMessage(R.string.no_audio_found)
+                    .setPositiveButton(R.string.attach_menu_record) { _, _ -> onRecord() }
+                    .setNegativeButton(android.R.string.cancel, null)
+            } else {
+                val items = listOf(activity.getString(R.string.attach_menu_record)) + labels
+                dialog.setItems(items.toTypedArray()) { _, which ->
                     if (which == 0) onRecord()
                     else onPick(ContentUris.withAppendedId(
                         MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, ids[which - 1]))
                 }
-                .apply { if (labels.isEmpty()) setMessage(R.string.no_audio_found) }
-                .show()
+            }
+            dialog.show()
         }
     }
 

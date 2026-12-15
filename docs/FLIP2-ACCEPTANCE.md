@@ -294,3 +294,18 @@ gate; the host tests cover only when draft-save warnings are shown.
   switch Photos/Videos. A fresh 0 press in either tab or the grid should
   switch once; D-pad tab navigation and the selected items must still work.
   Closing Done or Back must still follow its existing attachment behavior.
+
+## Picker permission return and empty audio list
+
+- On a disposable test profile, open the in-app attachment picker and request
+  its existing media or contacts permission. Recreate the editor while the
+  permission sheet is open, then return. A result from the old instance must
+  not open another picker. A matching grant in a still-open editor should
+  open only the requested picker once. Denial should still offer the normal
+  explanation and Settings button; no additional permission should be asked.
+- On a test profile with media read access but no stored audio rows, open
+  Attach audio. The empty message and a working Record button should both
+  be visible; Cancel should simply close the chooser. With a synthetic
+  audio row available, the existing list and Record row should still work.
+  For this picker UI check, stop at opening the recorder; do not record a
+  real message or send anything.

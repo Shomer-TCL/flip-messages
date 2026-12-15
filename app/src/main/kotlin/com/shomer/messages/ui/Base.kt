@@ -657,6 +657,7 @@ abstract class BaseActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        InAppPickers.dropPendingPermission(this)
         try {
             (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
                 .removePrimaryClipChangedListener(clipListener)
