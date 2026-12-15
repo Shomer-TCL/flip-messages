@@ -324,3 +324,14 @@ gate; the host tests cover only when draft-save warnings are shown.
   abandons the older action. Fresh Page, OK, and links actions, default Back,
   and held vertical scroll should still work. Do not open or dial any real
   link/number for this check.
+
+## Settings row refresh during a keypad press
+
+- On a disposable test profile, open Keywords, Hidden conversations, or
+  Blocked messages with synthetic rows. Focus a row and hold OK while the
+  list refreshes, shortens, or moves focus; also try leaving and returning to
+  the window before releasing. The old release must not open the item that
+  replaced it. A fresh OK should still open the highlighted row, including
+  when two rows have the same visible title. Do not choose destructive row
+  actions for this keypad check. Verify an ordinary touch on a current row
+  still opens its own options.

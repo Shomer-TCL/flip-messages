@@ -24,9 +24,12 @@ import com.shomer.messages.data.KeywordEntity
 import com.shomer.messages.data.Repo
 import com.shomer.messages.databinding.ActivityListBinding
 import com.shomer.messages.databinding.ItemSuggestionBinding
+import com.shomer.messages.dpad.Dpad
 import com.shomer.messages.ui.BaseActivity
 import com.shomer.messages.ui.ChatBackground
 import com.shomer.messages.ui.DsmsToast
+import com.shomer.messages.ui.KeypadPressIdentity
+import com.shomer.messages.ui.PanelSoftkeyPress
 import com.shomer.messages.ui.backgroundPictureTarget
 import com.shomer.messages.ui.importBackgroundPicture
 import com.shomer.messages.ui.ThemeUtils
@@ -1216,23 +1219,34 @@ abstract class SimpleListActivity : BaseActivity() {
         load()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus && ::binding.isInitialized && binding.list.adapter is RowAdapter<*>) {
+            for (i in 0 until binding.list.childCount) {
+                (binding.list.getChildViewHolder(binding.list.getChildAt(i)) as? RowAdapter.VH)?.press?.clear()
+            }
+        }
+    }
+
     protected fun setEmpty(empty: Boolean) {
         binding.emptyLabel.visibility = if (empty) View.VISIBLE else View.GONE
     }
 }
 
-class RowAdapter(
-    private val onClick: (Int) -> Unit
+internal class RowAdapter<T : Any>(
+    private val onClick: (T) -> Unit
 ) : RecyclerView.Adapter<RowAdapter.VH>() {
 
-    var lines: List<Pair<String, String>> = emptyList()
+    private var lines: List<BoundSettingsRow<T>> = emptyList()
 
-    fun submit(list: List<Pair<String, String>>) {
-        lines = list
+    fun submit(list: List<BoundSettingsRow<T>>) {
+        lines = list.toList()
         notifyDataSetChanged()
     }
 
-    class VH(val b: ItemSuggestionBinding) : RecyclerView.ViewHolder(b.root)
+    class VH(val b: ItemSuggestionBinding) : RecyclerView.ViewHolder(b.root) {
+        internal val press = PanelSoftkeyPress()
+    }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
         val b = ItemSuggestionBinding.inflate(LayoutInflater.from(parent.context), parent, false)
@@ -1245,9 +1259,44 @@ class RowAdapter(
     override fun getItemCount(): Int = lines.size
 
     override fun onBindViewHolder(holder: VH, position: Int) {
-        holder.b.suggestionName.text = lines[position].first
-        holder.b.suggestionNumber.text = lines[position].second
-        holder.itemView.setOnClickListener { onClick(position) }
+        val bound = lines[position]
+        holder.press.clear()
+        holder.b.suggestionName.text = bound.title
+        holder.b.suggestionNumber.text = bound.subtitle
+        fun current() = currentBoundSettingsRow(lines, holder.bindingAdapterPosition, bound)
+        holder.itemView.setOnClickListener { current()?.let { onClick(it.target) } }
+        holder.itemView.onFocusChangeListener = View.OnFocusChangeListener { _, focused ->
+            if (!focused) holder.press.clear()
+        }
+        holder.itemView.setOnKeyListener { view, code, event ->
+            if (!Dpad.isOk(code)) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) holder.press.clear()
+                return@setOnKeyListener false
+            }
+            val key = KeypadPressIdentity(code, event.deviceId, event.downTime)
+            val available = view.hasFocus() && view.hasWindowFocus() && view.isAttachedToWindow &&
+                current() != null
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                holder.press.down(key, event.repeatCount, available && !event.isCanceled)
+            } else if (event.action == KeyEvent.ACTION_UP &&
+                holder.press.up(key, event.isCanceled || event.repeatCount != 0, available)) {
+                view.performClick()
+            }
+            true
+        }
+    }
+
+    override fun onViewDetachedFromWindow(holder: VH) {
+        holder.press.clear()
+        super.onViewDetachedFromWindow(holder)
+    }
+
+    override fun onViewRecycled(holder: VH) {
+        holder.press.clear()
+        holder.itemView.setOnKeyListener(null)
+        holder.itemView.setOnClickListener(null)
+        holder.itemView.onFocusChangeListener = null
+        super.onViewRecycled(holder)
     }
 }
 
@@ -1255,8 +1304,7 @@ class RowAdapter(
 
 class KeywordsActivity : SimpleListActivity() {
 
-    private var items: List<KeywordEntity> = emptyList()
-    private val adapter = RowAdapter { pos -> keywordOptions(items[pos]) }
+    private val adapter = RowAdapter<KeywordEntity>(::keywordOptions)
 
     override fun titleRes(): Int = R.string.keywords_title
 
@@ -1270,8 +1318,8 @@ class KeywordsActivity : SimpleListActivity() {
 
     override fun load() {
         lifecycleScope.launch {
-            items = repo.db.keywords().all()
-            adapter.submit(items.map { it.keyword to keywordSubtitle(it) })
+            val items = repo.db.keywords().all()
+            adapter.submit(items.map { BoundSettingsRow(it, it.keyword, keywordSubtitle(it)) })
             setEmpty(items.isEmpty())
         }
     }
@@ -1516,8 +1564,7 @@ class RecycleBinActivity : SimpleListActivity() {
 
 class HiddenConversationsActivity : SimpleListActivity() {
 
-    private var items: List<ConversationEntity> = emptyList()
-    private val adapter = RowAdapter { pos -> rowOptions(items[pos]) }
+    private val adapter = RowAdapter<ConversationEntity>(::rowOptions)
 
     override fun titleRes(): Int = R.string.hidden_title
 
@@ -1535,8 +1582,8 @@ class HiddenConversationsActivity : SimpleListActivity() {
 
     override fun load() {
         lifecycleScope.launch {
-            items = com.shomer.messages.data.NotesChat.filterOff(this@HiddenConversationsActivity, repo.db.conversations().hiddenList())
-            adapter.submit(items.map { it.displayTitle() to it.snippet.take(80) })
+            val items = com.shomer.messages.data.NotesChat.filterOff(this@HiddenConversationsActivity, repo.db.conversations().hiddenList())
+            adapter.submit(items.map { BoundSettingsRow(it, it.displayTitle(), it.snippet.take(80)) })
             setEmpty(items.isEmpty())
         }
     }
@@ -1564,8 +1611,7 @@ class HiddenConversationsActivity : SimpleListActivity() {
 
 class BlockedMessagesActivity : SimpleListActivity() {
 
-    private var items: List<BinRow> = emptyList()
-    private val adapter = RowAdapter { pos -> rowOptions(items[pos]) }
+    private val adapter = RowAdapter<BinRow>(::rowOptions)
 
     override fun titleRes(): Int = R.string.blocked_title
 
@@ -1576,9 +1622,9 @@ class BlockedMessagesActivity : SimpleListActivity() {
 
     override fun load() {
         lifecycleScope.launch {
-            items = repo.db.messages().blockedList()
+            val items = repo.db.messages().blockedList()
             adapter.submit(items.map {
-                it.body.take(80) to (it.address + "  \u00B7  " + Formatters.listStamp(it.date))
+                BoundSettingsRow(it, it.body.take(80), it.address + "  \u00B7  " + Formatters.listStamp(it.date))
             })
             setEmpty(items.isEmpty())
         }
