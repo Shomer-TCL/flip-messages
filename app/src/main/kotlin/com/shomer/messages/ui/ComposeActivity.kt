@@ -1546,7 +1546,7 @@ class ComposeActivity : BaseActivity() {
                 getString(R.string.draft_save_exit) to {
                     if (forwardToken != null && !privateStandaloneEditor) {
                         goBack()
-                    } else if (if (privateStandaloneEditor) saveExternalAsDraft() else saveNewDraftOrNotify()) {
+                    } else if (if (privateStandaloneEditor) saveExternalAsDraft() else saveRegularDraft(showNow = true)) {
                         draftDone = true; goBack()
                     }
                 },
@@ -1617,7 +1617,7 @@ class ComposeActivity : BaseActivity() {
         }
         if (!privateStandaloneEditor && forwardToken == null && !draftDone && !pickMode &&
             ::binding.isInitialized && hasUnsent()) {
-            if (!saveNewDraftOrNotify()) return
+            if (!saveRegularDraft(showNow = true)) return
             draftDone = true
         }
         if (isTaskRoot) {
@@ -1633,6 +1633,7 @@ class ComposeActivity : BaseActivity() {
     // ---- drafts on the New message screen ----
     /** set once sent / saved / discarded: onPause then saves nothing */
     private var draftDone = false
+    private val regularDraftSaveFeedback = RegularDraftSaveFeedback()
 
     private fun hasUnsent() = !binding.bodyInput.text.isNullOrBlank() || pendingAttachments.isNotEmpty()
 
@@ -1681,9 +1682,14 @@ class ComposeActivity : BaseActivity() {
         return true
     }
 
-    private fun saveNewDraftOrNotify(): Boolean {
+    private fun canShowRegularDraftFailure() =
+        ::binding.isInitialized && !privateStandaloneEditor && forwardToken == null &&
+            !draftDone && !pickMode && !admissionHeld && hasUnsent()
+
+    private fun saveRegularDraft(showNow: Boolean): Boolean {
         val saved = saveNewDraft()
-        if (!saved && ::binding.isInitialized && !draftDone && !pickMode && !admissionHeld && hasUnsent()) {
+        val rejected = !saved && canShowRegularDraftFailure()
+        if (regularDraftSaveFeedback.afterSave(rejected, showNow)) {
             toastShort(R.string.compose_regular_draft_save_failed)
         }
         return saved
@@ -1805,7 +1811,7 @@ class ComposeActivity : BaseActivity() {
         }
         regularEditorBaseline?.let { outState.putString(REGULAR_DRAFT_BASELINE, it.baselineHash()) }
         if (transferredAdmissionDraft && !admissionHeld && ::binding.isInitialized) {
-            saveNewDraftOrNotify()
+            saveRegularDraft(showNow = false)
             regularEditorBaseline?.let { outState.putString(REGULAR_DRAFT_BASELINE, it.baselineHash()) }
             outState.putBoolean("uses_new_draft", true)
             newDraftGeneration?.let { outState.putLong("new_draft_generation", it) }
@@ -1847,6 +1853,9 @@ class ComposeActivity : BaseActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (regularDraftSaveFeedback.onResume(canShowRegularDraftFailure())) {
+            toastShort(R.string.compose_regular_draft_save_failed)
+        }
         if (!::binding.isInitialized) return
         if (!pickMode && binding.suggestionList.visibility == View.VISIBLE) binding.softkeyBar.root.visibility = View.GONE
         if (!admissionHeld && resumeSharedStaging && !externalShareFinished) {
@@ -1861,7 +1870,7 @@ class ComposeActivity : BaseActivity() {
         if (forwardToken == null) {
             if (privateStandaloneEditor && detachedRegularDraft && !draftDone && !admissionHeld &&
                 ::binding.isInitialized && hasUnsent()) checkpointStandalone()
-            if (!isChangingConfigurations && !privateStandaloneEditor) saveNewDraftOrNotify()
+            if (!isChangingConfigurations && !privateStandaloneEditor) saveRegularDraft(showNow = false)
         } else checkpointForward()
         super.onPause()
     }

@@ -161,3 +161,21 @@ Use a spare device and known test conversations; do not test outbound flows with
 - **Search, camera and forward:** While Search is active, hide or delete a matching result and check that its old snippet clears. Rotate while the external camera is open, then verify the result belongs to the original composer. Forward a long test selection to a new recipient after recreation; the compose screen should show complete content without replacing a different New Message draft.
 - **Video and media:** Open a changed attachment with the same database ID and verify that the viewer shows its current content. Trim/compress a clip with audio, including one with a track the device cannot encode; a candidate that has lost audio must not replace the original.
 - **First unlock:** Follow the separately documented [first-unlock SMS and MMS check](FIRST-UNLOCK-DELIVERY.md). Keep carrier and device testing separate from the no-key unsigned release build.
+
+## Draft exit and return follow-up
+
+Use synthetic drafts and an isolated profile. This remains a device acceptance
+gate; the host tests cover only when draft-save warnings are shown.
+
+- With synthetic unsent text and an attachment, make a second editor own the
+  regular draft slot, or replace the stored baseline before saving. Back and
+  Save & Exit should each warn once, keep the original editor open, and never
+  overwrite the current owner’s draft. Repeat with a successful save to check
+  that each action leaves without a warning or a duplicate write.
+- For the same rejected regular save, background and return to the same
+  editor. The background transition should be quiet; the editor warns once
+  upon return. After recreation, verify which draft is recovered and that
+  the newer saved draft is still intact.
+- Hold a synthetic shared attachment in its recovery screen. Back should
+  background the recoverable task; returning should not discard the share
+  or overwrite a regular draft. Repeat with the flip lid and physical Back.
