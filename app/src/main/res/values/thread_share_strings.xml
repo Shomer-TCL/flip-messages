@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="thread_share_pending">Pending shared content</string>
+    <string name="thread_share_waiting_draft">Your current draft is unchanged. Send or discard it first, then open Pending shared content from this thread’s options.</string>
+    <string name="thread_share_can_load">Load the shared text and attachments as a draft? Nothing will be sent yet.</string>
+    <string name="thread_share_keep_pending">Keep pending</string>
+    <string name="thread_share_load">Load draft</string>
+    <string name="thread_share_discard_confirm">Discard the pending shared content? The current draft will not be changed.</string>
+    <string name="thread_share_unavailable">This pending share is unavailable for this conversation.</string>
+    <string name="thread_share_still_pending">Could not load the share. It is still pending; check the current draft, attachment limits or storage.</string>
+    <string name="thread_share_too_large">The share exceeds the text or attachment limit. Nothing was moved.</string>
+    <string name="thread_share_already_pending">This thread already has pending shared content, or the pending list is full. Nothing was moved.</string>
+    <string name="thread_share_not_sent">Could not open the thread. The shared content is still here.</string>
+</resources>

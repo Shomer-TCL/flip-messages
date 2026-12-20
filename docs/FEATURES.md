@@ -8,7 +8,7 @@
 | D-pad navigation, hold-to-scroll, date bubble | `ui/Base.kt`, `ThreadActivity` |
 | Softkey bar + physical mapping wizard | `ui/Base.kt` (`Softkeys`), `ui/settings/Settings.kt` (`SoftkeyConfigActivity`) |
 | Send-on-left layout | `ThreadActivity.applyComposeButtonLayout`, `ComposeActivity.updateComposeSoftkeys` |
-| T9 contact matching | `ui/MainActivity.kt` suggestion list + `util/ContactsHelper` |
+| T9 matching for message recipients | `ui/ComposeActivity.kt` recipient suggestions + `util/Utils.kt` (`ContactsHelper`) |
 | Message windowing + loading banner | `ThreadActivity` + `MessageAdapter` |
 | Bubble styles, accent bar, dark theme | `ui/MessageAdapter.kt` (drawables), `util/Prefs` |
 | Chat backgrounds, per-convo tones | Customize menu (both menus), `SoundDialog` |
@@ -21,5 +21,6 @@
 | Scheduled send, locked messages, recycle bin | `Repo` (alarms), entity flags |
 | Blocked keywords (modes, numbers, case) | `KeywordEntity`, Advanced settings |
 | Backup/restore | `data/BackupHelper.kt` (see BACKUP-FORMAT) |
-| Self-updater (GitHub releases) | `util/UpdateChecker.kt` — `releases/latest` redirect; prereleases invisible to users |
 | Diagnostics ring buffer | `util/DiagLog` (Settings → export log) |
+
+This checkout does not include an in-app updater.

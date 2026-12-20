@@ -18,29 +18,37 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.shomer.messages.R
 import com.shomer.messages.data.ChangeBus
 import com.shomer.messages.data.ConversationEntity
+import com.shomer.messages.data.DatabaseRecovery
 import com.shomer.messages.data.Repo
 import com.shomer.messages.util.ContactsHelper
 import com.shomer.messages.databinding.ActivityMainBinding
 import kotlinx.coroutines.launch
-import java.io.File
 
 class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var adapter: ConversationAdapter
     private lateinit var repo: Repo
+    private val inboxSchedule by lazy { androidx.lifecycle.ViewModelProvider(this)[InboxScheduleDraft::class.java] }
+    private var inboxScheduleDialog: AlertDialog? = null
+    private var inboxSchedulePicking = false
+    private var onboardingPermissionsPending = false
     private var scroller: DpadScroller? = null
+    private var databaseReady = false
+    private var openDatabaseJob: kotlinx.coroutines.Job? = null
+    private val reminderListRequest = ReminderListRequest()
     private val changeListener: () -> Unit = { loadConversations() }
     /** the next list load lands on the top row. Armed on
      *  launch and whenever a conversation (or New message) is opened, so
      *  coming back shows the newest chats; consumed by that one load. */
     private var scrollTopOnNextLoad = true
-    private var restoreListState: android.os.Parcelable? = null
-    private var restoreFocusPosition = -1
+    private val savedInboxViewport = InboxViewportRestore<android.os.Parcelable>()
     /** Instead of "always back to the top" after a chat:
      *  the chat just left keeps the cursor. If it moved to the top (a
      *  message sent / arrived), the list goes to the top with it; if it
@@ -53,8 +61,14 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState != null) {
-            restoreListState = savedInstanceState.getParcelable("chat_list_state")
-            restoreFocusPosition = savedInstanceState.getInt("chat_list_focus", -1)
+            onboardingPermissionsPending = savedInstanceState.getBoolean("onboarding_permissions_pending")
+            if (savedInstanceState.containsKey("background_conversation")) {
+                bgTargetConvoId = savedInstanceState.getLong("background_conversation")
+            }
+            savedInboxViewport.remember(
+                savedInstanceState.getParcelable("chat_list_state"),
+                savedInstanceState.getLong("chat_list_focused_id", RecyclerView.NO_ID)
+            )
             scrollTopOnNextLoad = false
         }
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -128,15 +142,43 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         ThemeUtils.applyFocusHighlightRound(binding.btnSettings, binding.btnCompose)
         ThemeUtils.applyButtonFocus(binding.gateButton)
         ThemeUtils.applyFocusHighlight(binding.searchInput)
+        lifecycleScope.launch {
+            repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+                inboxSchedule.state.collect { state ->
+                    when (state?.stage) {
+                        InboxScheduleDraft.Stage.EDITING -> showInboxScheduleDraft()
+                        InboxScheduleDraft.Stage.FAILED -> {
+                            DsmsToast.makeText(this@MainActivity, R.string.sched_not_queued_edit,
+                                android.widget.Toast.LENGTH_SHORT).show()
+                            inboxSchedule.retryEditing()
+                            showInboxScheduleDraft()
+                        }
+                        InboxScheduleDraft.Stage.ACCEPTED -> {
+                            inboxSchedule.close()
+                            DsmsToast.makeText(this@MainActivity, R.string.sched_queued,
+                                android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("onboarding_permissions_pending", onboardingPermissionsPending)
+        bgTargetConvoId?.let { outState.putLong("background_conversation", it) }
         outState.putParcelable("chat_list_state", binding.convoList.layoutManager?.onSaveInstanceState())
-        outState.putInt("chat_list_focus", binding.convoList.focusedChild?.let { binding.convoList.getChildAdapterPosition(it) } ?: -1)
+        val focusedId = binding.convoList.focusedChild
+            ?.let(binding.convoList::getChildViewHolder)?.itemId ?: RecyclerView.NO_ID
+        outState.putLong("chat_list_focused_id", focusedId)
         super.onSaveInstanceState(outState)
     }
 
     override fun onPause() {
+        openDatabaseJob?.cancel()
+        openDatabaseJob = null
+        scroller?.cancelPendingFocus()
         // Arrivals already displayed while foregrounded must not cause a later jump.
         val arrivals = getSharedPreferences("arrivals", MODE_PRIVATE)
         arrivals.edit().putLong("list_seen", arrivals.getLong("generation", 0L)).apply()
@@ -149,17 +191,70 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     }
 
     override fun onStop() {
+        reminderListRequest.invalidate()
         super.onStop()
         ChangeBus.unregister(changeListener)
     }
 
     override fun onResume() {
         super.onResume()
+        checkDatabaseAndResume()
+    }
+
+    private fun checkDatabaseAndResume() {
+        if (openDatabaseJob?.isActive == true) return
+        if (databaseReady) {
+            resumeMessages()
+            return
+        }
+        binding.contentView.visibility = View.GONE
+        binding.gateView.visibility = View.VISIBLE
+        binding.gateMessage.setText(R.string.database_opening)
+        binding.gateButton.visibility = View.GONE
+        openDatabaseJob = lifecycleScope.launch {
+            databaseReady = DatabaseRecovery.ready(this@MainActivity)
+            if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                return@launch
+            }
+            if (databaseReady) {
+                (application as? com.shomer.messages.App)?.startDatabaseWork()
+                resumeMessages()
+            } else showDatabaseRecovery()
+        }
+    }
+
+    private fun showDatabaseRecovery() {
+        binding.gateView.visibility = View.VISIBLE
+        binding.gateMessage.setText(R.string.database_recovery_message)
+        binding.gateButton.setText(R.string.database_recovery_options)
+        binding.gateButton.visibility = View.VISIBLE
+        binding.gateButton.setOnClickListener {
+            DsmsAlertBuilder(this)
+                .setTitle(R.string.database_recovery_options)
+                .setMessage(R.string.database_recovery_instructions)
+                .setPositiveButton(R.string.database_try_again) { _, _ -> checkDatabaseAndResume() }
+                .setNeutralButton(R.string.database_default_apps) { _, _ ->
+                    val action = if (Build.VERSION.SDK_INT >= 24) Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS
+                        else Settings.ACTION_SETTINGS
+                    runCatching { startActivity(Intent(action)) }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+        binding.gateButton.requestFocus()
+    }
+
+    private fun resumeMessages() {
+        binding.gateMessage.setText(R.string.gate_message)
+        binding.gateButton.setText(R.string.gate_button)
+        binding.gateButton.visibility = View.VISIBLE
+        binding.gateButton.setOnClickListener { requestDefaultSmsRole() }
+        com.shomer.messages.util.Reminders.retryOverdue(this)
         val arrivals = getSharedPreferences("arrivals", MODE_PRIVATE)
         val generation = arrivals.getLong("generation", 0L)
         if (generation > arrivals.getLong("list_seen", generation)) {
             scrollTopOnNextLoad = true
-            restoreListState = null
+            savedInboxViewport.discard()
             followConvoId = null
         }
         arrivals.edit().putLong("list_seen", generation).apply()
@@ -174,22 +269,21 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         // failed sends parked as "retry when service returns" also get a
         // chance whenever the user comes back to the app
         com.shomer.messages.util.AutoRetry.sweep(this)
-        // arriving at the conversation list dismisses everything by default;
-        // the other mode clears each thread's notification only when opened
-        if (prefs.notifClearMode == "app") {
-            try {
-                androidx.core.app.NotificationManagerCompat.from(this).cancelAll()
-            } catch (_: Exception) {}
+        val isDefault = isDefaultSmsApp()
+        // Respect app-open clearing without removing scheduled/import/other app notifications.
+        if (isDefault && prefs.notifClearMode == "app") lifecycleScope.launch {
+            if (isDefaultSmsApp() && prefs.notifClearMode == "app") {
+                runCatching { com.shomer.messages.notify.NotificationHelper.clearMessageAlerts(this@MainActivity) }
+            }
         }
         binding.searchRow.visibility = if (prefs.showSearchBar) View.VISIBLE else View.GONE
         applyListLook()
-        val isDefault = isDefaultSmsApp()
         binding.gateView.visibility = if (isDefault) View.GONE else View.VISIBLE
         binding.contentView.visibility = if (isDefault) View.VISIBLE else View.GONE
         if (isDefault) {
             prefs.wasDefaultSms = true
             askFirstRunPermissions()
-            runOnboardingChain()
+            if (!onboardingPermissionsPending) runOnboardingChain()
             loadConversations()
             repo.cleanRecycleBin()
             repo.refreshContactNames()
@@ -208,29 +302,48 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         Telephony.Sms.getDefaultSmsPackage(this) == packageName
 
     private fun requestDefaultSmsRole() {
-        try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                val rm = getSystemService(RoleManager::class.java)
-                if (rm.isRoleAvailable(RoleManager.ROLE_SMS)) {
-                    startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_SMS), 101)
-                    return
+        val launched = launchSmsRoleRequest(
+            modern = {
+                if (Build.VERSION.SDK_INT < 29) false
+                else {
+                    val rm = getSystemService(RoleManager::class.java)
+                    if (rm?.isRoleAvailable(RoleManager.ROLE_SMS) != true) false
+                    else {
+                        startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_SMS), 101)
+                        true
+                    }
                 }
+            },
+            legacy = {
+                val i = Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT)
+                i.putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
+                startActivityForResult(i, 101)
             }
-            val i = Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT)
-            i.putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
-            startActivityForResult(i, 101)
-        } catch (_: Exception) {}
+        )
+        if (!launched) {
+            DsmsToast.makeText(this, R.string.sms_role_picker_unavailable,
+                android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if ((requestCode == com.shomer.messages.ui.ChatBackground.REQ_BG_DOC_ALL ||
-             requestCode == com.shomer.messages.ui.ChatBackground.REQ_BG_GALLERY ||
-             requestCode == com.shomer.messages.ui.ChatBackground.REQ_BG_GALLERY_ALL)
-            && resultCode == RESULT_OK
-        ) {
-            data?.data?.let { copyBackgroundFrom(it) }
+        val commonPicture = requestCode == ChatBackground.REQ_BG_DOC_ALL ||
+            requestCode == ChatBackground.REQ_BG_GALLERY_ALL
+        val darkPicture = requestCode == ChatBackground.REQ_BG_DARK
+        if (commonPicture || darkPicture || requestCode == ChatBackground.REQ_BG_GALLERY) {
+            val target = backgroundPictureTarget(bgTargetConvoId, commonPicture, darkPicture)
+            bgTargetConvoId = null
+            if (resultCode == RESULT_OK) {
+                val uri = data?.data
+                if (target != null && uri != null) {
+                    lifecycleScope.launch { importBackgroundPicture(uri, target) }
+                } else {
+                    DsmsToast.makeText(this, R.string.background_picture_not_saved,
+                        android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
             return
         }
         if (requestCode == 101 && resultCode == Activity.RESULT_OK) {
@@ -248,12 +361,27 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
-        if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), 102)
+        if (wanted.isNotEmpty()) {
+            onboardingPermissionsPending = true
+            try {
+                requestPermissions(wanted.toTypedArray(), 102)
+            } catch (_: IllegalStateException) {
+                onboardingPermissionsPending = false
+            }
+        }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 102) repo.refreshContactNames(force = true)
+        if (requestCode == 102) {
+            val wasPending = onboardingPermissionsPending
+            onboardingPermissionsPending = false
+            repo.refreshContactNames(force = true)
+            if (wasPending && !isFinishing && !isDestroyed && isDefaultSmsApp() &&
+                lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                runOnboardingChain()
+            }
+        }
     }
 
     /** First-run order: battery optimization prompt -> softkey setup (skippable) -> import. */
@@ -272,7 +400,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
                                 Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
                                     .setData(Uri.parse("package:$packageName"))
                             )
-                        } catch (_: Exception) {}
+                        } catch (_: Exception) { runOnboardingChain() }
                     }
                     .setNegativeButton(R.string.later) { _, _ -> runOnboardingChain() }
                     .show()
@@ -307,6 +435,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     private var loadAgain = false
 
     private fun loadConversations() {
+        if (!databaseReady) return
         if (loadRunning) { loadAgain = true; return }
         loadRunning = true
         lifecycleScope.launch {
@@ -358,23 +487,25 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
             val followIdx = if (follow != null &&
                 android.os.SystemClock.uptimeMillis() < followUntil)
                 list.indexOfFirst { it.id == follow } else -1
-            val restored = restoreListState
-            if (restored != null && !scrollTopOnNextLoad && list.isNotEmpty()) {
-                binding.convoList.layoutManager?.onRestoreInstanceState(restored)
-                restoreListState = null
-                val pos = restoreFocusPosition
-                if (pos in list.indices) binding.convoList.post { scroller?.focusPosition(pos) }
+            val restored = savedInboxViewport.takeWhenReady(list.isNotEmpty() && !scrollTopOnNextLoad)
+            if (restored != null) {
+                binding.convoList.layoutManager?.onRestoreInstanceState(restored.layout)
+                val pos = list.indexOfFirst { it.id == restored.focusedConversationId }
+                if (pos >= 0) scroller?.postFocusPosition(pos)
             } else if (followIdx >= 0 && !scrollTopOnNextLoad) {
+                followConvoId = null // returning from a thread gets one restoration, not a repeated focus steal
                 val f = currentFocus
                 val listHasCursor = f == null || binding.convoList.hasFocus() || f === binding.convoList
                 if (followIdx == 0) {
                     // it is (now) the top chat: top of the list, cursor on it
                     binding.convoList.scrollToPosition(0)
-                    if (listHasCursor) binding.convoList.post { scroller?.focusPosition(0) }
-                } else if (listHasCursor && focusedPos != followIdx) {
+                    if (listHasCursor) scroller?.postFocusPosition(0)
+                } else if (listHasCursor && binding.convoList.focusedChild?.let {
+                        binding.convoList.getChildViewHolder(it).itemId
+                    } != follow) {
                     // same place as before: nothing scrolls; only if the
                     // cursor drifted does it go back onto that chat
-                    binding.convoList.post { scroller?.focusPosition(followIdx) }
+                    scroller?.postFocusPosition(followIdx)
                 }
             } else if (list.isNotEmpty() && (scrollTopOnNextLoad || (wasAtTop && topChanged))) {
                 scrollTopOnNextLoad = false
@@ -383,7 +514,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
                 // nowhere): never pull focus out of the search box/header
                 val f = currentFocus
                 if (f == null || binding.convoList.hasFocus() || f === binding.convoList) {
-                    binding.convoList.post { scroller?.focusPosition(0) }
+                    scroller?.postFocusPosition(0)
                 }
             } else if (list.isNotEmpty()) {
                 scrollTopOnNextLoad = false
@@ -482,12 +613,11 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         // own emergency focus reassignment, which can fight our hand-off.
         binding.convoList.requestFocus()
         setHeaderFocusable(false)
-        binding.convoList.post {
-            if (!binding.convoList.hasFocus()) binding.convoList.requestFocus()
+        if (binding.convoList.hasFocus()) {
             val lm = binding.convoList.layoutManager as? LinearLayoutManager
             val first = lm?.findFirstCompletelyVisibleItemPosition()?.takeIf { it >= 0 }
                 ?: lm?.findFirstVisibleItemPosition()?.takeIf { it >= 0 } ?: 0
-            scroller?.focusPosition(first)
+            scroller?.postFocusPosition(first)
         }
     }
 
@@ -508,12 +638,12 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
                     // Sort / Filter removed (list fits, no scrolling)
                     2 -> lifecycleScope.launch {
                         repo.db.conversations().visible().forEach {
-                            repo.db.messages().markThreadRead(it.id)
+                            repo.markIncomingThreadRead(it.id)
                             repo.refreshConversation(it.id)
                         }
                         ChangeBus.ping()
                     }
-                    3 -> RemindMe.showList(this)
+                    3 -> RemindMe.showList(this, reminderListRequest)
                     4 -> startActivity(Intent(this, com.shomer.messages.ui.settings.SettingsActivity::class.java))
                 }
             }
@@ -780,15 +910,15 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         }
         if (!isNotes) items += getString(R.string.schedule_send) to { scheduleForConvo(c) }
         items += getString(R.string.remind_me) to {
-            RemindMe.pick(this, c.id, -1L, c.displayTitle(), "")
+            RemindMe.pick(this, c.id, -1L)
         }
         items += getString(R.string.select_conversations) to { enterConvoSelection(c.id) }
         val hasUnread = c.unreadCount > 0
         // notes never count as unread (no badge), so no Mark unread there
         if (!isNotes) items += (if (hasUnread) getString(R.string.mark_read) else getString(R.string.mark_unread)) to {
             lifecycleScope.launch {
-                if (hasUnread) repo.db.messages().markThreadRead(c.id)
-                else repo.db.messages().newest(c.id)?.let { repo.db.messages().setRead(it.id, false) }
+                if (hasUnread) repo.markIncomingThreadRead(c.id)
+                else repo.markNewestLocallyUnread(c.id)
                 repo.refreshConversation(c.id)
                 ChangeBus.ping()
             }
@@ -824,31 +954,56 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     }
 
     private fun scheduleForConvo(c: ConversationEntity) {
+        inboxSchedule.open(c.id)
+        showInboxScheduleDraft()
+    }
+
+    private fun showInboxScheduleDraft() {
+        if (inboxScheduleDialog?.isShowing == true || inboxSchedulePicking || isFinishing || isDestroyed ||
+            inboxSchedule.state.value?.stage != InboxScheduleDraft.Stage.EDITING) return
         val input = android.widget.EditText(this).apply {
             hint = getString(R.string.compose_hint)
             setSingleLine(false)
             maxLines = 5
+            setText(inboxSchedule.text)
+            setSelection(length())
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    inboxSchedule.saveText(s?.toString().orEmpty())
+                }
+                override fun afterTextChanged(s: android.text.Editable?) = Unit
+            })
         }
         val pad = (16 * resources.displayMetrics.density).toInt()
         val wrap = android.widget.FrameLayout(this).apply {
             setPadding(pad, pad / 2, pad, 0); addView(input)
         }
-        DsmsAlertBuilder(this)
+        val dialog = DsmsAlertBuilder(this)
             .setTitle(R.string.schedule_send)
             .setView(wrap)
-            .setPositiveButton(R.string.next) { _, _ ->
-                val body = input.text?.toString()?.trim().orEmpty()
-                if (body.isEmpty()) {
-                    com.shomer.messages.ui.DsmsToast.makeText(this, R.string.schedule_needs_text,
-                        android.widget.Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                com.shomer.messages.ui.ScheduleTimePicker.show(this) { at ->
-                    lifecycleScope.launch { repo.scheduleMessage(c.id, body, at) }
-                }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.next, null)
+            .setNegativeButton(android.R.string.cancel) { _, _ -> inboxSchedule.close() }
+            .setOnCancelListener { inboxSchedule.close() }
             .show()
+        inboxScheduleDialog = dialog
+        dialog.setOnDismissListener { if (inboxScheduleDialog === dialog) inboxScheduleDialog = null }
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            if (inboxSchedule.text.isBlank()) {
+                DsmsToast.makeText(this, R.string.schedule_needs_text, android.widget.Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            inboxSchedulePicking = true
+            dialog.dismiss()
+            ScheduleTimePicker.show(this, onCancelled = {
+                inboxSchedulePicking = false
+                window.decorView.post { showInboxScheduleDraft() }
+            }) { at ->
+                inboxSchedulePicking = false
+                val repository = repo
+                inboxSchedule.submit { convoId, body -> repository.scheduleMessage(convoId, body, at) != null }
+            }
+        }
     }
 
     private val scheduledConvoIds = HashSet<Long>()
@@ -865,7 +1020,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     }
 
     // ---------------- chat background (from long-press) ----------------
-    private var bgTargetConvoId = -1L
+    private var bgTargetConvoId: Long? = null
 
     override fun applyBackgroundForCurrent() {
         // the main list has no backdrop of its own; nothing to repaint here.
@@ -878,25 +1033,11 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
             val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE); type = "image/*"
             }
-            startActivityForResult(i, com.shomer.messages.ui.ChatBackground.REQ_BG_DOC_ALL)
+            startActivityForResult(i, if (convoId == ChatBackground.ALL_THREADS)
+                ChatBackground.REQ_BG_DOC_ALL else ChatBackground.REQ_BG_GALLERY)
         } catch (_: Exception) {
             com.shomer.messages.ui.DsmsToast.makeText(this, R.string.no_file_picker,
                 android.widget.Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun copyBackgroundFrom(uri: Uri) {
-        lifecycleScope.launch {
-            try {
-                val dir = File(filesDir, "backgrounds").apply { mkdirs() }
-                val dest = File(dir, "bg_$bgTargetConvoId")
-                contentResolver.openInputStream(uri)?.use { input ->
-                    dest.outputStream().use { input.copyTo(it) }
-                }
-                if (dest.exists() && dest.length() > 0) {
-                    prefs.setChatBg(bgTargetConvoId, dest.absolutePath)
-                }
-            } catch (_: Exception) {}
         }
     }
 
@@ -968,7 +1109,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     private fun deleteSelectedConvos() {
         if (selectedConvoIds.isEmpty()) return
         val ids = selectedConvoIds.toList()
-        DsmsAlertBuilder(this)
+        DsmsAlertBuilder(this).destructive()
             .setTitle(getString(R.string.delete_n, ids.size))
             .setMessage(R.string.delete_convos_confirm)
             .setPositiveButton(R.string.delete) { _, _ ->
@@ -985,7 +1126,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         lifecycleScope.launch {
             val locked = repo.db.messages().lockedCount(c.id)
             if (locked > 0) {
-                DsmsAlertBuilder(this@MainActivity)
+                DsmsAlertBuilder(this@MainActivity).destructive()
                     .setTitle(R.string.delete_thread)
                     .setMessage(getString(R.string.delete_thread_locked, locked))
                     .setPositiveButton(R.string.delete_all) { _, _ ->
@@ -997,7 +1138,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
                     .setNegativeButton(android.R.string.cancel, null)
                     .show()
             } else {
-                DsmsAlertBuilder(this@MainActivity)
+                DsmsAlertBuilder(this@MainActivity).destructive()
                     .setMessage(getString(R.string.delete_thread_confirm, c.displayTitle()))
                     .setPositiveButton(R.string.delete) { _, _ ->
                         lifecycleScope.launch { repo.deleteThread(c.id, includeLocked = true) }
@@ -1011,6 +1152,14 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     // ============================== keys ==============================
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!databaseReady) return super.dispatchKeyEvent(event)
+        if (event.action == KeyEvent.ACTION_DOWN && (event.keyCode == KeyEvent.KEYCODE_BACK ||
+                event.keyCode in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT)) {
+            savedInboxViewport.discard()
+            followConvoId = null
+            scrollTopOnNextLoad = false
+            scroller?.cancelPendingFocus()
+        }
         if (softkeys?.handleKey(event) == true) return true
         // the filter banner sits between the list and the header in the focus
         // chain: list-at-top + UP lands here first, UP again reaches the
@@ -1091,18 +1240,24 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
             }
         }
         if (binding.contentView.visibility == View.VISIBLE && scroller?.onKey(event) == true) return true
-        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_CALL) {
-            (binding.convoList.focusedChild)?.let { v ->
-                val pos = binding.convoList.getChildAdapterPosition(v)
-                if (pos >= 0) {
-                    val c = adapter.items.getOrNull(pos)
-                    if (c != null && !c.isGroup) {
-                        try {
-                            startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + c.addressList().first())))
-                        } catch (_: Exception) {}
-                        return true
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_CALL && event.repeatCount == 0) {
+            binding.convoList.focusedChild?.let { view ->
+                val holder = binding.convoList.findContainingViewHolder(view) as? ConversationAdapter.VH
+                val bound = holder?.takeIf { it.bindingAdapter === adapter }?.boundConversation
+                val current = bound?.let { shown -> adapter.items.firstOrNull { it.id == shown.id } }
+                val address = focusedConversationDialAddress(bound, current)
+                if (address == null) {
+                    DsmsToast.makeText(this, R.string.inbox_call_target_unavailable, android.widget.Toast.LENGTH_SHORT).show()
+                } else {
+                    try {
+                        startActivity(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", address, null)))
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        DsmsToast.makeText(this, R.string.inbox_call_target_unavailable, android.widget.Toast.LENGTH_SHORT).show()
+                    } catch (_: SecurityException) {
+                        DsmsToast.makeText(this, R.string.inbox_call_target_unavailable, android.widget.Toast.LENGTH_SHORT).show()
                     }
                 }
+                return true
             }
         }
         return super.dispatchKeyEvent(event)

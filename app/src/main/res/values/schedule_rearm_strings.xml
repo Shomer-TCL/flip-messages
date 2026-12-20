@@ -1,0 +1,5 @@
+<resources>
+    <string name="status_schedule_alarm_failed">Alarm not set. Not sent.</string>
+    <string name="schedule_retry_alarm">Retry schedule alarm</string>
+    <string name="schedule_alarm_retry_failed">Couldn’t register the alarm. Check the message before sending.</string>
+</resources>

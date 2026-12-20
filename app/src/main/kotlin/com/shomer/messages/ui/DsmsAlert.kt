@@ -4,6 +4,7 @@ import android.app.Dialog
 import android.content.Context
 import android.os.Build
 import android.view.View
+import android.view.KeyEvent
 import android.view.ViewGroup
 import android.widget.AbsListView
 import android.widget.Button
@@ -30,8 +31,15 @@ class DsmsAlertBuilder : androidx.appcompat.app.AlertDialog.Builder {
     constructor(context: Context) : super(context)
     constructor(context: Context, themeResId: Int) : super(context, themeResId)
 
+    private var confirmDestructive = false
+
+    fun destructive(): DsmsAlertBuilder = apply { confirmDestructive = true }
+
     override fun create(): androidx.appcompat.app.AlertDialog =
-        super.create().also { DialogPolish.install(it) }
+        super.create().also {
+            if (confirmDestructive) DialogPolish.guardDestructive(it)
+            DialogPolish.install(it)
+        }
 }
 
 class DsmsFrameworkAlertBuilder : android.app.AlertDialog.Builder {
@@ -43,6 +51,40 @@ class DsmsFrameworkAlertBuilder : android.app.AlertDialog.Builder {
 }
 
 object DialogPolish {
+    private val destructiveDialogs = java.util.WeakHashMap<Dialog, Boolean>()
+
+    fun guardDestructive(dialog: Dialog) {
+        destructiveDialogs[dialog] = true
+        data class Press(val key: Int, val device: Int, val downTime: Long, val target: View?)
+        var armed: Press? = null
+        val root = dialog.window?.decorView
+        root?.viewTreeObserver?.addOnWindowFocusChangeListener { focused -> if (!focused) armed = null }
+        root?.viewTreeObserver?.addOnGlobalFocusChangeListener { old, new -> if (old !== new) armed = null }
+        dialog.setOnKeyListener { _, code, event ->
+            val softBack = code == KeyEvent.KEYCODE_SOFT_RIGHT
+            if (!softBack && !com.shomer.messages.dpad.Dpad.isOk(code)) {
+                if (event.action == KeyEvent.ACTION_DOWN) armed = null
+                return@setOnKeyListener false
+            }
+            val target = if (softBack) null else dialog.currentFocus?.takeIf {
+                it is Button && it.id in buttonIds && it.isEnabled && it.isShown
+            }
+            val press = Press(code, event.deviceId, event.downTime, target)
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                armed = press.takeIf { !event.isCanceled && dialog.isShowing &&
+                    dialog.window?.decorView?.hasWindowFocus() == true && (softBack || target != null) }
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                val old = armed
+                armed = null
+                if (old == press && !event.isCanceled && dialog.isShowing &&
+                    dialog.window?.decorView?.hasWindowFocus() == true) {
+                    if (softBack) dialog.cancel() else target?.performClick()
+                }
+            }
+            true
+        }
+    }
+
 
     /**
      * The pop-up used to be finished in its show
@@ -55,6 +97,7 @@ object DialogPolish {
      * so the very first frame already has its final size, place and focus.
      */
     fun install(d: Dialog) {
+        ConversationPrivacy.bind(d)
         // build the views now (show() then skips this); callers only set
         // listeners after create(), which still works
         runCatching { d.create() }
@@ -147,6 +190,9 @@ object DialogPolish {
     private fun startFocus(d: Dialog, root: View) {
         fun btn(id: Int) = (root.findViewById<View>(id) as? Button)
             ?.takeIf { it.visibility == View.VISIBLE && it.isEnabled && it.isShown }
+        if (destructiveDialogs[d] == true) {
+            btn(android.R.id.button2)?.let { if (!it.isFocused) it.requestFocus(); return }
+        }
         val list = findList(root)
         val count = list?.adapter?.count ?: 0
         if (list != null && count > 0 && list.isFocusable) {

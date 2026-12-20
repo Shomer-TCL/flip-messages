@@ -14,20 +14,27 @@ import java.util.Locale
 
 // ============================== Phone / address keys ==============================
 object PhoneUtils {
+    @Volatile private var countryIso: String? = null
 
-    /** Normalized form used for matching. Digits only, last 10 kept for long numbers.
-     *  Short codes and email addresses are kept as-is (lowercased). */
-    fun normalize(address: String): String {
-        val a = address.trim()
-        if (a.contains("@")) return a.lowercase(Locale.ROOT)
-        val digits = a.filter { it.isDigit() }
-        if (digits.isEmpty()) return a.lowercase(Locale.ROOT)
-        return if (digits.length > 10) digits.takeLast(10) else digits
+    fun init(context: android.content.Context) {
+        val sim = runCatching {
+            context.getSystemService(android.telephony.TelephonyManager::class.java)?.simCountryIso
+        }.getOrNull()
+        countryIso = listOfNotNull(sim, Locale.getDefault().country).firstOrNull { it.length == 2 }
+            ?.uppercase(Locale.ROOT)
     }
 
-    /** Stable conversation key: sorted normalized addresses joined with ",". */
+    fun normalize(address: String): String = AddressIdentity.canonical(address) { number ->
+        countryIso?.let { iso ->
+            runCatching { android.telephony.PhoneNumberUtils.formatNumberToE164(number, iso) }.getOrNull()
+        }
+    }
+
     fun convoKey(addresses: Collection<String>): String =
-        addresses.map { normalize(it) }.distinct().sorted().joinToString(",")
+        AddressIdentity.setKey(addresses, ::normalize)
+
+    fun legacyConvoKey(addresses: Collection<String>): String =
+        addresses.map(AddressIdentity::legacy).distinct().sorted().joinToString(",")
 }
 
 // ============================== Date formatting ==============================

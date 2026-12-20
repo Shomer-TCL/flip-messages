@@ -2,7 +2,9 @@ package com.shomer.messages.ui
 
 import android.content.Context
 import android.database.Cursor
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Telephony
 import android.telephony.SubscriptionManager
 import android.util.Log
@@ -16,10 +18,10 @@ class SimMessageReader(private val context: Context) {
         if (Telephony.Sms.getDefaultSmsPackage(context) != context.packageName) {
             return SimFailure.ROLE
         }
-        if (context.checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE) != 0) {
+        if (context.checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
             return SimFailure.PHONE_PERMISSION
         }
-        if (context.checkSelfPermission(android.Manifest.permission.READ_SMS) != 0) {
+        if (context.checkSelfPermission(android.Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
             return SimFailure.SMS_PERMISSION
         }
         return null
@@ -27,9 +29,13 @@ class SimMessageReader(private val context: Context) {
 
     fun active(): List<SimTarget> {
         val manager = context.getSystemService(SubscriptionManager::class.java)
-        val info = manager.activeSubscriptionInfoList ?: emptyList()
+        val info = try {
+            manager?.activeSubscriptionInfoList.orEmpty()
+        } catch (_: SecurityException) { emptyList() }
         return info.map { subscription ->
-            val cardId = runCatching { subscription.cardId }.getOrElse { -1 }
+            // Without card identity the verified delete path deliberately stays disabled.
+            val cardId = if (Build.VERSION.SDK_INT >= 29)
+                runCatching { subscription.cardId }.getOrDefault(-1) else -1
             SimTarget(subscription.subscriptionId, subscription.simSlotIndex, cardId)
         }.filter { SimReadPolicy.valid(it) }.sortedBy { it.slot }
     }
@@ -127,7 +133,7 @@ class SimMessageReader(private val context: Context) {
                 target,
                 { active() },
                 {
-                    SimReadPolicy.agreedDefault(
+                    if (Build.VERSION.SDK_INT < 24) -1 else SimReadPolicy.agreedDefault(
                         SubscriptionManager.getDefaultSmsSubscriptionId(),
                         SubscriptionManager.getDefaultSubscriptionId()
                     )

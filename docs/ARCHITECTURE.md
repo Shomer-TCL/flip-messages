@@ -1,6 +1,10 @@
 # NovaLox Architecture
 
-Keypad-first SMS/MMS app. Min SDK 23, target 34. Room schema v8.
+Keypad-first SMS/MMS app. Min SDK 23, target 34. Room schema v12.
+The database builder registers migrations from schema versions 2 through 11
+via successive steps. It does not fall back to a destructive rebuild. If
+the database cannot be opened, the app shows recovery guidance and keeps
+the database files in place.
 Engine: vendored fork of `tibbi/android-smsmms` (in `com/klinker/...`) plus an
 in-app MMS builder (`SystemMmsSender.kt`) that mirrors AOSP Bugle's address
 handling.

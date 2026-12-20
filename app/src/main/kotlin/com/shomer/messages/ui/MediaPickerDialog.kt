@@ -82,6 +82,7 @@ object MediaPickerDialog {
         var items: List<Item> = emptyList()
         var videoTab = false
         var generation = 0
+        val activation = MediaPickerActivation()
         var querySignal: android.os.CancellationSignal? = null
 
         // 2 columns (was 3): bigger thumbnails on the 240px-wide screen
@@ -93,6 +94,7 @@ object MediaPickerDialog {
             override fun getItemId(p: Int) = items[p].id
             override fun getView(p: Int, convert: View?, parent: ViewGroup): View {
                 val root = (convert as? FrameLayout) ?: FrameLayout(activity).apply {
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
                     layoutParams = android.widget.AbsListView.LayoutParams(cell, cell)
                     val img = ImageView(activity).apply {
                         scaleType = ImageView.ScaleType.CENTER_CROP
@@ -127,13 +129,23 @@ object MediaPickerDialog {
                             cornerRadius = dp(activity, 10).toFloat() }
                     }
                     addView(frame, FrameLayout.LayoutParams(cell - dp(activity, 6), cell - dp(activity, 6), Gravity.CENTER))
+                    for (index in 0 until childCount) {
+                        getChildAt(index).importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    }
                 }
                 val img = root.getChildAt(0) as ImageView
                 val vid = root.getChildAt(1) as TextView
                 val badge = root.getChildAt(2) as TextView
                 val frame = root.getChildAt(3)
                 val it = items[p]
+                root.tag = MediaPickerCell(generation, it.id, it.video)
                 val n = selected.indexOfFirst { s -> s.id == it.id && s.video == it.video }
+                val itemLabel = activity.getString(when {
+                    it.video && n >= 0 -> R.string.media_a11y_video_picked
+                    it.video -> R.string.media_a11y_video
+                    n >= 0 -> R.string.media_a11y_photo_picked
+                    else -> R.string.media_a11y_photo
+                }, p + 1)
                 badge.visibility = if (n >= 0) View.VISIBLE else View.GONE
                 // a tick, like the phone's Gallery (the count is in the title
                 // and on the Done key)
@@ -141,9 +153,14 @@ object MediaPickerDialog {
                 frame.visibility = badge.visibility
                 img.alpha = if (n >= 0) 0.75f else 1f
                 vid.visibility = if (it.video) View.VISIBLE else View.GONE
-                if (it.video) {
+                // Bind the spoken description on every bind, including recycled grid cells.
+                root.contentDescription = if (it.video) {
                     val s = (it.durationMs / 1000).toInt()
-                    vid.text = "\u25B6 %d:%02d".format(s / 60, s % 60)
+                    val duration = "%d:%02d".format(s / 60, s % 60)
+                    vid.text = "\u25B6 $duration"
+                    activity.getString(R.string.media_a11y_with_duration, itemLabel, duration)
+                } else {
+                    itemLabel
                 }
                 img.dispose()
                 img.setImageDrawable(null)
@@ -232,6 +249,10 @@ object MediaPickerDialog {
         val panel = FullScreenPanel(activity,
             activity.getString(R.string.attach_menu_photo_video), box)
         val baseTitle = activity.getString(R.string.attach_menu_photo_video)
+        val tabShortcut = PanelSoftkeyPress()
+        box.viewTreeObserver.addOnWindowFocusChangeListener { focused ->
+            if (!focused) tabShortcut.clear()
+        }
         panel.bar.softRight.setTextColor(accent)
         fun updateDone() {
             panel.bar.softRight.text =
@@ -241,7 +262,11 @@ object MediaPickerDialog {
                 else activity.getString(R.string.media_picked_n, selected.size))
         }
 
+        var readFailed = false
         fun load(video: Boolean) {
+            activation.clear()
+            tabShortcut.clear()
+            readFailed = false
             videoTab = video; styleTabs()
             val gen = ++generation
             querySignal?.cancel()
@@ -253,6 +278,7 @@ object MediaPickerDialog {
                 val list = query(activity, video, signal)
                 main.post {
                     if (gen != generation) return@post
+                    readFailed = list == null
                     items = list.orEmpty()
                     adapter.notifyDataSetChanged()
                     if (list == null) {
@@ -265,10 +291,11 @@ object MediaPickerDialog {
             }
         }
 
-        photosTab.setOnClickListener { if (videoTab) load(false) }
-        videosTab.setOnClickListener { if (!videoTab) load(true) }
+        photosTab.setOnClickListener { if (videoTab || (readFailed && panel.dialog.isShowing)) load(false) }
+        videosTab.setOnClickListener { if (!videoTab || (readFailed && panel.dialog.isShowing)) load(true) }
         // on the tab row LEFT/RIGHT switches straight away (focus = that tab)
         val tabFocus = View.OnFocusChangeListener { v, has ->
+            if (!has) tabShortcut.clear()
             if (has && v === videosTab && !videoTab) load(true)
             else if (has && v === photosTab && videoTab) load(false)
             else styleTabs()
@@ -279,17 +306,57 @@ object MediaPickerDialog {
         // '0' toggles Photos / Videos (key-up, anywhere in the picker).
         // In the grid LEFT/RIGHT only move between cells; UP from the top
         // row goes to the tabs, where LEFT/RIGHT switch and DOWN goes back.
-        fun starPound(keyCode: Int, event: KeyEvent): Boolean {
-            if (keyCode != KeyEvent.KEYCODE_0) return false
-            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+        fun handleTabShortcut(source: View, keyCode: Int, event: KeyEvent): Boolean {
+            if (keyCode != KeyEvent.KEYCODE_0) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) tabShortcut.clear()
+                return false
+            }
+            val press = KeypadPressIdentity(keyCode, event.deviceId, event.downTime)
+            val active = source.hasFocus() && panel.dialog.isShowing &&
+                panel.dialog.window?.decorView?.hasWindowFocus() == true
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                tabShortcut.down(press, event.repeatCount, active && !event.isCanceled)
+            } else if (event.action == KeyEvent.ACTION_UP &&
+                tabShortcut.up(press, event.isCanceled || event.repeatCount != 0, active)) {
                 val onTabs = photosTab.isFocused || videosTab.isFocused
                 load(!videoTab)
                 if (onTabs) (if (videoTab) videosTab else photosTab).requestFocus()
             }
             return true
         }
-        grid.setOnKeyListener { _, keyCode, event ->
-            if (starPound(keyCode, event)) return@setOnKeyListener true
+        fun boundCell(view: View?, pos: Int): MediaPickerCell? {
+            val item = items.getOrNull(pos) ?: return null
+            val expected = MediaPickerCell(generation, item.id, item.video)
+            return expected.takeIf { view?.tag == it }
+        }
+        grid.setOnFocusChangeListener { _, focused ->
+            if (!focused) {
+                activation.clear()
+                tabShortcut.clear()
+            }
+        }
+        grid.setOnKeyListener { source, keyCode, event ->
+            if (handleTabShortcut(source, keyCode, event)) {
+                if (event.action == KeyEvent.ACTION_DOWN) activation.clear()
+                return@setOnKeyListener true
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER ||
+                keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                val pos = grid.selectedItemPosition
+                val view = grid.selectedView
+                val cell = boundCell(view, pos)
+                val edge = MediaPickerKey(keyCode, event.deviceId, event.downTime)
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    activation.begin(edge, cell.takeUnless { event.isCanceled })
+                } else if (event.action == KeyEvent.ACTION_UP) {
+                    if (activation.finish(edge, cell, event.isCanceled) &&
+                        panel.dialog.isShowing && cell != null && view != null) {
+                        grid.performItemClick(view, pos, cell.id)
+                    }
+                }
+                return@setOnKeyListener true
+            }
+            if (event.action == KeyEvent.ACTION_DOWN) activation.clear()
             if (keyCode == KeyEvent.KEYCODE_DPAD_UP && event.action == KeyEvent.ACTION_DOWN &&
                 grid.selectedItemPosition.let { it < 0 || it < grid.numColumns.coerceAtLeast(1) }) {
                 (if (videoTab) videosTab else photosTab).requestFocus(); styleTabs()
@@ -297,8 +364,8 @@ object MediaPickerDialog {
             }
             false
         }
-        val tabKeys = View.OnKeyListener { _, keyCode, event ->
-            if (starPound(keyCode, event)) return@OnKeyListener true
+        val tabKeys = View.OnKeyListener { source, keyCode, event ->
+            if (handleTabShortcut(source, keyCode, event)) return@OnKeyListener true
             if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
                 if (event.action == KeyEvent.ACTION_DOWN) { grid.requestFocus(); styleTabs() }
                 return@OnKeyListener true
@@ -309,8 +376,10 @@ object MediaPickerDialog {
         photosTab.setOnKeyListener(tabKeys)
         videosTab.setOnKeyListener(tabKeys)
 
-        grid.setOnItemClickListener { _, _, pos, _ ->
-            val it = items[pos]
+        grid.setOnItemClickListener { _, view, pos, id ->
+            val cell = boundCell(view, pos) ?: return@setOnItemClickListener
+            if (!panel.dialog.isShowing || cell.id != id) return@setOnItemClickListener
+            val it = items.getOrNull(pos) ?: return@setOnItemClickListener
             val i = selected.indexOfFirst { s -> s.id == it.id && s.video == it.video }
             if (i >= 0) selected.removeAt(i)
             else when {
@@ -341,6 +410,8 @@ object MediaPickerDialog {
         d.setOnShowListener { updateDone(); grid.requestFocus() }
         grid.setRecyclerListener { view -> (view as? ViewGroup)?.getChildAt(0)?.let { (it as? ImageView)?.dispose() } }
         d.setOnDismissListener {
+            activation.clear()
+            tabShortcut.clear()
             generation++; querySignal?.cancel()
             for (i in 0 until grid.childCount) (grid.getChildAt(i) as? ViewGroup)?.getChildAt(0)?.let { (it as? ImageView)?.dispose() }
         }   // drop late loads

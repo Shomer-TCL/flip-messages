@@ -5,17 +5,23 @@ import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
+import coil.dispose
 import coil.load
+import coil.request.CachePolicy
 import coil.request.videoFrameMillis
 import com.shomer.messages.R
 import com.shomer.messages.data.PartEntity
 import com.shomer.messages.data.Repo
 import com.shomer.messages.databinding.ActivityMediaBinding
 import com.shomer.messages.databinding.ItemMediaPageBinding
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
@@ -40,21 +46,46 @@ class MediaViewerActivity : BaseActivity() {
     companion object {
         const val EXTRA_CONVO_ID = "convo_id"
         const val EXTRA_PART_ID = "part_id"
+        private const val STATE_PART_ID = "viewer.current_part_id"
     }
 
     private lateinit var binding: ActivityMediaBinding
     private lateinit var repo: Repo
     private var parts: List<PartEntity> = emptyList()
+    private var convoId = -1L
+    private val pagePress = MediaPagePress()
+    private var viewerDialog: android.app.Dialog? = null
+
+    private lateinit var privacy: ConversationPrivacy
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        privacy = ConversationPrivacy(this, intent.getBooleanExtra(ConversationPrivacy.EXTRA_SECURE_SOURCE, false) ||
+            savedInstanceState?.getBoolean(ConversationPrivacy.EXTRA_SECURE_SOURCE) == true)
         binding = ActivityMediaBinding.inflate(layoutInflater)
         setContentView(binding.root)
         repo = Repo.get(this)
 
-        val convoId = intent.getLongExtra(EXTRA_CONVO_ID, -1L)
-        val partId = intent.getLongExtra(EXTRA_PART_ID, -1L)
+        convoId = intent.getLongExtra(EXTRA_CONVO_ID, -1L)
+        if (convoId <= 0) { finish(); return }
+        lifecycleScope.launch {
+            repo.db.conversations().observeHidden(convoId).collect {
+                val wasSecure = privacy.protectsContent()
+                privacy.update(it)
+                if (wasSecure != privacy.protectsContent() && binding.pager.adapter != null) {
+                    // VideoView owns a separate SurfaceView. Retire an attached
+                    // surface before constructing one with the new capture policy.
+                    val position = binding.pager.currentItem
+                    stopPlayback()
+                    binding.pager.adapter = PageAdapter(parts) { showBarsBriefly() }
+                    binding.pager.setCurrentItem(position, false)
+                }
+            }
+        }
+        val partId = savedInstanceState?.getLong(STATE_PART_ID, -1L)?.takeIf { it > 0 }
+            ?: intent.getLongExtra(EXTRA_PART_ID, -1L)
 
+        binding.pager.isSaveFromParentEnabled = false
         binding.pager.orientation = ViewPager2.ORIENTATION_HORIZONTAL
         // keep the neighbours ready: Left / Right shows the next picture at once
         binding.pager.offscreenPageLimit = 1
@@ -74,31 +105,74 @@ class MediaViewerActivity : BaseActivity() {
 
         binding.pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
             override fun onPageSelected(position: Int) {
+                pagePress.cancel()
+                // A picture left zoomed is shown at its start size next time.
                 stopPlayback()
-                // a picture left zoomed is shown at its start size next time
                 resetOtherPages()
-                updateCounter(position)
+                onZoomChanged()
                 updateMediaSoftkeys()
+            }
+
+            override fun onPageScrollStateChanged(state: Int) {
+                // An in-flight swipe invalidates keys captured on the previous frame.
+                if (state != ViewPager2.SCROLL_STATE_IDLE) pagePress.cancel()
             }
         })
 
         lifecycleScope.launch {
-            parts = repo.db.parts().mediaForConvo(convoId)
-            if (parts.isEmpty()) { finish(); return@launch }
-            binding.pager.adapter = PageAdapter(parts) { showBarsBriefly() }
-            val start = parts.indexOfFirst { it.id == partId }.coerceAtLeast(0)
-            binding.pager.setCurrentItem(start, false)
-            updateCounter(start)
-            updateMediaSoftkeys()
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                var firstEmission = true
+                repo.db.parts().mediaForConvo(convoId).collect { incoming ->
+                    val resumed = firstEmission
+                    firstEmission = false
+                    if (isFinishing) return@collect
+                    val wanted = currentPart()?.id ?: partId
+                    val start = mediaPage(incoming.map { it.id }, wanted)
+                    if (start == null) {
+                        unavailable()
+                        finish()
+                        return@collect
+                    }
+                    if (incoming == parts) {
+                        // A file can be replaced without changing its row shape
+                        // while the viewer is stopped. Rebind from disk on restart.
+                        if (resumed) binding.pager.adapter?.notifyItemChanged(start)
+                        return@collect
+                    }
+                    viewerDialog?.dismiss()
+                    pagePress.cancel()
+                    stopPlayback()
+                    parts = incoming
+                    binding.pager.adapter = PageAdapter(parts) { showBarsBriefly() }
+                    binding.pager.setCurrentItem(start, false)
+                    updateMediaSoftkeys()
+                }
+            }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(ConversationPrivacy.EXTRA_SECURE_SOURCE, privacy.hasPrivateHistory())
+        currentPart()?.let { outState.putLong(STATE_PART_ID, it.id) }
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun unavailable() {
+        DsmsToast.makeText(this, R.string.thread_attachment_unavailable,
+            android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    private suspend fun visibleFile(candidate: PartEntity): PartEntity? {
+        val live = repo.db.parts().visiblePart(convoId, candidate.id)
+            ?.takeIf { it.messageId == candidate.messageId } ?: return null
+        return live.takeIf { withContext(Dispatchers.IO) { File(it.filePath).isFile } }
     }
 
     // ---------------- thin auto-hiding bars ----------------
     private val barsHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var barsShown = true
     private val hideBarsRunnable = Runnable { setBars(false) }
-    private var revealSwallowCode = 0
-    private var revealAt = 0L
+    private val barsPress = MediaBarsPress()
 
     private fun goFullScreen() {
         androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -134,11 +208,12 @@ class MediaViewerActivity : BaseActivity() {
         scheduleHideBars()
     }
 
-    private fun isRevealOnlyKey(code: Int): Boolean = code != KeyEvent.KEYCODE_BACK && (
-        code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_SOFT_LEFT ||
-            code == KeyEvent.KEYCODE_SOFT_RIGHT ||
-            (code == prefs.softkeyLeftCode && code != KeyEvent.KEYCODE_DPAD_CENTER && code != KeyEvent.KEYCODE_ENTER) ||
-            (code == prefs.softkeyRightCode && code != KeyEvent.KEYCODE_DPAD_CENTER && code != KeyEvent.KEYCODE_ENTER))
+    private fun isRevealOnlyKey(code: Int): Boolean = code != KeyEvent.KEYCODE_BACK &&
+        !isViewerOkKey(code) && (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_SOFT_LEFT ||
+            code == KeyEvent.KEYCODE_SOFT_RIGHT || code == prefs.softkeyLeftCode || code == prefs.softkeyRightCode)
+
+    private fun isViewerOkKey(code: Int): Boolean = code == KeyEvent.KEYCODE_DPAD_CENTER ||
+        code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER
 
     override fun onDestroy() {
         barsHandler.removeCallbacksAndMessages(null)
@@ -279,6 +354,7 @@ class MediaViewerActivity : BaseActivity() {
             .create()
         // the cursor starts on the picture being viewed (DialogPolish)
         d.window?.decorView?.setTag(R.id.dsms_default_row, binding.pager.currentItem)
+        viewerDialog = d
         d.show()
     }
 
@@ -350,8 +426,15 @@ class MediaViewerActivity : BaseActivity() {
     }
 
     private fun playCurrent() {
-        val p = currentPart() ?: return
-        if (!p.isVideo()) return
+        val candidate = currentPart()?.takeIf { it.isVideo() } ?: return
+        lifecycleScope.launch {
+            val p = visibleFile(candidate)
+            if (!hasWindowFocus() || currentPart()?.id != candidate.id) return@launch
+            if (p == null) unavailable() else playVisible(p)
+        }
+    }
+
+    private fun playVisible(p: PartEntity) {
         val vv = binding.pager.findViewWithTag<android.widget.VideoView>("video_${p.id}") ?: return
         val poster = binding.pager.findViewWithTag<android.widget.ImageView>("poster_${p.id}")
         val badge = binding.pager.findViewWithTag<android.widget.ImageView>("badge_${p.id}")
@@ -373,13 +456,18 @@ class MediaViewerActivity : BaseActivity() {
             }
             vv.setVideoPath(p.filePath)
             vv.setOnPreparedListener { mp ->
+                if (activeVideoPartId != p.id || currentPart()?.id != p.id) return@setOnPreparedListener
                 activeMediaPlayer = mp
                 // the still frame sits ABOVE the video surface — hide it now
                 poster?.visibility = View.GONE
                 badge?.visibility = View.GONE
                 updateMediaSoftkeys(forcePlaying = true)
+                // The first tick can run while VideoView is still preparing.
+                // Queue a fresh tick after the current player becomes ready.
+                startProgressTicker()
             }
             vv.setOnCompletionListener {
+                if (activeVideoPartId != p.id || currentPart()?.id != p.id) return@setOnCompletionListener
                 poster?.visibility = View.VISIBLE
                 badge?.visibility = View.VISIBLE
                 activeVideoPartId = -1L
@@ -388,11 +476,12 @@ class MediaViewerActivity : BaseActivity() {
                 binding.videoProgressRow.visibility = View.GONE
             }
             vv.setOnErrorListener { _, _, _ ->
+                if (activeVideoPartId != p.id || currentPart()?.id != p.id) return@setOnErrorListener true
                 poster?.visibility = View.VISIBLE
                 activeVideoPartId = -1L
                 activeMediaPlayer = null
                 updateMediaSoftkeys()
-                openWithSystemPlayer(p)
+                showInAppVideoFailure()
                 true
             }
             activeVideoPartId = p.id
@@ -400,8 +489,13 @@ class MediaViewerActivity : BaseActivity() {
             updateMediaSoftkeys(forcePlaying = true)
             startProgressTicker()
         } catch (_: Exception) {
-            openWithSystemPlayer(p)
+            showInAppVideoFailure()
         }
+    }
+
+    private fun showInAppVideoFailure() {
+        stopPlayback()
+        DsmsToast.makeText(this, R.string.video_in_app_playback_failed, android.widget.Toast.LENGTH_LONG).show()
     }
 
     /** Skip a bit on a tap; hold for continuous fast-forward / rewind. */
@@ -430,34 +524,46 @@ class MediaViewerActivity : BaseActivity() {
         } catch (_: Exception) {}
     }
 
-    private fun openWithSystemPlayer(p: com.shomer.messages.data.PartEntity) {
-        try {
-            val uri = androidx.core.content.FileProvider.getUriForFile(
-                this, "$packageName.fileprovider", File(p.filePath)
-            )
-            startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, p.mimeType)
-                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            })
-        } catch (_: Exception) {}
+    private fun openWithSystemPlayer(candidate: PartEntity) {
+        lifecycleScope.launch {
+            val p = visibleFile(candidate)
+            if (p == null) { unavailable(); return@launch }
+            if (currentPart()?.id != candidate.id || isFinishing) return@launch
+            try {
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    this@MediaViewerActivity, "$packageName.fileprovider", File(p.filePath)
+                )
+                val view = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, p.mimeType)
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(android.content.Intent.createChooser(view, getString(R.string.open_with_system)))
+            } catch (_: Exception) {
+                unavailable()
+            }
+        }
     }
 
     /** MENU: fallback actions for files this phone's codecs struggle with. */
     private fun viewerOptions() {
         val p = currentPart() ?: return
-        DsmsAlertBuilder(this)
+        val dialog = DsmsAlertBuilder(this)
             .setItems(arrayOf(
                 getString(R.string.open_with_system), getString(R.string.save)
             )) { _, which ->
-                when (which) {
+                if (currentPart()?.id == p.id) when (which) {
                     0 -> openWithSystemPlayer(p)
-                    1 -> saveCurrent()
+                    1 -> saveCurrent(p)
                 }
-            }
-            .show()
+            }.create()
+        viewerDialog = dialog
+        dialog.show()
     }
 
     private fun stopPlayback() {
+        // Invalidate callbacks before touching the active surface.
+        activeVideoPartId = -1L
+        activeMediaPlayer = null
         // stop whichever page's VideoView is active, restore its poster frame
         for (p in parts) {
             val vv = binding.pager.findViewWithTag<android.widget.VideoView>("video_${p.id}") ?: continue
@@ -465,17 +571,18 @@ class MediaViewerActivity : BaseActivity() {
             binding.pager.findViewWithTag<android.widget.ImageView>("poster_${p.id}")
                 ?.visibility = View.VISIBLE
         }
-        activeVideoPartId = -1L
-        activeMediaPlayer = null
         updateMediaSoftkeys()
         progressHandler.removeCallbacks(progressTicker)
         binding.videoProgressRow.visibility = View.GONE
     }
 
-    private fun saveCurrent() {
-        val p = currentPart() ?: return
+    private fun saveCurrent(candidate: PartEntity? = currentPart()) {
+        if (candidate == null) return
         lifecycleScope.launch {
-            val loc = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Saver.save(this@MediaViewerActivity, File(p.filePath), p.fileName, p.mimeType) }
+            val p = visibleFile(candidate)
+            if (p == null) { unavailable(); return@launch }
+            if (currentPart()?.id != candidate.id || isFinishing) return@launch
+            val loc = withContext(Dispatchers.IO) { Saver.save(this@MediaViewerActivity, File(p.filePath), p.fileName, p.mimeType) }
             com.shomer.messages.ui.DsmsToast.makeText(
                 this@MediaViewerActivity,
                 if (loc != null) getString(R.string.saved_to, loc) else getString(R.string.save_failed),
@@ -485,8 +592,18 @@ class MediaViewerActivity : BaseActivity() {
     }
 
     override fun onPause() {
+        pagePress.cancel()
+        barsPress.cancel()
         super.onPause()
         stopPlayback()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            pagePress.cancel()
+            barsPress.cancel()
+        }
     }
 
 
@@ -494,72 +611,75 @@ class MediaViewerActivity : BaseActivity() {
         val code = event.keyCode
         if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN)
             return super.dispatchKeyEvent(event)
-        // bars: any key shows them; while hidden a soft key only shows them
+        val key = KeypadPressIdentity(code, event.deviceId, event.downTime)
+        // Any key shows the bars. A reveal-only press and its MENU echo own distinct key events.
         if (event.action == KeyEvent.ACTION_DOWN) {
             val wasHidden = !barsShown
             showBarsBriefly()
-            if (wasHidden && isRevealOnlyKey(code) && event.repeatCount == 0) {
-                revealSwallowCode = code; revealAt = System.currentTimeMillis()
-                return true   // this press only shows the bars
+            if (barsPress.down(key, event.eventTime, event.repeatCount != 0,
+                    wasHidden, isRevealOnlyKey(code), code == KeyEvent.KEYCODE_MENU)) {
+                pagePress.cancel()
+                return true
             }
-            // the MENU echo some flips send with a soft key
-            if (code == KeyEvent.KEYCODE_MENU && System.currentTimeMillis() - revealAt < 400) {
-                revealSwallowCode = code; return true
-            }
-        } else if (event.action == KeyEvent.ACTION_UP && code == revealSwallowCode) {
-            revealSwallowCode = 0
+        } else if (event.action == KeyEvent.ACTION_UP && barsPress.up(key)) {
             return true
         }
 
         val iv = currentPicture()
         val zoomed = iv?.isZoomedIn == true
-        val step = 48 * resources.displayMetrics.density
-        when (code) {
-            // * zoom in, # zoom out — on key-up
-            KeyEvent.KEYCODE_STAR, KeyEvent.KEYCODE_POUND -> {
-                if (event.action == KeyEvent.ACTION_UP && iv != null) {
-                    if (code == KeyEvent.KEYCODE_STAR) iv.zoomIn() else iv.zoomOut()
-                    onZoomChanged()
-                }
-                return true
+        val back = code == KeyEvent.KEYCODE_DPAD_LEFT
+        val action = when (code) {
+            KeyEvent.KEYCODE_STAR -> MediaPagePress.Action.ZOOM_IN
+            KeyEvent.KEYCODE_POUND -> MediaPagePress.Action.ZOOM_OUT
+            KeyEvent.KEYCODE_BACK -> MediaPagePress.Action.LEAVE_ZOOM.takeIf { zoomed || pagePress.owns(code) }
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN ->
+                MediaPagePress.Action.PAN.takeIf { iv?.canPanY() == true || pagePress.owns(code) }
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> when {
+                zoomed -> MediaPagePress.Action.PAN
+                isVideoPlaying() -> MediaPagePress.Action.SEEK
+                back -> MediaPagePress.Action.PREVIOUS
+                else -> MediaPagePress.Action.NEXT
             }
-            KeyEvent.KEYCODE_BACK -> if (zoomed) {
-                // BACK leaves zoom first (key-up), then the viewer
-                if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) { iv!!.reset(); onZoomChanged() }
-                return true
-            }
-            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> if (iv != null && iv.canPanY()) {
-                // pan (held key keeps moving)
-                if (event.action == KeyEvent.ACTION_DOWN)
-                    iv.pan(0f, if (code == KeyEvent.KEYCODE_DPAD_UP) step else -step)
-                return true
-            }
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                val back = code == KeyEvent.KEYCODE_DPAD_LEFT
-                if (zoomed) {
-                    if (event.action == KeyEvent.ACTION_DOWN) iv!!.pan(if (back) step else -step, 0f)
-                    return true
-                }
-                if (isVideoPlaying()) {
-                    // tap = skip a bit; hold = fast seek
-                    if (event.action == KeyEvent.ACTION_DOWN) seekBy(forward = !back, repeatCount = event.repeatCount)
-                    return true
-                }
-                // not zoomed: previous / next picture, on key-up
-                if (event.action == KeyEvent.ACTION_UP) {
-                    val next = (binding.pager.currentItem + if (back) -1 else 1)
-                        .coerceIn(0, (parts.size - 1).coerceAtLeast(0))
-                    if (next != binding.pager.currentItem) binding.pager.setCurrentItem(next, true)
-                }
-                return true
-            }
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                if (event.action == KeyEvent.ACTION_UP) {
-                    if (iv != null) { iv.toggle(); onZoomChanged() } else playCurrent()
-                }
-                return true
-            }
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER ->
+                MediaPagePress.Action.PLAY_OR_ZOOM
+            else -> null
         }
+        if (action != null) {
+            val partId = currentPart()?.id
+            val active = hasWindowFocus() && binding.pager.scrollState == ViewPager2.SCROLL_STATE_IDLE
+            val step = 48 * resources.displayMetrics.density
+            if (event.action == KeyEvent.ACTION_DOWN &&
+                pagePress.down(key, partId, action, event.repeatCount > 0, active)) {
+                // Pan and seek remain repeatable; release actions never repeat.
+                when (action) {
+                    MediaPagePress.Action.PAN -> when (code) {
+                        KeyEvent.KEYCODE_DPAD_UP -> iv?.pan(0f, step)
+                        KeyEvent.KEYCODE_DPAD_DOWN -> iv?.pan(0f, -step)
+                        else -> iv?.pan(if (back) step else -step, 0f)
+                    }
+                    MediaPagePress.Action.SEEK -> seekBy(!back, event.repeatCount)
+                    else -> Unit
+                }
+            } else if (event.action == KeyEvent.ACTION_UP &&
+                pagePress.up(key, partId, action, event.isCanceled, active)) {
+                when (action) {
+                    MediaPagePress.Action.PREVIOUS, MediaPagePress.Action.NEXT -> {
+                        val next = (binding.pager.currentItem + if (back) -1 else 1)
+                            .coerceIn(0, (parts.size - 1).coerceAtLeast(0))
+                        if (next != binding.pager.currentItem) binding.pager.setCurrentItem(next, true)
+                    }
+                    MediaPagePress.Action.PLAY_OR_ZOOM -> {
+                        if (iv != null) { iv.toggle(); onZoomChanged() } else playCurrent()
+                    }
+                    MediaPagePress.Action.ZOOM_IN -> { iv?.zoomIn(); onZoomChanged() }
+                    MediaPagePress.Action.ZOOM_OUT -> { iv?.zoomOut(); onZoomChanged() }
+                    MediaPagePress.Action.LEAVE_ZOOM -> { iv?.reset(); onZoomChanged() }
+                    else -> Unit
+                }
+            }
+            return true
+        }
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) pagePress.cancel()
         if (softkeys?.handleKey(event) == true) return true
         return super.dispatchKeyEvent(event)
     }
@@ -572,19 +692,37 @@ class MediaViewerActivity : BaseActivity() {
         inner class VH(val b: ItemMediaPageBinding) : RecyclerView.ViewHolder(b.root)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =
-            VH(ItemMediaPageBinding.inflate(LayoutInflater.from(parent.context), parent, false))
+            VH(ItemMediaPageBinding.inflate(LayoutInflater.from(parent.context), parent, false).also {
+                it.pageVideo.setSecure(privacy.protectsContent())
+            })
 
         override fun getItemCount(): Int = parts.size
 
         override fun onBindViewHolder(holder: VH, position: Int) {
             val p = parts[position]
+            val available = File(p.filePath).isFile
+            if (!available) lifecycleScope.launch {
+                if (repo.restoreIncomingMmsCopies(listOf(p)) && File(p.filePath).isFile &&
+                    binding.pager.adapter === this@PageAdapter &&
+                    holder.bindingAdapterPosition == position && parts.getOrNull(position)?.id == p.id
+                ) notifyItemChanged(position)
+            }
             val img = holder.b.pageImage as ZoomImageView
             img.onChanged = null
+            img.dispose()
+            img.setImageDrawable(null)
             img.tag = null
+            holder.b.pageVideo.tag = null
+            holder.b.pagePlayBadge.tag = null
+            holder.b.pagePlayBadge.visibility = View.GONE
             holder.b.pageImage.visibility = View.GONE
             holder.b.pageVideo.visibility = View.GONE
             holder.b.pageLabel.visibility = View.GONE
             when {
+                !available -> {
+                    holder.b.pageLabel.visibility = View.VISIBLE
+                    holder.b.pageLabel.setText(R.string.thread_attachment_unavailable)
+                }
                 p.isImage() -> {
                     holder.b.pagePlayBadge.visibility = View.GONE
                     img.visibility = View.VISIBLE
@@ -614,8 +752,11 @@ class MediaViewerActivity : BaseActivity() {
                         allowRgb565(false)
                         allowHardware(false)          // mipmaps need a normal bitmap
                         crossfade(false)
-                        // the thread's small thumbnail must not stand in
-                        memoryCacheKey("viewer:${p.id}:$maxPx")
+                        // A private attachment path/id may be reused or its bytes
+                        // replaced. Decode the actual file instead of keying a
+                        // cache on its mutable metadata or reusing a thumbnail.
+                        memoryCachePolicy(CachePolicy.DISABLED)
+                        diskCachePolicy(CachePolicy.DISABLED)
                         listener(onSuccess = { _, r ->
                             (r.drawable as? android.graphics.drawable.BitmapDrawable)?.let { bd ->
                                 bd.bitmap?.setHasMipMap(true)
@@ -637,6 +778,8 @@ class MediaViewerActivity : BaseActivity() {
                     img.fillAllowed = false
                     img.load(File(p.filePath)) {
                         videoFrameMillis(1000) // frame zero is often black
+                        memoryCachePolicy(CachePolicy.DISABLED)
+                        diskCachePolicy(CachePolicy.DISABLED)
                         crossfade(false)
                     }
                     // play badge on a DEDICATED overlay view, tagged so

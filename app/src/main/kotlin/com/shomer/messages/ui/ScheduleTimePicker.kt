@@ -1,7 +1,7 @@
 package com.shomer.messages.ui
 
 import android.app.Activity
-import android.app.AlertDialog
+import android.content.DialogInterface
 import android.text.format.DateFormat
 import android.view.Gravity
 import android.view.KeyEvent
@@ -11,6 +11,9 @@ import android.widget.ScrollView
 import android.widget.TextView
 import com.shomer.messages.R
 import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 /**
  * Schedule chooser built for D-pad phones, per spec:
@@ -28,13 +31,10 @@ object ScheduleTimePicker {
         activity: Activity,
         title: Int = R.string.schedule_send,
         confirm: Int = R.string.schedule_confirm,
+        onCancelled: (() -> Unit)? = null,
         onPicked: (Long) -> Unit
     ) {
-        val cal = Calendar.getInstance().apply {
-            add(Calendar.MINUTE, 30)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-        }
+        var advanced = false
         DsmsFrameworkAlertBuilder(activity)
             .setCustomTitle(Dialogs.title(activity, activity.getString(title)))
             .setItems(
@@ -43,22 +43,28 @@ object ScheduleTimePicker {
                     activity.getString(R.string.sched_change_date)
                 )
             ) { _, which ->
+                val zone = TimeZone.getDefault()
+                val wall = ScheduleWallTime.seed(System.currentTimeMillis(), zone, todayOnly = which == 0)
+                advanced = true
                 when (which) {
-                    0 -> timeDialog(activity, cal, title, confirm, onPicked)
-                    1 -> dateDialog(activity, cal) { timeDialog(activity, cal, title, confirm, onPicked) }
+                    0 -> timeDialog(activity, wall, zone, title, confirm, onCancelled, onPicked)
+                    1 -> dateDialog(activity, wall, onCancelled) {
+                        timeDialog(activity, wall, zone, title, confirm, onCancelled, onPicked)
+                    }
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
+            .setOnDismissListener { if (!advanced) onCancelled?.invoke() }
             .show()
     }
 
-    /** A focusable row: [label ......... < value > ]; LEFT/RIGHT adjusts value. */
+    /** A focusable value row. Physical D-pad direction follows the visible arrow. */
     private fun adjustRow(
         activity: Activity,
         label: String,
         value: () -> String,
-        onLeft: () -> Unit,
-        onRight: () -> Unit,
+        onDecrease: () -> Unit,
+        onIncrease: () -> Unit,
         refreshAll: () -> Unit
     ): Pair<View, () -> Unit> {
         val dp = { v: Int -> (v * activity.resources.displayMetrics.density).toInt() }
@@ -74,26 +80,33 @@ object ScheduleTimePicker {
             textSize = 15f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
-        val left = TextView(activity).apply { text = "\u2039"; textSize = 20f; setPadding(dp(10), 0, dp(10), 0) }
+        val decrease = TextView(activity).apply { text = "\u2039"; textSize = 20f; setPadding(dp(10), 0, dp(10), 0) }
         val valueView = TextView(activity).apply {
             textSize = 16f
             minWidth = dp(64)
             gravity = Gravity.CENTER
         }
-        val right = TextView(activity).apply { text = "\u203A"; textSize = 20f; setPadding(dp(10), 0, dp(10), 0) }
-        row.addView(left); row.addView(valueView); row.addView(right)
+        val increase = TextView(activity).apply { text = "\u203A"; textSize = 20f; setPadding(dp(10), 0, dp(10), 0) }
+        row.addView(decrease); row.addView(valueView); row.addView(increase)
 
         ThemeUtils.applyDialogRowFocusGroup(row)
         row.setOnKeyListener { _, keyCode, event ->
             if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
-            when (keyCode) {
-                KeyEvent.KEYCODE_DPAD_LEFT -> { onLeft(); refreshAll(); true }
-                KeyEvent.KEYCODE_DPAD_RIGHT -> { onRight(); refreshAll(); true }
-                else -> false
+            val physicalRight = when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> false
+                KeyEvent.KEYCODE_DPAD_RIGHT -> true
+                else -> return@setOnKeyListener false
             }
+            if (scheduleStepperIncreases(physicalRight, row.layoutDirection == View.LAYOUT_DIRECTION_RTL)) {
+                onIncrease()
+            } else {
+                onDecrease()
+            }
+            refreshAll()
+            true
         }
-        left.setOnClickListener { onLeft(); refreshAll() }
-        right.setOnClickListener { onRight(); refreshAll() }
+        decrease.setOnClickListener { onDecrease(); refreshAll() }
+        increase.setOnClickListener { onIncrease(); refreshAll() }
         val refresh = { valueView.text = value() }
         return row to refresh
     }
@@ -104,8 +117,10 @@ object ScheduleTimePicker {
         rows: List<Pair<View, () -> Unit>>,
         summary: (() -> String)?,
         positiveLabel: Int,
-        onPositive: () -> Unit
-    ) {
+        onCancelled: (() -> Unit)?,
+        exactTimingSettings: Boolean = false,
+        onPositive: () -> Boolean
+    ): () -> Unit {
         val dp = { v: Int -> (v * activity.resources.displayMetrics.density).toInt() }
         val column = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -124,95 +139,143 @@ object ScheduleTimePicker {
             column.addView(view)
             refresh()
         }
-        summaryView?.text = summary?.invoke() ?: ""
+        val refreshSummary: () -> Unit = { summaryView?.text = summary?.invoke().orEmpty() }
+        refreshSummary()
         val scroll = ScrollView(activity).apply { addView(column) }
-        DsmsFrameworkAlertBuilder(activity)
+        var advanced = false
+        val builder = DsmsFrameworkAlertBuilder(activity)
             .setCustomTitle(Dialogs.title(activity, activity.getString(title)))
             .setView(scroll)
-            .setPositiveButton(positiveLabel) { _, _ -> onPositive() }
+            .setPositiveButton(positiveLabel, null)
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .setOnDismissListener { if (!advanced) onCancelled?.invoke() }
+        if (exactTimingSettings) builder.setNeutralButton(R.string.sched_exact_settings, null)
+        val dialog = builder.show()
+        dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            if (onPositive()) {
+                advanced = true
+                dialog.dismiss()
+            } else refreshSummary()
+        }
+        if (exactTimingSettings) {
+            dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
+                if (!com.shomer.messages.util.AlarmTiming.openSettings(activity)) {
+                    DsmsToast.makeText(activity, R.string.sched_exact_settings_unavailable,
+                        android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+            dialog.window?.decorView?.viewTreeObserver?.addOnWindowFocusChangeListener { focused ->
+                if (focused) refreshSummary()
+            }
+        }
+        return refreshSummary
     }
 
     private fun timeDialog(
-        activity: Activity, cal: Calendar, title: Int, confirm: Int, onPicked: (Long) -> Unit
+        activity: Activity, wall: ScheduleWallTime, zone: TimeZone, title: Int,
+        confirm: Int, onCancelled: (() -> Unit)?, onPicked: (Long) -> Unit
     ) {
+        val utc = TimeZone.getTimeZone("UTC")
         val is24 = DateFormat.is24HourFormat(activity)
-        val fmtTime = DateFormat.getTimeFormat(activity)
-        val fmtDate = DateFormat.getMediumDateFormat(activity)
+        val fmtTime = DateFormat.getTimeFormat(activity).apply { timeZone = utc }
+        val fmtDate = DateFormat.getMediumDateFormat(activity).apply { timeZone = utc }
 
         val rows = ArrayList<Pair<View, () -> Unit>>()
-        lateinit var summaryRefresh: () -> Unit
+        var summaryRefresh: () -> Unit = {}
         val refreshAll: () -> Unit = { rows.forEach { it.second() }; summaryRefresh() }
 
         rows += adjustRow(activity, activity.getString(R.string.sched_hour),
             value = {
-                if (is24) "%02d".format(cal.get(Calendar.HOUR_OF_DAY))
-                else { val h = cal.get(Calendar.HOUR); (if (h == 0) 12 else h).toString() }
+                if (is24) "%02d".format(wall.hour)
+                else (if (wall.hour % 12 == 0) 12 else wall.hour % 12).toString()
             },
-            onLeft = { cal.add(Calendar.HOUR_OF_DAY, -1) },
-            onRight = { cal.add(Calendar.HOUR_OF_DAY, 1) },
-            refreshAll = { refreshAll() })
+            onDecrease = { wall.shiftHour(-1) },
+            onIncrease = { wall.shiftHour(1) },
+            refreshAll = refreshAll)
 
         rows += adjustRow(activity, activity.getString(R.string.sched_min),
-            value = { "%02d".format(cal.get(Calendar.MINUTE)) },
-            onLeft = { cal.add(Calendar.MINUTE, -1) },
-            onRight = { cal.add(Calendar.MINUTE, 1) },
-            refreshAll = { refreshAll() })
+            value = { "%02d".format(wall.minute) },
+            onDecrease = { wall.shiftMinute(-1) },
+            onIncrease = { wall.shiftMinute(1) },
+            refreshAll = refreshAll)
 
         if (!is24) {
             rows += adjustRow(activity, activity.getString(R.string.sched_ampm),
-                value = {
-                    if (cal.get(Calendar.AM_PM) == Calendar.AM) activity.getString(R.string.sched_am)
-                    else activity.getString(R.string.sched_pm)
-                },
-                onLeft = { cal.add(Calendar.HOUR_OF_DAY, 12) },
-                onRight = { cal.add(Calendar.HOUR_OF_DAY, 12) },
-                refreshAll = { refreshAll() })
+                value = { activity.getString(if (wall.hour < 12) R.string.sched_am else R.string.sched_pm) },
+                onDecrease = { wall.toggleMeridiem() },
+                onIncrease = { wall.toggleMeridiem() },
+                refreshAll = refreshAll)
         }
 
+        var selectedInstant: Long? = null
+        var skipped = false
         val summaryFn: () -> String = {
-            activity.getString(R.string.schedule_summary_fmt, fmtDate.format(cal.time), fmtTime.format(cal.time))
+            val date = Date(wall.localFieldsAsUtc)
+            val local = activity.getString(R.string.schedule_summary_fmt, fmtDate.format(date), fmtTime.format(date))
+            val candidates = wall.instants()
+            val picked = candidates.firstOrNull { it > System.currentTimeMillis() }
+            selectedInstant = picked
+            skipped = candidates.isEmpty()
+            val preview = when {
+                skipped -> "$local\n${activity.getString(R.string.sched_dst_skipped)}"
+                picked == null -> "$local\n${activity.getString(R.string.schedule_in_past)}"
+                candidates.size > 1 -> {
+                    val abbreviation = zone.getDisplayName(zone.inDaylightTime(Date(picked)), TimeZone.SHORT)
+                    "$local ($abbreviation)"
+                }
+                else -> local
+            }
+            if (com.shomer.messages.util.AlarmTiming.isExactAvailable(activity)) preview
+            else "$preview\n${activity.getString(R.string.sched_inexact_warning)}"
         }
-        summaryRefresh = {}  // summary text set in buildDialog
 
-        buildDialog(activity, title, rows, summaryFn, confirm) {
-            if (cal.timeInMillis <= System.currentTimeMillis()) {
-                com.shomer.messages.ui.DsmsToast.makeText(activity, R.string.schedule_in_past, android.widget.Toast.LENGTH_SHORT).show()
-            } else onPicked(cal.timeInMillis)
+        summaryRefresh = buildDialog(activity, title, rows, summaryFn, confirm, onCancelled,
+            exactTimingSettings = !com.shomer.messages.util.AlarmTiming.isExactAvailable(activity)) {
+            // Do not silently jump to the second DST occurrence if the previewed
+            // first occurrence passed while the dialog was still open.
+            val picked = selectedInstant
+            if (picked == null || picked <= System.currentTimeMillis()) {
+                DsmsToast.makeText(activity,
+                    if (skipped) R.string.sched_dst_skipped else R.string.schedule_in_past,
+                    android.widget.Toast.LENGTH_SHORT).show()
+                false
+            } else {
+                onPicked(picked)
+                true
+            }
         }
     }
 
-    private fun dateDialog(activity: Activity, cal: Calendar, then: () -> Unit) {
-        val fmtDate = DateFormat.getLongDateFormat(activity)
+    private fun dateDialog(activity: Activity, wall: ScheduleWallTime, onCancelled: (() -> Unit)?, then: () -> Unit) {
+        val utc = TimeZone.getTimeZone("UTC")
+        val fmtDate = DateFormat.getLongDateFormat(activity).apply { timeZone = utc }
+        val fmtMonth = java.text.SimpleDateFormat("MMM", Locale.getDefault()).apply { timeZone = utc }
         val rows = ArrayList<Pair<View, () -> Unit>>()
-        val refreshAll: () -> Unit = { rows.forEach { it.second() } }
-
-        fun clampDay() {
-            val max = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
-            if (cal.get(Calendar.DAY_OF_MONTH) > max) cal.set(Calendar.DAY_OF_MONTH, max)
-        }
+        var summaryRefresh: () -> Unit = {}
+        val refreshAll: () -> Unit = { rows.forEach { it.second() }; summaryRefresh() }
 
         rows += adjustRow(activity, activity.getString(R.string.sched_year),
-            value = { cal.get(Calendar.YEAR).toString() },
-            onLeft = { cal.add(Calendar.YEAR, -1); clampDay() },
-            onRight = { cal.add(Calendar.YEAR, 1); clampDay() },
-            refreshAll = { refreshAll() })
+            value = { wall.year.toString() },
+            onDecrease = { wall.shiftDate(Calendar.YEAR, -1) },
+            onIncrease = { wall.shiftDate(Calendar.YEAR, 1) },
+            refreshAll = refreshAll)
 
         rows += adjustRow(activity, activity.getString(R.string.sched_month),
-            value = { java.text.SimpleDateFormat("MMM", java.util.Locale.getDefault()).format(cal.time) },
-            onLeft = { cal.add(Calendar.MONTH, -1); clampDay() },
-            onRight = { cal.add(Calendar.MONTH, 1); clampDay() },
-            refreshAll = { refreshAll() })
+            value = { fmtMonth.format(Date(wall.localFieldsAsUtc)) },
+            onDecrease = { wall.shiftDate(Calendar.MONTH, -1) },
+            onIncrease = { wall.shiftDate(Calendar.MONTH, 1) },
+            refreshAll = refreshAll)
 
         rows += adjustRow(activity, activity.getString(R.string.sched_day),
-            value = { cal.get(Calendar.DAY_OF_MONTH).toString() },
-            onLeft = { cal.add(Calendar.DAY_OF_YEAR, -1) },
-            onRight = { cal.add(Calendar.DAY_OF_YEAR, 1) },
-            refreshAll = { refreshAll() })
+            value = { wall.day.toString() },
+            onDecrease = { wall.shiftDate(Calendar.DAY_OF_MONTH, -1) },
+            onIncrease = { wall.shiftDate(Calendar.DAY_OF_MONTH, 1) },
+            refreshAll = refreshAll)
 
-        buildDialog(activity, R.string.sched_change_date, rows, { fmtDate.format(cal.time) }, R.string.next) {
+        summaryRefresh = buildDialog(activity, R.string.sched_change_date, rows,
+            { fmtDate.format(Date(wall.localFieldsAsUtc)) }, R.string.next, onCancelled) {
             then()
+            true
         }
     }
 }

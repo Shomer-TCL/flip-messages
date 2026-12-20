@@ -11,6 +11,9 @@ import androidx.core.app.NotificationCompat
 import com.shomer.messages.R
 import com.shomer.messages.data.ChangeBus
 import com.shomer.messages.data.Repo
+import com.shomer.messages.data.PhoneImportResult
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 import com.shomer.messages.ui.MainActivity
 import kotlinx.coroutines.launch
 
@@ -29,6 +32,7 @@ object PhoneImport {
     private const val NOTIF_ID = 7301
     private const val KEY_LAST_FP = "import_auto_fp"
     private const val KEY_LAST_ADDED = "import_auto_added"
+    private const val KEY_PENDING = "import_phone_incomplete"
 
     /** Phone store fingerprint "smsCount:smsMaxId:mmsCount:mmsMaxId"; "" if unreadable. */
     private fun fingerprint(ctx: Context): String = try {
@@ -53,59 +57,88 @@ object PhoneImport {
         val app = ctx.applicationContext
         bt.scope.launch {
             val repo = Repo.get(app)
-            if (repo.db.messages().count() > 0) return@launch
+            val prefs = Prefs.get(app)
+            val sp = prefs.sp
+            val pending = prefs.dbRebuilt || sp.getBoolean(KEY_PENDING, false)
+            if (repo.db.messages().count() > 0 && !pending) return@launch
             if (autoTried) return@launch
             val fp = fingerprint(app)
-            if (phoneEmpty(fp)) return@launch   // nothing on the phone: no import, no loop
+            if (phoneEmpty(fp) && !pending) return@launch
             autoTried = true
-            val sp = Prefs.get(app).sp
             // the last automatic run found nothing to add in this same store: don't loop
-            if (sp.getString(KEY_LAST_FP, null) == fp && sp.getInt(KEY_LAST_ADDED, -1) == 0) return@launch
-            run(app, manual = false, fp = fp)
+            if (!pending && sp.getString(KEY_LAST_FP, null) == fp &&
+                sp.getInt(KEY_LAST_ADDED, -1) == 0) return@launch
+            val task = begin(app, manual = false) ?: return@launch
+            run(app, manual = false, fp = fp, task = task)
         }
     }
 
     /** Settings > Import from phone. False if another long task is running. */
     fun startManual(ctx: Context): Boolean {
-        if (BackgroundTasks.running) return false
         val app = ctx.applicationContext
-        BackgroundTasks.scope.launch { run(app, manual = true, fp = null) }
+        val task = begin(app, manual = true) ?: return false
+        BackgroundTasks.scope.launch { run(app, manual = true, fp = null, task = task) }
         return true
     }
 
-    private suspend fun run(app: Context, manual: Boolean, fp: String?) {
-        val bt = BackgroundTasks
-        // toast at the end only for a manual run; the notification says it either way
-        if (!bt.start(app, R.string.import_title,
-                if (manual) R.string.import_finished else 0, if (manual) R.string.import_failed else 0)) return
-        val repo = Repo.get(app)
-        val before = runCatching { repo.db.messages().count() }.getOrDefault(0)
-        var ok = false
+    private fun begin(app: Context, manual: Boolean) =
+        BackgroundTasks.start(app, R.string.import_title,
+            if (manual) R.string.import_finished else 0, if (manual) R.string.import_failed else 0,
+            cancellable = manual)
+
+    private suspend fun run(app: Context, manual: Boolean, fp: String?,
+                            task: BackgroundTaskState<Context>.Run) {
+        var status: PhoneImportResult? = null
+        var cancelled = false
         var added = 0
+        val prefs = Prefs.get(app)
         try {
+            val repo = Repo.get(app)
+            val before = repo.db.messages().count()
             show(app, -1, null)
             var last = 0L
-            repo.importFromTelephony(onProgress = { }) { phase, n, m ->
-                val now = System.currentTimeMillis()
+            val result = repo.importFromTelephony(onProgress = { }, cancelled = { task.cancelRequested }) { phase, n, m ->
+                val now = android.os.SystemClock.elapsedRealtime()
                 if (now - last < 700 && n < m) return@importFromTelephony
                 last = now
                 val pct = if (phase == 1 && m > 0) (n * 100L / m).toInt().coerceIn(0, 100) else -1
-                bt.report(pct, null)
+                task.report(pct, null)
                 show(app, pct, if (phase == 1) app.getString(R.string.import_n_of_m, n, m) else null)
             }
-            repo.runElementBacklog()
             added = (repo.db.messages().count() - before).coerceAtLeast(0)
-            ok = true
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (task.cancelRequested) throw CancellationException("Phone import cancelled")
+            // No suspensions after recording successful completion.
+            status = result
+            if (result.complete) {
+                prefs.importDone = true
+                prefs.dbRebuilt = false
+                val edit = prefs.sp.edit().remove(KEY_PENDING)
+                if (!manual && !fp.isNullOrEmpty()) edit.putString(KEY_LAST_FP, fp).putInt(KEY_LAST_ADDED, added)
+                edit.apply()
+            } else prefs.sp.edit().putBoolean(KEY_PENDING, true).apply()
+            repo.runElementBacklog()
+        } catch (e: CancellationException) {
+            cancelled = true
+            throw e
         } catch (_: Exception) {
+            prefs.sp.edit().putBoolean(KEY_PENDING, true).apply()
+        } finally {
+            val ok = !cancelled && status?.complete == true
+            val text = when {
+                cancelled -> app.getString(R.string.import_cancelled_kept)
+                ok -> app.resources.getQuantityString(R.plurals.import_notif_added, added, added)
+                status == null -> app.getString(R.string.import_failed)
+                else -> app.getString(
+                    R.string.import_store_outcomes,
+                    app.getString(if (status.smsComplete) R.string.import_store_complete else R.string.import_store_incomplete),
+                    app.getString(if (status.mmsComplete) R.string.import_store_complete else R.string.import_store_incomplete)
+                )
+            }
+            done(app, ok, text)
+            task.finish(ok, message = text.takeIf { manual }, cancelled = cancelled)
+            ChangeBus.ping()
         }
-        if (!manual && !fp.isNullOrEmpty() && ok) {
-            Prefs.get(app).sp.edit().putString(KEY_LAST_FP, fp).putInt(KEY_LAST_ADDED, added).apply()
-        }
-        Prefs.get(app).importDone = true
-        Prefs.get(app).dbRebuilt = false
-        done(app, ok, added)
-        bt.finish(ok)
-        ChangeBus.ping()
     }
 
     private fun channel(ctx: Context) {
@@ -141,14 +174,13 @@ object PhoneImport {
         nm(ctx).notify(NOTIF_ID, b.build())
     } catch (_: Exception) {}
 
-    private fun done(ctx: Context, ok: Boolean, added: Int) = try {
+    private fun done(ctx: Context, ok: Boolean, text: String) = try {
         channel(ctx)
-        val text = if (ok) ctx.resources.getQuantityString(R.plurals.import_notif_added, added, added)
-            else ctx.getString(R.string.import_failed)
         val b = NotificationCompat.Builder(ctx, CHANNEL)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(ctx.getString(if (ok) R.string.import_finished else R.string.import_title))
             .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setOngoing(false)
             .setAutoCancel(true)
             .setSilent(true)

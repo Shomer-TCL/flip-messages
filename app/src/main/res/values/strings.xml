@@ -4,6 +4,8 @@
 
     <!-- gate / first run -->
     <string name="gate_message">Flip Messages needs to be your default messaging app to send and receive SMS and MMS.</string>
+    <string name="sms_role_picker_unavailable">Could not open the messaging app chooser. Try Settings → Apps → Default apps.</string>
+    <string name="background_picture_not_saved">Could not save this background. Choose an image up to 32 MB and try again.</string>
     <string name="gate_button">Set as default SMS app</string>
     <string name="import_title">Importing messages</string>
     <string name="import_running">Copying your existing messages into Flip Messages in the background.</string>
@@ -273,6 +275,7 @@
     <string name="delete_forever">Delete forever</string>
     <string name="empty_bin">Empty bin</string>
     <string name="empty_bin_confirm">Permanently delete %1$d messages?</string>
+    <string name="bin_delete_exact_confirm">Permanently delete “%1$s”?\n%2$s</string>
 
     <!-- hidden -->
     <string name="hidden_title">Hidden conversations</string>
@@ -315,7 +318,11 @@
     <string name="pref_backup">Back up messages</string>
     <string name="pref_restore">Restore from backup</string>
     <string name="restore_title">Restore backup</string>
-    <string name="restore_warning">Restoring writes the backup\'s messages into this phone\'s message storage (so they\'re real messages, visible to re-import), then rebuilds the app from it. Anything currently in the app is replaced. Messages already on this phone are kept and not duplicated. Recycle-bin contents from the backup are not restored. Continue?</string>
+    <string name="restore_warning">Restoring adds messages to Android storage, then rebuilds the app from it. A completed restore can replace app-only data such as drafts and scheduled messages. Keep a backup of the current phone before continuing. Recycle-bin contents from the backup are not restored. Continue?</string>
+    <string name="restore_requires_default_sms">Set Flip Messages as the default SMS app before restoring messages. Settings-only restore does not need this.</string>
+    <string name="restore_store_unavailable">Could not read or write Android message storage. Restore stopped; messages already added were kept.</string>
+    <string name="restore_choose_folder">Browse a backup folder</string>
+    <string name="restore_no_accessible_folder">No document picker or readable backup folder is available. Use a file picker, or put the backup in a folder this app can already read.</string>
     <string name="backing_up">Backing up…</string>
     <string name="restoring">Restoring…</string>
     <string name="backup_done">Backup saved</string>
@@ -424,10 +431,10 @@
     <string name="pref_group_colors_summary">Give each sender in a group a distinct bubble color</string>
     <string name="pref_thumb_size">Picture/video thumbnail size</string>
     <string name="pref_thumb_size_summary">How large image and video previews appear in conversations</string>
-    <string name="auto_delete_warning">This will keep only the most recent messages in each conversation and permanently delete older ones as new messages arrive. Locked messages are kept. This cannot be undone. Turn on?</string>
+    <string name="auto_delete_warning">This will keep only the most recent messages in each conversation and permanently delete older ones as new messages arrive. Unread messages, locked messages, and sends that haven’t finished are kept. This cannot be undone. Turn on?</string>
     <string name="auto_delete_count_title">Messages to keep per chat</string>
-    <string name="auto_delete_apply_warning">Apply now? Conversations longer than %1$d messages will have their oldest messages permanently deleted.</string>
-    <string name="clear_cache_warning">Remove all downloaded MMS media files from the cache? Your messages stay; media will re-download when you open those messages. Continue?</string>
+    <string name="auto_delete_apply_warning">Apply now? Only read incoming and successfully sent messages count toward the limit of %1$d messages per chat. Unread messages, locked messages, and sends that haven’t finished are kept.</string>
+    <string name="clear_cache_warning">Clear temporary copies of received MMS attachments? Your messages, drafts and outgoing attachments stay. The phone can load the cleared copies again from its message storage.</string>
     <string name="clear_cache_done">MMS cache cleared</string>
     <string name="notif_status">Notification status</string>
     <string name="about_open_repo">Project page</string>
@@ -449,10 +456,12 @@
     <string name="pref_auto_mms_summary">Download picture/video messages as they arrive. Turn off to save data.</string>
     <string name="pref_reimport">Re-import all messages</string>
     <string name="pref_reimport_summary">Rebuild conversations from the phone\'s message store (fixes mixed-up group messages)</string>
-    <string name="reimport_warning">This clears the app\'s copy of your messages and re-imports everything from the phone\'s message store. Message locks and scheduled sends are lost; keywords and settings are kept. Continue?</string>
-    <string name="reimporting">Rebuilding chats…</string>
-    <string name="reimport_done">Chats rebuilt</string>
+    <string name="reimport_warning">Recover missing messages from the phone without clearing your chats. Drafts, locked messages, hidden chats and scheduled sends will stay as they are. Continue?</string>
+    <string name="reimporting">Repairing chats…</string>
+    <string name="reimport_done">Chat repair complete</string>
+    <string name="reimport_failed">Could not finish repairing chats. Existing chats were not cleared.</string>
     <string name="open_with_system">Open with system player</string>
+    <string name="video_in_app_playback_failed">This video cannot play in Messages. Use Open with system player to choose another app.</string>
 
     <!-- v0.9.1 additions -->
     <string name="participants_title">Participants (%1$d)</string>
@@ -766,12 +775,12 @@
     <string name="settings_saved">Settings saved.</string>
     <string name="settings_saved_to">Settings saved to %1$s</string>
     <string name="settings_restored">Settings restored.</string>
-    <string name="restore_settings_confirm">Put back the settings from %1$s? Your current settings will be replaced.</string>
+    <string name="restore_settings_confirm">Put back the settings from %1$s? Automatic deletion, auto-reply, and carrier options on this device will not change.</string>
     <string name="restore_confirm_file">Restore from %1$s? Settings saved in it will also be put back.</string>
     <string name="backup_what">Back up what?</string>
     <string name="backup_sms_only">SMS only</string>
     <string name="backup_mms_only">MMS only</string>
-    <string name="backup_both">Both</string>
+    <string name="backup_both">SMS, MMS, and drafts</string>
     <string name="backup_saved_to">Backup saved to %1$s</string>
     <string name="pick_backup">Pick a backup</string>
     <string name="pick_settings_file">Pick a settings file</string>
@@ -787,6 +796,7 @@
     <string name="browse_up">Up a folder</string>
     <string name="browse_phone_storage">Phone storage</string>
     <string name="browse_cant_open">Can\'t open %1$s.</string>
+    <string name="browse_loading">Reading folder…</string>
     <string name="browse_empty">No matching files in %1$s.</string>
     <string name="err_no_space">Not enough space</string>
     <string name="attachment_unreadable">Can\'t read %1$s. Not sent.</string>
@@ -867,8 +877,34 @@
     <string name="name_group_short_hint">Group name</string>
     <string name="seconds_short_hint">Seconds</string>
     <string name="code_short_hint">Code</string>
+    <string name="mms_retry_local">Check for missing MMS content</string>
+    <string name="mms_recovered">MMS content recovered</string>
+    <string name="mms_incomplete">MMS incomplete. Some content is not available yet.</string>
     <string name="mms_content_unavailable_short">MMS content unavailable</string>
     <string name="mms_content_unavailable">MMS content is not available yet. It may still be downloading or could not be read.</string>
-    <string name="media_read_error">Could not read media. Check permission and reopen the picker.</string>
+    <string name="media_read_error">Could not read media. Select this tab again to retry, or check media access.</string>
     <string name="mms_content_failed">MMS failed. No readable content is available.</string>
+    <string name="details_send_separately">Send separately</string>
+    <string name="details_group_conversation">Group conversation</string>
+    <string name="send_unconfirmed">Send not confirmed</string>
+    <string name="send_interrupted">Not sent</string>
+    <string name="send_unconfirmed_explanation">The phone couldn’t confirm this send. It won’t retry automatically because the message may already have gone through.</string>
+    <string name="share_checkpoint_unavailable">Could not save or reopen this share. Your other drafts were not changed.</string>
+    <string name="compose_admission_pending">Saving your message. Please wait.</string>
+    <string name="compose_admission_accepted">This message was already saved. Check the conversation.</string>
+    <string name="compose_admission_draft_kept">This message was not queued. The draft is kept.</string>
+    <string name="compose_admission_unknown">Could not confirm whether this message was queued. The draft is kept. Do not send it again until you check the conversation.</string>
+    <string name="compose_admission_inspect">Inspect chat and keep draft</string>
+    <string name="compose_admission_chat_unavailable">This conversation is unavailable. The draft is still kept.</string>
+    <string name="compose_admission_draft_restored">Not queued. Your draft is ready to edit.</string>
+    <string name="compose_independent_draft_kept">Another draft is already saved. This draft is kept here.</string>
+    <string name="compose_admission_legacy_review">This older draft was restored. Its send status is unknown, so it will not send again.</string>
+    <string name="compose_legacy_keep_warning">The earlier send could not be verified. Only keep this as an editable draft after checking the conversation for a copy. Nothing will be sent now.</string>
+    <string name="compose_legacy_keep_draft">Keep as draft</string>
+    <string name="compose_rejected_storage_held">Draft is still kept. Save or discard another restored draft, then reopen this editor to try recovery again.</string>
+    <string name="chat_target_loading">%1$s (loading chats…)</string>
+    <string name="thread_page_load_failed">Could not load more messages. Try again.</string>
+    <string name="chat_target_load_failed">Could not load chats</string>
+    <string name="inbox_call_target_unavailable">No phone number is available for this chat.</string>
+    <string name="sim_reload_to_choose">Press Reload to choose a SIM.</string>
 </resources>

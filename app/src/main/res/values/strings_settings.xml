@@ -77,8 +77,8 @@
     <string name="st_advanced_sum">Repair, carrier, log</string>
     <string name="st_resync">Find missed messages</string>
     <string name="st_resync_sum">Quick check of the last 2 days</string>
-    <string name="st_rebuild">Rebuild all chats</string>
-    <string name="st_rebuild_sum">Slow. Reloads everything from the phone</string>
+    <string name="st_rebuild">Repair chats</string>
+    <string name="st_rebuild_sum">Add missing messages without clearing chats</string>
     <string name="st_refresh_contacts_sum">Read names again from Contacts</string>
     <string name="st_carrier">Carrier identity</string>
     <string name="st_carrier_sum">Fix bad pictures from some carriers</string>

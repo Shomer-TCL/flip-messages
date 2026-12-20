@@ -129,6 +129,10 @@ class DpadScroller(
     private val maxStep: Int = 6
 ) {
 
+    private val deferredFocus = UiRequestGate()
+
+    fun cancelPendingFocus() = deferredFocus.invalidate()
+
     fun onKey(event: KeyEvent): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN) return false
         val down = when (event.keyCode) {
@@ -137,6 +141,7 @@ class DpadScroller(
             else -> return false
         }
         if (!rv.hasFocus()) return false
+        cancelPendingFocus()
         val count = rv.adapter?.itemCount ?: 0
         if (count == 0) return onEdge?.invoke(down) == true
 
@@ -206,44 +211,99 @@ class DpadScroller(
 
     fun focusPosition(position: Int) = focusPosition(position, null)
 
-    /** towardBottom: when jumping to a not-yet-laid-out row during fast scroll,
-     *  place it at the bottom edge (scrolling down) or top edge (scrolling up),
-     *  so the focus stays on the leading edge of the movement. */
+    /**
+     * Capture a stable row before yielding to layout. Callers that already know the target
+     * should use this instead of posting a position that may refer to a different row by then.
+     */
+    fun postFocusPosition(position: Int, towardBottom: Boolean? = null) {
+        val target = focusTarget(position, towardBottom) ?: return
+        rv.post { applyFocus(target, allowScroll = true) }
+    }
+
     fun focusPosition(position: Int, towardBottom: Boolean?) {
-        val lm = rv.layoutManager as? LinearLayoutManager ?: return
-        // inert rows (system lines like "— switched to Broadcast —") are not
-        // focusable: skip over them in the direction of travel, never park on
-        // them. Falling off either end reverses the search.
-        val count = rv.adapter?.itemCount ?: 0
-        val dir = if (towardBottom == true) 1 else -1
-        var target = position
-        var guard = 0
-        while (guard++ < 8 && target in 0 until count &&
-            rv.findViewHolderForAdapterPosition(target)?.itemView?.isFocusable == false
-        ) target += dir
-        if (target !in 0 until count) {
-            target = position
-            guard = 0
-            while (guard++ < 8 && target in 0 until count &&
+        val target = focusTarget(position, towardBottom) ?: return
+        applyFocus(target, allowScroll = true)
+    }
+
+    private data class FocusTarget(
+        val adapter: RecyclerView.Adapter<*>,
+        val rowId: Long,
+        val originalPosition: Int,
+        val towardBottom: Boolean?,
+        val direction: Int,
+        val focusAtRequest: View?,
+        val hadListFocus: Boolean,
+        val generation: Long
+    )
+
+    private fun focusTarget(position: Int, towardBottom: Boolean?): FocusTarget? {
+        // Even an unavailable target supersedes earlier work.
+        val generation = deferredFocus.next()
+        val adapter = rv.adapter ?: return null
+        val count = adapter.itemCount
+        if (position !in 0 until count) return null
+        val direction = if (towardBottom == true) 1 else -1
+        fun skipVisibleInertRows(step: Int): Int {
+            var target = position
+            while (target in 0 until count &&
                 rv.findViewHolderForAdapterPosition(target)?.itemView?.isFocusable == false
-            ) target -= dir
+            ) target += step
+            return target
         }
-        if (target !in 0 until count) return
-        val existing = rv.findViewHolderForAdapterPosition(target)
-        if (existing != null && existing.itemView.isFocusable) {
-            // the (bounded) layout manager handles keeping it in view
-            existing.itemView.requestFocus()
+        val target = skipVisibleInertRows(direction).takeIf { it in 0 until count }
+            ?: skipVisibleInertRows(-direction).takeIf { it in 0 until count }
+            ?: return null
+        val rowId = if (adapter.hasStableIds()) adapter.getItemId(target) else RecyclerView.NO_ID
+        return FocusTarget(adapter, rowId, target, towardBottom, direction, rv.rootView.findFocus(), rv.hasFocus(), generation)
+    }
+
+    private fun applyFocus(target: FocusTarget, allowScroll: Boolean, attemptsRemaining: Int = 3) {
+        if (!deferredFocus.isCurrent(target.generation) || rv.adapter !== target.adapter ||
+            !rv.isAttachedToWindow || !rv.hasWindowFocus()) return
+        val current = rv.rootView.findFocus()
+        // RecyclerView itself can briefly own focus while removing a recycled holder, but a
+        // different row, composer, or header taking focus supersedes this delayed request.
+        if (current != null && current !== target.focusAtRequest &&
+            !(current === rv && target.hadListFocus)) return
+        val adapter = target.adapter
+        val position = if (target.rowId != RecyclerView.NO_ID) {
+            stableRowPosition(target.rowId, target.originalPosition, adapter.itemCount, adapter::getItemId)
         } else {
-            val offset = if (towardBottom == true) (rv.height * 2 / 3).coerceAtLeast(0) else 0
-            lm.scrollToPositionWithOffset(target, offset)
-            rv.post {
-                val v = rv.findViewHolderForAdapterPosition(target)?.itemView
-                if (v?.isFocusable == true) v.requestFocus()
-                else rv.findViewHolderForAdapterPosition(target - dir)
-                    ?.itemView?.takeIf { it.isFocusable }?.requestFocus()
+            target.originalPosition.takeIf { allowScroll && it in 0 until adapter.itemCount } ?: return
+        }
+        if (position < 0) return
+
+        val holder = rv.findViewHolderForAdapterPosition(position)
+        if (holder != null && (target.rowId == RecyclerView.NO_ID || holder.itemId == target.rowId)) {
+            if (holder.itemView.isFocusable) {
+                if (!holder.itemView.hasFocus() && !holder.itemView.requestFocus() &&
+                    target.rowId != RecyclerView.NO_ID && attemptsRemaining > 0) {
+                    rv.postOnAnimation {
+                        applyFocus(target.copy(originalPosition = position), allowScroll = false, attemptsRemaining = attemptsRemaining - 1)
+                    }
+                }
+            } else {
+                // The stable target was laid out and turned out to be a non-interactive system row.
+                // Only try an already laid-out neighboring row, not a replacement for a removed ID.
+                sequenceOf(position + target.direction, position - target.direction)
+                    .filter { it in 0 until adapter.itemCount }
+                    .mapNotNull { rv.findViewHolderForAdapterPosition(it)?.itemView }
+                    .firstOrNull { it.isFocusable }?.requestFocus()
             }
+            return
+        }
+
+        if (target.rowId == RecyclerView.NO_ID || attemptsRemaining <= 0) return
+        if (allowScroll || position != target.originalPosition) {
+            val lm = rv.layoutManager as? LinearLayoutManager ?: return
+            val offset = if (target.towardBottom == true) (rv.height * 2 / 3).coerceAtLeast(0) else 0
+            lm.scrollToPositionWithOffset(position, offset)
+        }
+        rv.postOnAnimation {
+            applyFocus(target.copy(originalPosition = position), allowScroll = false, attemptsRemaining = attemptsRemaining - 1)
         }
     }
+
 }
 
 /** Short decelerating glide for one D-pad step: ~80-120 ms per row. */

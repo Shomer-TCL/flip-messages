@@ -41,9 +41,17 @@ object ElementActions {
         when (e.type) {
             ElementType.PHONE -> {
                 items += activity.getString(R.string.act_call) to {
-                    try {
-                        activity.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + e.value)))
-                    } catch (_: Exception) {}
+                    attemptElementDial(
+                        launch = {
+                            activity.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + e.value)))
+                        },
+                        unavailable = {
+                            if (!activity.isFinishing && !activity.isDestroyed && activity.window.decorView.isAttachedToWindow) {
+                                DsmsToast.makeText(activity, R.string.element_dial_unavailable, Toast.LENGTH_SHORT).show()
+                                show(activity, e, onMessageNumber)
+                            }
+                        },
+                    )
                 }
                 if (onMessageNumber != null) {
                     items += activity.getString(R.string.act_message) to { onMessageNumber(e.value) }

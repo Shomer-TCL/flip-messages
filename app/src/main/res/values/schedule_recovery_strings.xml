@@ -1,0 +1,7 @@
+<resources>
+    <string name="sched_inexact_warning">Exact alarm access is off. Android may run this later than the selected time.</string>
+    <string name="sched_exact_settings">Alarm access</string>
+    <string name="sched_exact_settings_unavailable">Could not open exact alarm settings.</string>
+    <string name="sched_queued">Message scheduled.</string>
+    <string name="sched_not_queued_edit">Could not schedule. Your message is still here.</string>
+</resources>

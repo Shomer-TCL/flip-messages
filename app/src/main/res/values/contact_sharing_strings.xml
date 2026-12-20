@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="contact_share_title">Choose what to share</string>
+    <string name="contact_share_one_number">Name and %1$s</string>
+    <string name="contact_share_name_only">Name only</string>
+    <string name="contact_share_full">Review full contact…</string>
+    <string name="contact_share_full_title">Review the contact attachment</string>
+    <string name="contact_share_full_body">Only attach this if you want to share all the details below.\n\n%1$s</string>
+    <string name="contact_share_photo_included">Photo included</string>
+    <string name="contact_share_attach">Attach contact</string>
+    <string name="contact_share_unavailable">Couldn’t read the contact.</string>
+</resources>

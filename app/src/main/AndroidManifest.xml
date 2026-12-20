@@ -30,11 +30,9 @@
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
-    <!-- lets "Restore" list nova-backup / nova-settings files in
-         Download that an EARLIER install wrote (after a phone reset they are
-         no longer this app's own files, so scoped storage hides them).
-         Only used for reading those folders; granted by the system image or by the
-         user in "All files access". -->
+    <!-- Optional on legacy keypad ROMs for direct-to-storage saves and
+         browsing files that the app can already access. Restore first uses a
+         system document picker and does not request this broad access. -->
     <uses-permission
         android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
@@ -116,7 +114,7 @@
 
     <application
         android:name=".App"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
@@ -142,9 +140,20 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
-        <!-- Required for the default-SMS-app role: handles sms:/mms: SENDTO/VIEW -->
         <activity
             android:name=".ui.ComposeActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".notify.NotificationOpenActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Public share and SMS role entry. The forwarding composer stays private. -->
+        <activity
+            android:name=".ui.ExternalComposeActivity"
+            android:theme="@android:style/Theme.NoDisplay"
             android:exported="true"
             android:directBootAware="true"
             android:windowSoftInputMode="adjustResize">
@@ -204,13 +213,16 @@
         <receiver
             android:name=".sms.SmsDeliverReceiver"
             android:exported="true"
-            android:directBootAware="true"
+            android:directBootAware="false"
             android:permission="android.permission.BROADCAST_SMS">
             <intent-filter>
                 <action android:name="android.provider.Telephony.SMS_DELIVER" />
             </intent-filter>
         </receiver>
 
+        <!-- Inbound receivers need credential-encrypted state. Do not accept
+             pre-unlock payloads that we cannot persist. AOSP radio defers
+             ordinary SMS and MMS WAP delivery until first unlock. -->
         <!-- 2) Incoming MMS WAP push: handled by OUR receiver, so the download
              request carries our config overrides (User-Agent). The engine's
              PushReceiver could only pass httpParams, which the platform does
@@ -220,7 +232,7 @@
         <receiver
             android:name=".sms.MmsPushReceiver"
             android:exported="true"
-            android:directBootAware="true"
+            android:directBootAware="false"
             android:permission="android.permission.BROADCAST_WAP_PUSH">
             <intent-filter>
                 <action android:name="android.provider.Telephony.WAP_PUSH_DELIVER" />
@@ -233,12 +245,12 @@
 
         <receiver
             android:name=".sms.MmsReceiver"
-            android:exported="true"
+            android:exported="false"
             android:taskAffinity="com.klinker.android.messaging.MMS_RECEIVED" />
 
         <receiver
             android:name=".sms.MmsSentReceiverImpl"
-            android:exported="true"
+            android:exported="false"
             android:taskAffinity="com.klinker.android.messaging.MMS_SENT" />
 
         <!-- 3) Respond-via-message (call screen quick responses) -->
@@ -259,17 +271,27 @@
 
         <!-- ==================== App receivers ==================== -->
 
+        <receiver android:name=".sms.MmsPushReceiver$DownloadResultReceiver" android:exported="false" />
         <receiver android:name=".sms.SmsSentStatusReceiver" android:exported="false" />
         <receiver android:name=".sms.SmsDeliveredStatusReceiver" android:exported="false" />
         <receiver android:name=".sms.ScheduledSendReceiver" android:exported="false" />
+        <activity
+            android:name=".util.ReminderOpenActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <receiver android:name=".util.ReminderReceiver" android:exported="false" />
+
+        <service android:name=".util.AutoRetryJob"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="false" />
 
         <receiver
             android:name=".sms.BootReceiver"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
 

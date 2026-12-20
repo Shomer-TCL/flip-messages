@@ -8,6 +8,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
+import coil.dispose
 import coil.load
 import coil.request.videoFrameMillis
 import kotlinx.coroutines.launch
@@ -53,6 +54,7 @@ class MessageAdapter(
     }
 
     var rows: List<MessageRow> = emptyList()
+    private val thumbnailSizes = ThumbnailSizes()
 
     /** The first message that was unread when the conversation was opened —
      *  the "New messages" line renders above it for the whole visit. */
@@ -69,12 +71,12 @@ class MessageAdapter(
                 override fun areItemsTheSame(o: Int, n: Int) =
                     old[o].msg.id == newRows[n].msg.id
                 override fun areContentsTheSame(o: Int, n: Int) =
-                    old[o].signature() == newRows[n].signature()
+                    old[o] == newRows[n]
                 override fun getChangePayload(o: Int, n: Int): Any? {
                     // if everything EXCEPT the meta line (status/time) is equal,
                     // send a lightweight payload so only the meta text updates
                     val a = old[o]; val b = newRows[n]
-                    return if (a.bodySignature() == b.bodySignature()) "meta" else null
+                    return if (messageRowMetaOnly(a, b)) "meta" else null
                 }
             }, false
         )
@@ -84,7 +86,31 @@ class MessageAdapter(
 
     override fun getItemId(position: Int): Long = rows[position].msg.id
 
-    class VH(val b: ItemMessageBinding) : androidx.recyclerview.widget.RecyclerView.ViewHolder(b.root)
+    class VH(val b: ItemMessageBinding) : androidx.recyclerview.widget.RecyclerView.ViewHolder(b.root) {
+        var cancelPress: (() -> Unit)? = null
+    }
+
+    override fun onViewDetachedFromWindow(holder: VH) {
+        holder.cancelPress?.invoke()
+        super.onViewDetachedFromWindow(holder)
+    }
+
+    override fun onViewRecycled(holder: VH) {
+        holder.cancelPress?.invoke()
+        holder.cancelPress = null
+        holder.b.attachLabel.setTag(R.id.dsms_vcard_part, null)
+        clearThumbnail(holder)
+        super.onViewRecycled(holder)
+    }
+
+    private fun clearThumbnail(holder: VH) {
+        with(holder.b.thumb) {
+            tag = null
+            dispose()
+            setImageDrawable(null)
+            foreground = null
+        }
+    }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
         val b = ItemMessageBinding.inflate(LayoutInflater.from(parent.context), parent, false)
@@ -102,25 +128,29 @@ class MessageAdapter(
             val row = rows[position]
             val m = row.msg
             val ctx = holder.itemView.context
-            val time = if (m.status == MsgStatus.SCHEDULED && m.scheduledAt != null)
+            val time = if ((MsgStatus.isPendingSchedule(m.status)) && m.scheduledAt != null)
                 ctx.getString(R.string.scheduled_for, Formatters.full(m.scheduledAt))
             else Formatters.messageStamp(m.date)
             val status = if (m.isMine) groupAwareStatus(ctx, m) else ""
             holder.b.metaLine.text = if (status.isNotBlank()) "$time \u00B7 $status" else time
             holder.b.metaLine.setTextColor(
                 when (m.status) {
-                    MsgStatus.FAILED, MsgStatus.CANCELED -> Color.RED
+                    MsgStatus.FAILED, MsgStatus.CANCELED, MsgStatus.SEND_INTERRUPTED -> Color.RED
                     else -> Color.GRAY
                 }
             )
             holder.b.iconScheduled.visibility =
-                if (m.status == MsgStatus.SCHEDULED) View.VISIBLE else View.GONE
+                if (MsgStatus.isPendingSchedule(m.status)) View.VISIBLE else View.GONE
             return
         }
         onBindViewHolder(holder, position)
     }
 
     override fun onBindViewHolder(holder: VH, position: Int) {
+        holder.cancelPress?.invoke()
+        holder.cancelPress = null
+        holder.b.attachLabel.setTag(R.id.dsms_vcard_part, null)
+        holder.itemView.onFocusChangeListener = null
         holder.itemView.isFocusable = !rows[position].isSystemLine
         holder.itemView.isClickable = !rows[position].isSystemLine
         val row = rows[position]
@@ -144,6 +174,7 @@ class MessageAdapter(
             holder.itemView.setOnKeyListener(null)
             holder.b.senderName.visibility = View.GONE
             holder.b.thumb.visibility = View.GONE
+            clearThumbnail(holder)
             holder.b.attachLabel.visibility = View.GONE
             holder.b.metaRow.visibility = View.GONE
             holder.b.reactionsLine.visibility = View.GONE
@@ -337,6 +368,12 @@ class MessageAdapter(
                 R.drawable.ic_download_small, 0, 0, 0
             )
             holder.b.body.compoundDrawablePadding = dp(6)
+        } else if (m.mmsIncomplete) {
+            holder.b.body.visibility = View.VISIBLE
+            val label = ctx.getString(R.string.mms_incomplete)
+            holder.b.body.text = if (m.body.isBlank()) label else m.body + "\n" + label
+            holder.b.body.setCompoundDrawablesWithIntrinsicBounds(0, 0, 0, 0)
+            holder.b.body.compoundDrawablePadding = 0
         } else if (m.body.isNotBlank()) {
             holder.b.body.visibility = View.VISIBLE
             holder.b.body.text = m.body
@@ -374,12 +411,14 @@ class MessageAdapter(
             // THIS part: during fast scroll the decode can complete after the
             // holder was recycled to a different row, and resizing that row
             // (then its own bind correcting it) was a visible jump loop.
-            holder.b.thumb.tag = visual.id
+            val source = ThumbnailSource.of(visual)
+            if (holder.b.thumb.tag != source) clearThumbnail(holder)
+            holder.b.thumb.tag = source
             // dims persisted at ingest beat the session cache: known before
             // the FIRST decode, so even a fresh install pre-sizes exactly
             val dims0 = if (visual.width > 0 && visual.height > 0)
                 visual.width to visual.height
-            else thumbSizeCache[visual.id]
+            else thumbnailSizes[source]
             val tw = thumbWidthFor(dims0, tmax)
             val th0 = thumbHeightFor(dims0, tmax)
             if (holder.b.thumb.layoutParams.height != th0 ||
@@ -393,9 +432,9 @@ class MessageAdapter(
                 listener(onSuccess = { _, res ->
                     val d = res.drawable
                     val dims = d.intrinsicWidth to d.intrinsicHeight
-                    val first = thumbSizeCache.put(visual.id, dims) == null &&
-                        (visual.width <= 0 || visual.height <= 0)
-                    val stale = holder.b.thumb.tag != visual.id
+                    if (holder.b.thumb.tag != source) return@listener
+                    val first = (visual.width <= 0 || visual.height <= 0) &&
+                        thumbnailSizes.remember(source, dims)
                     if (first) {
                         // legacy part (pre-dims schema): backfill the DB so
                         // every future session knows the size up front
@@ -403,10 +442,9 @@ class MessageAdapter(
                             .get(holder.itemView.context).scope.launch {
                                 com.shomer.messages.data.Repo
                                     .get(holder.itemView.context).db.parts()
-                                    .setDims(visual.id, dims.first, dims.second)
+                                    .backfillDims(source.id, source.messageId, source.path, source.size,
+                                        source.mime, dims.first, dims.second)
                             }
-                    }
-                    if (first && !stale) {
                         val w2 = thumbWidthFor(dims, tmax)
                         val h2 = thumbHeightFor(dims, tmax)
                         if (holder.b.thumb.layoutParams.height != h2 ||
@@ -418,7 +456,7 @@ class MessageAdapter(
                                 // never resize mid-scroll: the cache (and now
                                 // the DB) has the size — the next bind applies
                                 // it without shifting anything under the user
-                                if (holder.b.thumb.tag == visual.id &&
+                                if (holder.b.thumb.tag == source &&
                                     rv?.scrollState ==
                                     androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_IDLE
                                 ) {
@@ -426,9 +464,9 @@ class MessageAdapter(
                                         .layoutParams.apply { width = w2; height = h2 }
                                 }
                             }
-                        } }
+                        }
+                    }
                 })
-                size(tmax, tmax)
                 // videos: grab a frame from 1s in — frame zero is often black
                 if (visual.isVideo()) videoFrameMillis(1000)
             }
@@ -447,7 +485,7 @@ class MessageAdapter(
             }
         } else {
             holder.b.thumb.visibility = View.GONE
-            holder.b.thumb.setImageDrawable(null)
+            clearThumbnail(holder)
         }
         val nonVisual = row.parts.filter { !it.isImage() && !it.isVideo() }
         val multiNonVisual = nonVisual.size > 1
@@ -466,11 +504,6 @@ class MessageAdapter(
                 holder.b.attachLabel,
                 android.content.res.ColorStateList.valueOf(bodyColor)
             )
-            // a contact card is read in the background; remember
-            // which part this row shows so a late result can't land on a
-            // recycled row
-            holder.b.attachLabel.setTag(R.id.dsms_vcard_part,
-                if (!multiNonVisual && other != null && other.isVCard()) other.id else null)
             holder.b.attachLabel.text = when {
                 // several non-visual parts collapse to a count; the tap opens
                 // the chooser so each one is still reachable
@@ -553,16 +586,16 @@ class MessageAdapter(
             if (row.parts.isNotEmpty()) View.VISIBLE else View.GONE
         holder.b.iconLock.visibility = if (m.locked) View.VISIBLE else View.GONE
         holder.b.iconScheduled.visibility =
-            if (m.status == MsgStatus.SCHEDULED) View.VISIBLE else View.GONE
+            if (MsgStatus.isPendingSchedule(m.status)) View.VISIBLE else View.GONE
         holder.b.metaLine.textSize = prefs.timeTextSp
-        val time = if (m.status == MsgStatus.SCHEDULED && m.scheduledAt != null)
+        val time = if ((MsgStatus.isPendingSchedule(m.status)) && m.scheduledAt != null)
             ctx.getString(R.string.scheduled_for, Formatters.full(m.scheduledAt))
         else Formatters.messageStamp(m.date)
         val status = if (m.isMine) groupAwareStatus(ctx, m) else ""
         holder.b.metaLine.text = if (status.isNotBlank()) "$time \u00B7 $status" else time
         holder.b.metaLine.setTextColor(
             when (m.status) {
-                MsgStatus.FAILED, MsgStatus.CANCELED -> Color.RED
+                MsgStatus.FAILED, MsgStatus.CANCELED, MsgStatus.SEND_INTERRUPTED -> Color.RED
                 else -> Color.GRAY
             }
         )
@@ -639,83 +672,68 @@ class MessageAdapter(
             holder.b.bubbleBox.foreground = null
         }
 
-        holder.itemView.setOnClickListener {
-            val pos = holder.bindingAdapterPosition
-            if (pos != androidx.recyclerview.widget.RecyclerView.NO_POSITION) onPress(rows[pos])
-        }
-        if (rows[position].msg.isMms) {
-            holder.itemView.setOnTouchListener(null)
-            holder.itemView.setOnKeyListener(null)
-            holder.itemView.setOnLongClickListener {
-                it.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                val pos = holder.bindingAdapterPosition
-                if (pos != androidx.recyclerview.widget.RecyclerView.NO_POSITION) onHold(rows[pos])
+        fun current() = rows.getOrNull(holder.bindingAdapterPosition)?.takeIf { it.msg.id == m.id && !it.isSystemLine }
+        holder.itemView.setOnClickListener { current()?.let(onPress) }
+        holder.itemView.setOnTouchListener(null)
+        holder.itemView.setOnLongClickListener { view ->
+            current()?.let {
+                view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                onHold(it)
                 true
-            }
-        } else {
-            // SMS options open at HALF the standard long-press time, for touch
-            // and D-pad-center alike; the runnable replaces the system timing
-            holder.itemView.setOnLongClickListener(null)
-            val half = android.view.ViewConfiguration.getLongPressTimeout().toLong() / 2
-            var fired = false
-            val fire = Runnable {
-                fired = true
-                holder.itemView.isPressed = false
-                val pos = holder.bindingAdapterPosition
-                if (pos != androidx.recyclerview.widget.RecyclerView.NO_POSITION) onHold(rows[pos])
-            }
-            holder.itemView.setOnTouchListener { v, ev ->
-                when (ev.actionMasked) {
-                    android.view.MotionEvent.ACTION_DOWN -> { fired = false; v.postDelayed(fire, half); false }
-                    android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
-                        v.removeCallbacks(fire)
-                        fired && ev.actionMasked == android.view.MotionEvent.ACTION_UP
-                    }
-                    else -> false
-                }
-            }
-            holder.itemView.setOnKeyListener { v, keyCode, ev ->
-                if (!com.shomer.messages.dpad.Dpad.isOk(keyCode)) return@setOnKeyListener false
-                when {
-                    ev.action == android.view.KeyEvent.ACTION_DOWN && ev.repeatCount == 0 -> {
-                        fired = false; v.postDelayed(fire, half); false
-                    }
-                    ev.action == android.view.KeyEvent.ACTION_UP -> {
-                        v.removeCallbacks(fire); fired
-                    }
-                    else -> fired
+            } ?: false
+        }
+        var press: KeypadPressIdentity? = null
+        var fired = false
+        val fire = Runnable {
+            val view = holder.itemView
+            if (press != null && view.hasFocus() && view.hasWindowFocus() && view.isAttachedToWindow) {
+                current()?.let {
+                    fired = true
+                    view.isPressed = false
+                    view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                    onHold(it)
                 }
             }
         }
+        fun cancel() {
+            press = null
+            holder.itemView.removeCallbacks(fire)
+            holder.itemView.isPressed = false
+        }
+        holder.cancelPress = ::cancel
+        holder.itemView.setOnFocusChangeListener { _, focus -> if (!focus) cancel() }
+        holder.itemView.setOnKeyListener { view, code, ev ->
+            if (!com.shomer.messages.dpad.Dpad.isOk(code)) {
+                if (ev.action == android.view.KeyEvent.ACTION_DOWN) cancel()
+                return@setOnKeyListener false
+            }
+            when (ev.action) {
+                android.view.KeyEvent.ACTION_DOWN -> if (ev.repeatCount == 0) {
+                    cancel()
+                    if (!ev.isCanceled && current() != null && view.hasFocus() && view.hasWindowFocus()) {
+                        press = KeypadPressIdentity(code, ev.deviceId, ev.downTime)
+                        fired = false
+                        view.isPressed = true
+                        val timeout = android.view.ViewConfiguration.getLongPressTimeout().toLong()
+                        view.postDelayed(fire, if (m.isMms) timeout else timeout / 2)
+                    }
+                }
+                android.view.KeyEvent.ACTION_UP -> if (press?.acceptsRelease(code, ev.deviceId, ev.downTime, canceled = false) == true) {
+                    val tap = !fired && !ev.isCanceled && view.hasFocus() && view.hasWindowFocus() && current() != null
+                    cancel()
+                    if (tap) view.performClick()
+                }
+            }
+            true
+        }
+
     }
 
 }
 
-/** Content fingerprint for DiffUtil: any field the row DISPLAYS. When two
- *  rows share an id but differ here, exactly that row rebinds. */
-fun MessageRow.signature(): String = buildString {
-    append(msg.status); append('|')
-    append(msg.body); append('|')
-    append(msg.date); append('|')
-    append(msg.locked); append('|')
-    append(msg.scheduledAt ?: 0L); append('|')
-    append(parts.size); append('|')
-    append(MessageReactions.summarize(reactions))
-}
-
-/** Signature of everything the full bind renders EXCEPT the meta line, so a
- *  status/time-only change can be applied as a partial update (no flash). */
-fun MessageRow.bodySignature(): String = buildString {
-    append(msg.body); append('|')
-    append(msg.locked); append('|')
-    append(parts.size); append('|')
-    append(msg.isMine); append('|')
-    append(MessageReactions.summarize(reactions))
-}
-
 fun MessageRow.toReactionItem(): MessageReactions.Item {
     val skip = isSystemLine ||
-        msg.status == MsgStatus.SCHEDULED ||
+        MsgStatus.isPendingSchedule(msg.status) ||
         msg.status == MsgStatus.NOTE ||
         com.shomer.messages.data.MmsStub.isStub(msg.body)
     return MessageReactions.Item(
@@ -791,7 +809,8 @@ private fun groupAwareStatus(
     m: com.shomer.messages.data.MessageEntity
 ): String {
     val rs = m.recipientStatuses
-    if (rs.isBlank()) return Sender.statusLabel(ctx, m.status)
+    if (rs.isBlank() || m.status == MsgStatus.SEND_UNCONFIRMED || m.status == MsgStatus.SEND_INTERRUPTED)
+        return Sender.statusLabel(ctx, m.status)
     // two formats share this field: D/R letters (MMS reports) and numeric
     // per-recipient statuses (SMS broadcast) — count both. Own-number entries
     // (legacy sends put the sender into the map) don't count as recipients.
@@ -862,84 +881,96 @@ private fun onColor(fill: Int): Int =
     if (androidx.core.graphics.ColorUtils.calculateLuminance(fill) < 0.5) Color.WHITE
     else 0xDE000000.toInt()
 
-/** contact cards used to be read from disk and their photo decoded
- *  on the main thread every time the bubble came on screen (stutter). Now
- *  the card is read once on a background thread and kept per part id; the
- *  row shows the file name for that first moment. */
+/** Compute a content identity on the worker before taking anything from the cache.
+ * A restored database can reuse both ids and file paths. Only exact bytes match,
+ * and the completion is accepted only by the individual bind that requested it. */
 private object VCardCache {
-    private val cache = android.util.LruCache<Long, CharSequence>(24)
-    private val pending = HashSet<Long>()
-    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private data class Key(val digest: String, val displayName: String, val densityDpi: Int)
+    private val cache = android.util.LruCache<Key, CharSequence>(24)
+    private val worker = java.util.concurrent.ThreadPoolExecutor(
+        1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+        java.util.concurrent.ArrayBlockingQueue<Runnable>(32),
+        java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy()
+    )
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
     fun summary(ctx: android.content.Context, part: PartEntity, label: android.widget.TextView): CharSequence {
-        cache.get(part.id)?.let { return it }
-        if (pending.add(part.id)) {
-            val app = ctx.applicationContext
-            worker.execute {
-                val built = try { vcardSummary(app, part) } catch (_: Throwable) { part.fileName }
-                main.post {
-                    pending.remove(part.id)
-                    cache.put(part.id, built)
-                    // only if the row still shows this card
-                    if (label.getTag(R.id.dsms_vcard_part) == part.id) label.text = built
-                }
+        val token = Any()
+        label.setTag(R.id.dsms_vcard_part, token)
+        val view = java.lang.ref.WeakReference(label)
+        val app = ctx.applicationContext
+        worker.execute {
+            if (view.get() == null) return@execute
+            val built = try {
+                val eligible = ComposeAttachments.ownedPart(app, part.filePath)
+                val bytes = eligible?.inputStream()?.use(VCardPreviewPolicy::readBounded)
+                    ?: return@execute
+                val key = Key(android.util.Base64.encodeToString(VCardPreviewPolicy.digest(bytes),
+                    android.util.Base64.NO_WRAP), part.fileName, app.resources.displayMetrics.densityDpi)
+                cache.get(key) ?: vcardSummary(app, bytes, part.fileName).also { cache.put(key, it) }
+            } catch (_: Exception) {
+                return@execute // filename is already shown
             }
-        } else {
-            // a second row for the same part: refresh it too when ready
-            worker.execute {
-                main.post {
-                    cache.get(part.id)?.let { if (label.getTag(R.id.dsms_vcard_part) == part.id) label.text = it }
-                }
+            main.post {
+                val live = view.get() ?: return@post
+                if (live.getTag(R.id.dsms_vcard_part) === token) live.text = built
             }
         }
         return part.fileName
     }
 }
 
-/** name / numbers / emails pulled from a tiny .vcf for the in-bubble card —
- *  lines prefixed with small line icons (no emoji). Background thread only. */
-private fun vcardSummary(ctx: android.content.Context, part: PartEntity): CharSequence {
+/** Extract only vCard display fields and a bounded thumbnail; no remote picture lookup. */
+private fun vcardSummary(ctx: android.content.Context, bytes: ByteArray, fileName: String): CharSequence {
     return try {
-        val raw = java.io.File(part.filePath).readText().take(120000)
-        // unfold per RFC 6350: continuation lines start with a space/tab
-        val text = raw.replace("\r\n", "\n").replace("\n ", "").replace("\n\t", "")
-        val name = text.lineSequence()
-            .firstOrNull { it.startsWith("FN", ignoreCase = true) }
-            ?.substringAfter(':')?.trim()
-        // every number and email on its own line (user request; was 2/1)
-        val tels = text.lineSequence()
-            .filter { it.startsWith("TEL", ignoreCase = true) }
-            .mapNotNull { it.substringAfter(':').trim().takeIf { t -> t.isNotBlank() } }
-            .take(8).toList()
-        val emails = text.lineSequence()
-            .filter { it.startsWith("EMAIL", ignoreCase = true) }
-            .mapNotNull { it.substringAfter(':').trim().takeIf { e -> e.isNotBlank() } }
-            .take(8).toList()
+        val text = bytes.toString(Charsets.UTF_8).replace("\r\n", "\n")
+            .replace("\n ", "").replace("\n\t", "")
+        fun values(key: String, cap: Int): List<String> = text.lineSequence()
+            .filter { VCardPreviewPolicy.property(it).equals(key, ignoreCase = true) }
+            .map { VCardPreviewPolicy.propertyValue(it).take(240) }
+            .filter { it.isNotBlank() }.take(cap).toList()
+        val name = values("FN", 1).firstOrNull()
+        val tels = values("TEL", 8)
+        val emails = values("EMAIL", 8)
         val sb = android.text.SpannableStringBuilder()
         // contact photo, when the card carries one (base64-embedded)
         try {
             val photoLine = text.lineSequence().firstOrNull {
-                it.startsWith("PHOTO", ignoreCase = true) &&
-                    (it.contains("ENCODING=B", true) || it.contains("BASE64", true) ||
-                     it.contains(";base64,", true))
+                VCardPreviewPolicy.property(it).equals("PHOTO", ignoreCase = true) &&
+                    (it.contains("ENCODING=B", true) || it.contains(";base64,", true))
             }
-            val b64 = photoLine?.substringAfter(':')?.substringAfter("base64,")?.trim()
+            val b64 = photoLine?.let(VCardPreviewPolicy::propertyValue)
+                ?.let { data -> data.substringAfter("base64,", data) }
             if (!b64.isNullOrBlank()) {
-                val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-                val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                if (bmp != null) {
-                    val size = (48 * ctx.resources.displayMetrics.density).toInt()
-                    val scaled = android.graphics.Bitmap.createScaledBitmap(bmp, size, size, true)
-                    val at = sb.length
-                    sb.append("\u2000")
-                    sb.setSpan(android.text.style.ImageSpan(ctx, scaled),
-                        at, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    sb.append('\n')
+                val image = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                val size = (48 * ctx.resources.displayMetrics.density).toInt().coerceIn(1, 192)
+                if (image.size <= VCardPreviewPolicy.MAX_EMBEDDED_IMAGE_BYTES) {
+                    val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeByteArray(image, 0, image.size, opts)
+                    val sample = VCardPreviewPolicy.imageSample(opts.outWidth, opts.outHeight, size)
+                    if (sample != null) {
+                        opts.inJustDecodeBounds = false
+                        opts.inSampleSize = sample
+                        val bmp = android.graphics.BitmapFactory.decodeByteArray(image, 0, image.size, opts)
+                        if (bmp != null) {
+                            // Bound the actual returned dimensions too (some codecs
+                            // can round the requested downsample differently).
+                            if (bmp.width > size * 4 || bmp.height > size * 4) bmp.recycle()
+                            else {
+                                val scaled = android.graphics.Bitmap.createScaledBitmap(bmp, size, size, true)
+                                if (scaled !== bmp) bmp.recycle()
+                                val at = sb.length
+                                sb.append("\u2000")
+                                sb.setSpan(android.text.style.ImageSpan(ctx, scaled),
+                                    at, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                                sb.append('\n')
+                            }
+                        }
+                    }
                 }
             }
-        } catch (_: Exception) { /* photo is decoration; the card still renders */ }
-        sb.append(name ?: part.fileName)
+        } catch (_: Exception) { /* a broken photo does not hide the card text */ }
+        sb.append(name ?: fileName)
         fun iconLine(iconRes: Int, value: String) {
             sb.append('\n')
             val at = sb.length
@@ -956,7 +987,7 @@ private fun vcardSummary(ctx: android.content.Context, part: PartEntity): CharSe
         tels.forEach { iconLine(com.shomer.messages.R.drawable.ic_phone_line, it) }
         emails.forEach { iconLine(com.shomer.messages.R.drawable.ic_mail_line, it) }
         sb
-    } catch (_: Exception) { part.fileName }
+    } catch (_: Exception) { fileName }
 }
 
 /** Rounded rectangle with a small tail on the outer SIDE, near the top —
@@ -1110,10 +1141,6 @@ class BottomTailBubbleDrawable(
     @Deprecated("Deprecated in Java")
     override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
 }
-
-// picture intrinsic sizes learned at first decode, so rebinding rows during
-// scroll can pre-size exactly and never shift the layout (session-scoped)
-private val thumbSizeCache = HashMap<Long, Pair<Int, Int>>()
 
 private fun thumbHeightFor(dims: Pair<Int, Int>?, tmax: Int): Int {
     val (w, h) = dims ?: return tmax

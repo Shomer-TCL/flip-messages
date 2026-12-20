@@ -11,10 +11,11 @@ import com.shomer.messages.ui.settings.SettingsActivity
 
 /** A keypad-first setting index, independent of private message search. */
 class SettingsSearchActivity : BaseActivity() {
-    data class Entry(val xml: Int, val key: String, val title: String, val detail: String)
+    data class Entry(val xml: Int, val screenTitle: Int, val key: String, val title: String, val detail: String)
     private val entries = ArrayList<Entry>()
     private var openedSetting = false
-    private var queryBeforeEdit = ""
+    private var submittedQuery: String? = null
+    private var searchField: EditText? = null
     private var resultsList: ListView? = null
 
     // one row per Up/Down press on the results; at the top, Up goes back to the field
@@ -28,7 +29,12 @@ class SettingsSearchActivity : BaseActivity() {
         if (openedSetting) recreate()
     }
     override fun onSaveInstanceState(out: Bundle) {
-        out.putString("query", queryBeforeEdit)
+        out.putString("submitted_query", submittedQuery)
+        out.putString("draft_query", searchField?.text?.toString())
+        val list = resultsList
+        if (list?.hasFocus() == true && list.selectedItemPosition >= 0) {
+            out.putString("selected_setting", (list.selectedItem as? Entry)?.key)
+        }
         super.onSaveInstanceState(out)
     }
     override fun onCreate(state: Bundle?) {
@@ -36,6 +42,7 @@ class SettingsSearchActivity : BaseActivity() {
         val b = com.shomer.messages.databinding.ActivitySearchBinding.inflate(layoutInflater)
         setContentView(b.root)
         b.searchInput.hint = "Find a setting"
+        searchField = b.searchInput
         b.btnBack.visibility = View.GONE
         b.btnSearchGo.visibility = View.GONE
         val list = ListView(this).apply { divider = null; Dpad.clearSelector(this) }
@@ -45,8 +52,22 @@ class SettingsSearchActivity : BaseActivity() {
         b.resultList.visibility = View.GONE
         val sp = PreferenceManager.getDefaultSharedPreferences(this)
         val ns = "http://schemas.android.com/apk/res/android"
-        val screens = listOf(R.xml.preferences, R.xml.preferences_advanced, R.xml.preferences_advanced_display, R.xml.preferences_messages, R.xml.preferences_delivery, R.xml.preferences_message_color, R.xml.preferences_mms_advanced, R.xml.preferences_softkeys, R.xml.preferences_notifications, R.xml.preferences_appearance, R.xml.preferences_blocked, R.xml.preferences_storage, R.xml.preferences_backup)
-        for (id in screens) resources.getXml(id).use { parser ->
+        val screens = listOf(
+            R.xml.preferences to R.string.st_settings,
+            R.xml.preferences_advanced to R.string.st_advanced,
+            R.xml.preferences_advanced_display to R.string.st_more_display,
+            R.xml.preferences_messages to R.string.st_messages,
+            R.xml.preferences_delivery to R.string.st_reports,
+            R.xml.preferences_message_color to R.string.st_message_colors,
+            R.xml.preferences_mms_advanced to R.string.st_carrier,
+            R.xml.preferences_softkeys to R.string.st_keys,
+            R.xml.preferences_notifications to R.string.st_notifications,
+            R.xml.preferences_appearance to R.string.st_appearance,
+            R.xml.preferences_blocked to R.string.st_blocked,
+            R.xml.preferences_storage to R.string.st_storage,
+            R.xml.preferences_backup to R.string.st_backup,
+        )
+        for ((id, screenTitle) in screens) resources.getXml(id).use { parser ->
             while (parser.next() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
                 if (parser.eventType != org.xmlpull.v1.XmlPullParser.START_TAG) continue
                 val key = parser.getAttributeValue(ns, "key") ?: continue
@@ -70,12 +91,16 @@ class SettingsSearchActivity : BaseActivity() {
                     val i = resources.getStringArray(values).indexOf(stored)
                     resources.getStringArray(labels).getOrNull(i) ?: stored
                 } else when (stored) { "true" -> "On"; "false" -> "Off"; else -> stored }
-                entries.add(Entry(id, key, title, listOf(value, text("summary").replace("%s", value)).filter { it.isNotBlank() }.distinct().joinToString(" — ")))
+                entries.add(Entry(id, screenTitle, key, title, listOf(value, text("summary").replace("%s", value)).filter { it.isNotBlank() }.distinct().joinToString(" — ")))
             }
         }
         var shown = emptyList<Entry>()
-        fun search() {
-            val q = b.searchInput.text.toString().trim()
+        fun search(
+            q: String = b.searchInput.text.toString().trim(),
+            restoreKey: String? = null,
+            focusResults: Boolean = true,
+        ) {
+            submittedQuery = q
             shown = entries.filter { q.isBlank() || (it.title + " " + it.detail).contains(q, true) }.distinctBy { it.key }
             list.adapter = object : ArrayAdapter<Entry>(this, android.R.layout.simple_list_item_2, android.R.id.text1, shown) {
                 override fun getView(pos: Int, old: View?, parent: android.view.ViewGroup): View {
@@ -86,22 +111,32 @@ class SettingsSearchActivity : BaseActivity() {
                     return v
                 }
             }
-            if (shown.isNotEmpty()) { list.requestFocus(); list.setSelection(0) }
+            // The shared layout already supplies a localized message for no results.
+            b.emptyLabel.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
+            list.visibility = if (shown.isEmpty()) View.GONE else View.VISIBLE
+            if (shown.isEmpty() && focusResults) b.searchInput.requestFocus()
+            if (shown.isNotEmpty() && focusResults) {
+                val position = shown.indexOfFirst { it.key == restoreKey }.coerceAtLeast(0)
+                list.requestFocus()
+                list.setSelection(position)
+            }
         }
         list.setOnItemClickListener { _, _, pos, _ ->
             val e = shown[pos]
-            queryBeforeEdit = b.searchInput.text.toString()
             openedSetting = true
             startActivity(Intent(this, SettingsActivity::class.java)
                 .putExtra(SettingsActivity.SettingsFragment.ARG_XML, e.xml)
+                .putExtra(SettingsActivity.SettingsFragment.ARG_TITLE, e.screenTitle)
                 .putExtra("focus_preference", e.key))
         }
         b.searchInput.setOnEditorActionListener { _, _, _ -> search(); true }
         softkeys = Softkeys(this, b.softkeyBar).also { it.set("Back", "Select", "Search",
             onLeft = { finish() }, onCenter = { if (list.hasFocus() && list.selectedItemPosition >= 0) list.performItemClick(list.selectedView, list.selectedItemPosition, 0) else search() }, onRight = { search() }) }
         ThemeUtils.applyFocusHighlight(b.searchInput)
-        val restored = state?.getString("query").orEmpty()
-        if (restored.isNotEmpty()) { b.searchInput.setText(restored); search() }
-        else b.searchInput.requestFocus()
+        state?.getString("draft_query")?.let { b.searchInput.setText(it) }
+        val restoredKey = state?.getString("selected_setting")
+        val restoredQuery = state?.getString("submitted_query")
+        if (restoredQuery != null) search(restoredQuery, restoredKey, focusResults = restoredKey != null)
+        if (restoredKey == null || shown.isEmpty()) b.searchInput.requestFocus()
     }
 }

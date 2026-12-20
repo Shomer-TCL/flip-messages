@@ -50,7 +50,13 @@ object TonePicker {
             // tones not enumerable on this device; Default and Silent still offered
         }
 
-        var selected = values.indexOf(current).coerceAtLeast(0)
+        val initial = tonePickerSelection(values, current)
+        if (initial.retainUnlisted) {
+            labels.add(initial.index, activity.getString(R.string.tone_keep_current))
+            values.add(initial.index, current)
+        }
+        val preserveRow = initial.index.takeIf { initial.retainUnlisted }
+        var selected = initial.index
         var preview: Ringtone? = null
         fun stopPreview() {
             try { preview?.stop() } catch (_: Exception) {}
@@ -62,6 +68,7 @@ object TonePicker {
             .setSingleChoiceItems(labels.toTypedArray(), selected) { d, which ->
                 selected = which
                 stopPreview()
+                if (which == preserveRow) return@setSingleChoiceItems
                 val v = values[which]
                 if (v == "__file__") {
                     // its own entry: picking it opens the file chooser right
@@ -85,7 +92,7 @@ object TonePicker {
                 }
             }
             .setPositiveButton(R.string.save) { _, _ ->
-                onPicked(values.getOrElse(selected) { "" })
+                onPicked(tonePickerValue(values, selected, current))
             }
             .setNegativeButton(android.R.string.cancel, null)
             .create()

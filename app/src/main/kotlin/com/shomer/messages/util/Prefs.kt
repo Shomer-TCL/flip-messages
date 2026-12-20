@@ -151,30 +151,257 @@ class Prefs(context: Context) {
     // phantom duplicate messages. Opt-in, with that warning in Settings.
     val requestReadReports: Boolean get() = sp.getBoolean("request_read_reports", false)
     // answer other people's read-report requests when the user reads
-    val respondReadReports: Boolean get() = sp.getBoolean("respond_read_reports", true)
+    val respondReadReports: Boolean get() = sp.getBoolean("respond_read_reports_opt_in", false)
     // center D-pad key = Send while the cursor is in the message box
     val sendOnLeft: Boolean get() = sp.getBoolean("send_on_left", false)
     val saveToSd: Boolean get() = sp.getBoolean("save_to_sd", false)
     /** Chats with unread messages sit at the top (under pinned) until read. */
     val unreadOnTop: Boolean get() = sp.getBoolean("unread_on_top", true)
-    var autoRetryIds: Set<String>
-        get() = sp.getStringSet("auto_retry_ids", emptySet()) ?: emptySet()
-        set(v) = sp.edit().putStringSet("auto_retry_ids", v).apply()
     var learnedNumbersReset: Boolean
         get() = sp.getBoolean("learned_numbers_reset_v99", false)
         set(v) = sp.edit().putBoolean("learned_numbers_reset_v99", v).apply()
     // typed digits in the recipient box also match names by keypad letters
     val t9ContactMatch: Boolean get() = sp.getBoolean("t9_contact_match", true)
-    // per-conversation compose drafts, autosaved on leaving the thread
-    fun draft(convoId: Long): String = sp.getString("draft_$convoId", "") ?: ""
-    fun draftAttachments(convoId: Long): String = sp.getString("draft_att_$convoId", "") ?: ""
-    fun setDraftAttachments(convoId: Long, v: String) {
-        if (v.isBlank()) sp.edit().remove("draft_att_$convoId").apply()
-        else sp.edit().putString("draft_att_$convoId", v).apply()
+    internal data class StoredDraft(
+        val text: String,
+        val attachments: String,
+        val start: Int,
+        val end: Int,
+        val generation: Long,
+        val recipients: String?,
+        val recipientQuery: String,
+        val groupMode: Int?
+    ) {
+        val hasContent: Boolean get() = text.isNotEmpty() || attachments.isNotEmpty() ||
+            !recipients.isNullOrEmpty() || recipientQuery.isNotEmpty()
     }
-    fun setDraft(convoId: Long, v: String) {
-        if (v.isBlank()) sp.edit().remove("draft_$convoId").apply()
-        else sp.edit().putString("draft_$convoId", v).apply()
+
+    internal fun storedDraft(convoId: Long): StoredDraft = synchronized(draftGuard) {
+        val text = sp.getString("draft_$convoId", "").orEmpty()
+        val start = sp.getInt("draft_start_$convoId", text.length).coerceIn(0, text.length)
+        val end = sp.getInt("draft_end_$convoId", start).coerceIn(0, text.length)
+        StoredDraft(text, sp.getString("draft_att_$convoId", "").orEmpty(), start, end,
+            sp.getLong("draft_generation_$convoId", 0L),
+            sp.getString("draft_recipients_$convoId", null),
+            sp.getString("draft_recipient_query_$convoId", "").orEmpty(),
+            sp.getInt("draft_group_mode_$convoId", -1).takeIf { it >= 0 })
+    }
+
+    internal fun pendingThreadShare(id: Long): String? = synchronized(draftGuard) {
+        sp.getString("thread_share_$id", null)
+    }
+
+    /** At most one pending share per destination. Never replace a previous delivery. */
+    internal fun stageThreadShare(id: Long, payload: String): Boolean = synchronized(draftGuard) {
+        val key = "thread_share_$id"
+        if (sp.contains(key) || sp.all.keys.count { it.startsWith("thread_share_") } >= 4) return@synchronized false
+        if (sp.edit().putString(key, payload).commit()) true
+        else { sp.edit().remove(key).commit(); false }
+    }
+
+    internal fun clearThreadShare(id: Long, expected: String): Boolean = synchronized(draftGuard) {
+        val key = "thread_share_$id"
+        if (sp.getString(key, null) != expected) return@synchronized false
+        if (sp.edit().remove(key).commit()) true
+        else { sp.edit().putString(key, expected).commit(); false }
+    }
+
+    /** Commit ownership and the draft in the same write. Reopening cannot insert a second copy. */
+    internal fun adoptThreadShare(
+        id: Long, expected: String, generation: Long, text: String, attachments: String
+    ): Long? = synchronized(draftGuard) {
+        val key = "thread_share_$id"
+        val old = storedDraft(id)
+        if (sp.getString(key, null) != expected || old.generation != generation || old.hasContent) return@synchronized null
+        val next = generation + 1
+        val editor = sp.edit().remove(key).putLong("draft_generation_$id", next)
+            .putString("draft_$id", text).putString("draft_att_$id", attachments)
+            .putInt("draft_start_$id", text.length).putInt("draft_end_$id", text.length)
+        if (editor.commit()) next else {
+            sp.edit().putString(key, expected).putLong("draft_generation_$id", generation)
+                .putString("draft_$id", old.text).putString("draft_att_$id", old.attachments)
+                .putInt("draft_start_$id", old.start).putInt("draft_end_$id", old.end).commit()
+            null
+        }
+    }
+
+    internal fun isThreadShareStaged(token: String): Boolean = synchronized(draftGuard) {
+        sp.all.any { (k, v) -> k.startsWith("thread_share_") && v is String &&
+            v.startsWith(token + ":") }
+    }
+
+    /** The compression cleanup may act only while no stored draft names the exact file. */
+    internal fun ifNoDraftPartReference(path: String, action: () -> Boolean): Boolean =
+        synchronized(draftGuard) {
+            val referenced = sp.all.any { (key, value) ->
+                key.startsWith("draft_att_") && value is String &&
+                    value.lineSequence().any { it.substringBefore('\u0001') == path }
+            }
+            !referenced && action()
+        }
+
+    fun draft(convoId: Long): String = storedDraft(convoId).text
+    fun draftAttachments(convoId: Long): String = storedDraft(convoId).attachments
+
+    internal fun saveDraftSnapshot(
+        convoId: Long, generation: Long, text: String, attachments: String, start: Int, end: Int,
+        recipients: String? = null, recipientQuery: String = "", groupMode: Int? = null,
+        expected: StoredDraft? = null,
+    ): Boolean = synchronized(draftGuard) {
+        val current = storedDraft(convoId)
+        if (current.generation != generation || expected != null && current != expected) return@synchronized false
+        sp.edit().putString("draft_$convoId", text).putString("draft_att_$convoId", attachments)
+            .putInt("draft_start_$convoId", start.coerceIn(0, text.length))
+            .putInt("draft_end_$convoId", end.coerceIn(0, text.length))
+            .apply {
+                if (recipients != null) {
+                    putString("draft_recipients_$convoId", recipients)
+                    putString("draft_recipient_query_$convoId", recipientQuery)
+                    if (groupMode != null) putInt("draft_group_mode_$convoId", groupMode)
+                }
+            }.apply()
+        true
+    }
+
+    /** Import can only occupy an empty slot. Bump its generation so a composer
+     * that opened before the restore cannot overwrite the newly restored draft. */
+    internal enum class DraftInstall { INSTALLED, KEPT_LOCAL, WRITE_FAILED }
+
+    internal fun installDraftIfEmpty(
+        convoId: Long, text: String, attachments: String, start: Int, end: Int,
+        recipients: String?, recipientQuery: String, groupMode: Int?, durable: Boolean = false
+    ): Boolean = installDraftResult(convoId, text, attachments, start, end, recipients,
+        recipientQuery, groupMode, durable) == DraftInstall.INSTALLED
+
+    internal fun installDraftResult(
+        convoId: Long, text: String, attachments: String, start: Int, end: Int,
+        recipients: String?, recipientQuery: String, groupMode: Int?, durable: Boolean
+    ): DraftInstall = synchronized(draftGuard) {
+        val current = storedDraft(convoId)
+        if (current.hasContent) return@synchronized DraftInstall.KEPT_LOCAL
+        val editor = sp.edit().putLong("draft_generation_$convoId", current.generation + 1L)
+            .putString("draft_$convoId", text).putString("draft_att_$convoId", attachments)
+            .putInt("draft_start_$convoId", start.coerceIn(0, text.length))
+            .putInt("draft_end_$convoId", end.coerceIn(0, text.length))
+            .putString("draft_recipients_$convoId", recipients)
+            .putString("draft_recipient_query_$convoId", recipientQuery)
+            .putInt("draft_group_mode_$convoId", groupMode ?: -1)
+        if (!durable) {
+            editor.apply()
+            DraftInstall.INSTALLED
+        } else if (editor.commit()) DraftInstall.INSTALLED
+        else {
+            // Failed commit changes SharedPreferences' in-memory map before
+            // returning false. Restore the prior empty slot under the same lock.
+            sp.edit().putLong("draft_generation_$convoId", current.generation)
+                .putString("draft_$convoId", current.text)
+                .putString("draft_att_$convoId", current.attachments)
+                .putInt("draft_start_$convoId", current.start)
+                .putInt("draft_end_$convoId", current.end)
+                .putString("draft_recipients_$convoId", current.recipients)
+                .putString("draft_recipient_query_$convoId", current.recipientQuery)
+                .putInt("draft_group_mode_$convoId", current.groupMode ?: -1).commit()
+            DraftInstall.WRITE_FAILED
+        }
+    }
+
+    /** Invalidate open composers after an explicit deletion or successful send. */
+    internal fun invalidateDraft(convoId: Long, expectedGeneration: Long? = null): Boolean = synchronized(draftGuard) {
+        val current = storedDraft(convoId)
+        if (expectedGeneration != null && current.generation != expectedGeneration) return@synchronized false
+        val next = current.generation + 1L
+        sp.edit().remove("draft_$convoId").remove("draft_att_$convoId")
+            .remove("draft_start_$convoId").remove("draft_end_$convoId")
+            .remove("draft_recipients_$convoId").remove("draft_recipient_query_$convoId")
+            .remove("draft_group_mode_$convoId")
+            .putLong("draft_generation_$convoId", next).apply()
+        true
+    }
+
+    /**
+     * Publish the exact editor buffer and its receipt marker in one commit. The
+     * caller already owns the live generation and the private journal; a
+     * changed shared snapshot is not ours to replace.
+     */
+    internal fun pinComposeDraft(id: Long, expected: StoredDraft, token: String,
+                                 submitted: StoredDraft): Boolean = synchronized(draftGuard) {
+        val old = storedDraft(id)
+        val origin = sp.getString("draft_admission_origin_$id", null)
+        if (old.generation != submitted.generation || old.generation != expected.generation ||
+            old != expected || origin?.startsWith("pin:") == true && origin != "pin:$token") return@synchronized false
+        commitRecoveredComposeDraft(id, submitted, "pin:$token", old)
+    }
+
+    /** A committed send retires its old generation, never another editor's changed payload. */
+    internal fun disposeAcceptedComposeDraft(id: Long, generation: Long, token: String, text: String,
+                                             attachments: String, recipients: String, mode: Int): Boolean = synchronized(draftGuard) {
+        val old = storedDraft(id)
+        if (old.generation > generation) {
+            return@synchronized sp.edit().putLong("draft_generation_$id", old.generation).commit()
+        }
+        if (old.generation != generation || generation == Long.MAX_VALUE ||
+            sp.getString("draft_admission_origin_$id", null) != "pin:$token") return@synchronized false
+        val matches = old.text == text && old.attachments == attachments && old.recipients == recipients &&
+            old.recipientQuery.isEmpty() && old.groupMode == mode
+        val next = if (!old.hasContent || matches)
+            StoredDraft("", "", 0, 0, generation + 1, null, "", null)
+        else old.copy(generation = generation + 1)
+        commitRecoveredComposeDraft(id, next, null, old)
+    }
+
+    /** Move a known rejected private draft into durable editable ownership, without replacing another draft. */
+    internal fun recoverRejectedComposeDraft(id: Long, token: String, state: StoredDraft,
+                                             existingGeneration: Long? = null): Long? =
+        synchronized(draftGuard) {
+            val old = storedDraft(id)
+            val key = "draft_admission_origin_$id"
+            val origin = sp.getString(key, null)
+            if (origin == "recovered:$token" && old.copy(generation = state.generation) == state)
+                return@synchronized old.generation
+            val matchesOwnedDraft = old.generation == existingGeneration && origin == "pin:$token" &&
+                old.text == state.text && old.attachments == state.attachments &&
+                old.recipients == state.recipients && old.recipientQuery == state.recipientQuery &&
+                old.groupMode == state.groupMode
+            if (old.generation == Long.MAX_VALUE || old.hasContent && !matchesOwnedDraft)
+                return@synchronized null
+            val next = state.copy(generation = old.generation + 1)
+            if (commitRecoveredComposeDraft(id, next, "recovered:$token", old)) next.generation else null
+        }
+
+    internal fun isRecoveredComposeDraft(id: Long, token: String): Boolean = synchronized(draftGuard) {
+        sp.getString("draft_admission_origin_$id", null) == "recovered:$token"
+    }
+
+    internal fun releaseRejectedComposePin(id: Long, generation: Long, token: String): Boolean =
+        synchronized(draftGuard) {
+            val current = storedDraft(id)
+            if (current.generation != generation ||
+                sp.getString("draft_admission_origin_$id", null) != "pin:$token") return@synchronized true
+            commitRecoveredComposeDraft(id, current, null, current)
+        }
+
+    private fun commitRecoveredComposeDraft(
+        id: Long, next: StoredDraft, token: String?, old: StoredDraft
+    ): Boolean {
+        val key = "draft_admission_origin_$id"
+        val oldToken = sp.getString(key, null)
+        fun write(draft: StoredDraft, origin: String?) = sp.edit()
+            .putLong("draft_generation_$id", draft.generation)
+            .putString("draft_$id", draft.text).putString("draft_att_$id", draft.attachments)
+            .putInt("draft_start_$id", draft.start).putInt("draft_end_$id", draft.end)
+            .putString("draft_recipients_$id", draft.recipients)
+            .putString("draft_recipient_query_$id", draft.recipientQuery)
+            .putInt("draft_group_mode_$id", draft.groupMode ?: -1)
+            .putString(key, origin).commit()
+        if (write(next, token)) return true
+        // Failed commit also changes SharedPreferences' in-memory map.
+        write(old, oldToken)
+        return false
+    }
+
+    fun setDraft(convoId: Long, value: String) = synchronized(draftGuard) {
+        val current = storedDraft(convoId)
+        saveDraftSnapshot(convoId, current.generation, value, current.attachments, value.length, value.length)
     }
 
     // "tid:messageId" pairs for telephony rows that are broadcast copies —
@@ -353,6 +580,7 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putLong("contacts_refreshed_at", v).apply()
 
     companion object {
+        private val draftGuard = Any()
         const val KEY_DB_REBUILT = "db_rebuilt"
         @Volatile private var instance: Prefs? = null
         fun get(context: Context): Prefs = instance ?: synchronized(this) {

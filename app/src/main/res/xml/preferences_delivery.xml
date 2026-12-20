@@ -19,10 +19,10 @@
     <SwitchPreferenceCompat
         app:singleLineTitle="false"
         app:iconSpaceReserved="false"
-        android:key="respond_read_reports"
+        android:key="respond_read_reports_opt_in"
         android:title="@string/pref_respond_read"
         android:summary="@string/pref_respond_read_summary"
-        android:defaultValue="true" />
+        android:defaultValue="false" />
     <SwitchPreferenceCompat
         app:singleLineTitle="false"
         app:iconSpaceReserved="false"

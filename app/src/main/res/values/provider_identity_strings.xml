@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="delete_phone_copy_kept">Removed here. The phone’s original copy could not be safely deleted.</string>
+</resources>

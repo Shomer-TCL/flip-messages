@@ -2,6 +2,7 @@ package com.shomer.messages.util
 
 import android.content.Context
 import java.io.File
+import java.io.RandomAccessFile
 
 /**
  * A tiny on-device diagnostic log. Records crashes and key send/receive events
@@ -12,7 +13,8 @@ object DiagLog {
 
     private const val MAX_BYTES = 64 * 1024
 
-    fun file(context: Context): File = File(context.filesDir, "novalox-log.txt")
+    // Do not export old files that may contain raw addresses.
+    fun file(context: Context): File = File(context.filesDir, "messages-log-v2.txt")
 
     // writes happen off the calling thread — the diagnostics must not add
     // the very main-thread I/O jank they exist to find. Crashes still write
@@ -24,11 +26,15 @@ object DiagLog {
 
     fun log(context: Context, tag: String, message: String) {
         val app = context.applicationContext
-        writeHandler.post { logSync(app, tag, message) }
+        val safe = DiagnosticRedaction.clean(message)
+        writeHandler.post { writeSafe(app, tag, safe) }
     }
 
+    fun logSync(context: Context, tag: String, message: String) =
+        writeSafe(context, tag, DiagnosticRedaction.clean(message))
+
     @Synchronized
-    fun logSync(context: Context, tag: String, message: String) {
+    private fun writeSafe(context: Context, tag: String, message: String) {
         try {
             val f = file(context)
             val stamp = android.text.format.DateFormat.format(
@@ -36,9 +42,12 @@ object DiagLog {
             )
             f.appendText("[$stamp] $tag: $message\n")
             if (f.length() > MAX_BYTES) {
-                // keep the newest half
-                val text = f.readText()
-                f.writeText(text.substring(text.length / 2))
+                val newest = RandomAccessFile(f, "r").use { input ->
+                    input.seek((input.length() - MAX_BYTES / 2).coerceAtLeast(0))
+                    ByteArray((input.length() - input.filePointer).toInt()).also { input.readFully(it) }
+                }
+                val nextLine = newest.indexOf(10.toByte())
+                f.writeBytes(if (nextLine >= 0) newest.copyOfRange(nextLine + 1, newest.size) else byteArrayOf())
             }
         } catch (_: Exception) {
         }

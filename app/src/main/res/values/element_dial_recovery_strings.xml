@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="element_dial_unavailable">Couldn’t open a phone app. You can still copy the number.</string>
+</resources>

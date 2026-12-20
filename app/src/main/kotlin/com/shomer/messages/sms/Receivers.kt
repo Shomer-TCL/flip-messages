@@ -6,13 +6,14 @@ import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.database.sqlite.SQLiteException
 import android.net.Uri
 import android.os.IBinder
 import android.provider.Telephony
 import com.klinker.android.send_message.MmsReceivedReceiver
 import com.shomer.messages.data.Repo
 import com.shomer.messages.notify.NotificationHelper
+import com.shomer.messages.util.AutoRetry
+import com.shomer.messages.util.UserStorage
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -20,48 +21,33 @@ import java.io.File
 
 class SmsDeliverReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val um0 = context.getSystemService(android.os.UserManager::class.java)
-        if (um0 != null && !um0.isUserUnlocked) return
+        if (!UserStorage.isUnlocked(context)) return
         if (intent.action != Telephony.Sms.Intents.SMS_DELIVER_ACTION) return
-        val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent) ?: return
+        // Reports without an app-issued part/attempt callback lack enough
+        // identity to update a message safely. Do not ingest them as texts.
+        val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent)
+            ?.filterNot { runCatching { it.isStatusReportMessage }.getOrDefault(false) }
+            ?: return
         if (messages.isEmpty()) return
-
-        // some radio stacks hand SMS STATUS REPORTS to the default app through
-        // this pipeline instead of the sender's delivery callback — catch them
-        val reports = messages.filter { try { it.isStatusReportMessage } catch (_: Exception) { false } }
-        if (reports.isNotEmpty()) {
-            val pending2 = goAsync()
-            val repo2 = Repo.get(context)
-            repo2.scope.launch {
-                try {
-                    for (r in reports) {
-                        com.shomer.messages.util.DiagLog.log(
-                            context, "delivery",
-                            "status report via inbox route: from=${r.displayOriginatingAddress} tp=${r.status}"
-                        )
-                        repo2.onStatusReportViaInbox(
-                            r.displayOriginatingAddress ?: "", r.status
-                        )
-                    }
-                } finally {
-                    pending2.finish()
-                }
-            }
-            if (reports.size == messages.size) return
-        }
 
         val address = messages[0].displayOriginatingAddress ?: return
         val body = messages.joinToString(separator = "") { it.messageBody ?: "" }
         val date = System.currentTimeMillis()
         // the service centre's time stamp in the SMS itself
         val sentAt = try { messages[0].timestampMillis } catch (_: Exception) { 0L }
-        val subId = intent.getIntExtra("subscription", -1)
+        val subId = intent.getIntExtra(android.telephony.SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX,
+            intent.getIntExtra("subscription", -1))
+        @Suppress("DEPRECATION")
+        val pdus = intent.extras?.get("pdus") as? Array<*>
+        val pduDigest = com.shomer.messages.data.ProviderMessageIdentity.incomingSmsDigest(
+            subId, intent.getStringExtra("format"), pdus
+        )
 
         val pending = goAsync()
         val repo = Repo.get(context)
         repo.scope.launch {
             try {
-                val result = repo.receiveSms(address, body, date, subId, sentAt)
+                val result = repo.receiveSms(address, body, date, subId, sentAt, pduDigest)
                 if (result != null) {
                     val (msg, convo) = result
                     if (!msg.blockedByKeyword) {
@@ -78,13 +64,8 @@ class SmsDeliverReceiver : BroadcastReceiver() {
 
 // ============================== Incoming MMS ==============================
 
-/** The engine's PushReceiver downloads the MMS, persists it into the telephony
- *  provider and then hands off here (located via the MMS_RECEIVED taskAffinity). */
-// Whether we send a delivery confirmation back when an incoming message
-// requests one is governed by Prefs.respondToDeliveryRequests. The library's
-// received-receiver performs the mandatory DOWNLOAD acknowledgment (needed to
-// complete reception) unconditionally; that is separate from a delivery report
-// to the sender. We honor the user's choice for the latter.
+/** Callback for downloads initiated by the legacy engine path. The app-owned
+ * PushReceiver passes its exact persisted URI through the same import method. */
 class MmsReceiver : MmsReceivedReceiver() {
 
     override fun isAddressBlocked(context: Context, address: String): Boolean {
@@ -101,17 +82,7 @@ class MmsReceiver : MmsReceivedReceiver() {
 
     override fun onMessageReceived(context: Context, messageUri: Uri) {
         val repo = Repo.get(context)
-        repo.scope.launch {
-            val result = repo.ingestLatestMmsFromTelephony() ?: return@launch
-            val (msg, convo) = result
-            if (!msg.isMine && !msg.blockedByKeyword &&
-                !com.shomer.messages.util.ManualDownloads
-                    .shouldSilence(convo.id)
-            ) {
-                NotificationHelper.notifyMessage(context, convo, msg)
-            }
-            repo.maybeAutoReply(convo, msg)
-        }
+        repo.scope.launch { repo.notePersistedIncomingMms(messageUri) }
     }
 
     override fun onError(context: Context, error: String) {
@@ -142,171 +113,61 @@ private fun respName(code: Int): String = when (code) {
 
 class MmsSentReceiverImpl : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val um0 = context.getSystemService(android.os.UserManager::class.java)
-        if (um0 != null && !um0.isUserUnlocked) return
+        if (!UserStorage.isUnlocked(context)) return
+        val messageId = intent.getLongExtra(Sender.EXTRA_MESSAGE_ID, -1)
+        val token = intent.getStringExtra(Sender.EXTRA_ATTEMPT) ?: return
+        val target = intent.getStringExtra(Sender.EXTRA_RECIPIENT) ?: return
+        if (messageId <= 0) return
         val ok = resultCode == Activity.RESULT_OK
-        // THE MISSING HALF of MMS delivery reports: the carrier's confirmation
-        // carries the Message-ID it assigned; the later delivery notice
-        // references that ID and the matcher looks it up on the sent row.
-        // Nobody in the klinker lineage ever stored it — every delivery notice
-        // failed the lookup and was silently dropped. The stock app stores it
-        // (Bugle ProcessSentMessageAction -> updateSentMmsMessageStatus).
-        // The carrier's own verdict lives in the send-confirmation. Android's
-        // resultCode only says the UPLOAD worked — the MMSC can still reject
-        // the message (resp != 128), and pretending that's "Sent" loses mail
-        // silently. Google fails the message on non-OK (Bugle MmsUtils:1817).
-        var carrierVerdict = -1   // -1 = no confirmation payload on this stack
-        if (ok) {
+        val pending = goAsync()
+        val repo = Repo.get(context)
+        repo.scope.launch {
             try {
-                val conf = intent.getByteArrayExtra(android.telephony.SmsManager.EXTRA_MMS_DATA)
-                if (conf != null) {
-                    val pdu = com.google.android.mms.pdu_alt.PduParser(conf, true).parse()
-                    val sendConf = pdu as? com.google.android.mms.pdu_alt.SendConf
-                    if (sendConf != null) {
-                        carrierVerdict = sendConf.responseStatus
-                        val accepted = carrierVerdict == 128
-                        val mid = sendConf.messageId?.let { String(it) }
-                        val uriString2 = intent.getStringExtra("content_uri")
-                        var stored = false
-                        if (accepted && !mid.isNullOrBlank() && uriString2 != null) {
-                            val values = ContentValues(2).apply {
-                                put(Telephony.Mms.MESSAGE_ID, mid)
-                                put(Telephony.Mms.RESPONSE_STATUS, carrierVerdict)
-                            }
-                            var rows = 0
-                            try {
-                                rows = context.contentResolver
-                                    .update(Uri.parse(uriString2), values, null, null)
-                            } catch (_: Exception) {}
-                            // The URI we were handed points into the OUTBOX, but
-                            // a successful send moves the row to the SENT box.
-                            // MmsProvider resolves content://mms/outbox/N as
-                            // "_id = N AND msg_box = 4", so once the row has
-                            // moved that update matches NOTHING and the
-                            // Message-ID is never stored — which silently
-                            // breaks every later delivery/read report for that
-                            // message. Retry against the box-agnostic
-                            // content://mms/N form, which matches on _id alone.
-                            if (rows == 0) {
-                                val rowId = Uri.parse(uriString2).lastPathSegment
-                                    ?.toLongOrNull()
-                                if (rowId != null) {
-                                    try {
-                                        rows = context.contentResolver.update(
-                                            Uri.parse("content://mms/$rowId"),
-                                            values, null, null
-                                        )
-                                    } catch (_: Exception) {}
-                                }
-                            }
-                            stored = rows > 0
+                val attempt = repo.lookupDispatch(messageId, target, token) ?: return@launch
+                if (!attempt.isMms || attempt.sent != "." ||
+                    attempt.handoffState == com.shomer.messages.data.DispatchPolicy.PREPARED
+                ) return@launch
+                val native = attempt.providerId?.let {
+                    com.shomer.messages.data.ProviderMessageIdentity.read(context, true, it)
+                }?.takeIf { it.matchesVerified(attempt.providerFingerprint, expectedMine = true) }
+                val provider = native?.let { com.shomer.messages.data.ProviderMessageIdentity.uri(true, it.id) }
+                val confirmation = if (ok) runCatching {
+                    intent.getByteArrayExtra(android.telephony.SmsManager.EXTRA_MMS_DATA)
+                        ?.takeIf { it.size <= 65_536 }
+                        ?.let { com.google.android.mms.pdu_alt.PduParser(it, true).parse() }
+                        as? com.google.android.mms.pdu_alt.SendConf
+                }.getOrNull() else null
+                val verdict = confirmation?.responseStatus
+                val alreadySent = !ok && native?.cells?.get("msg_box") == Telephony.Mms.MESSAGE_BOX_SENT.toString()
+                val sent = (ok || alreadySent) && (verdict == null || verdict == 128)
+
+                if (provider != null && native != null) runCatching {
+                    val values = ContentValues().apply {
+                        put(Telephony.Mms.MESSAGE_BOX, if (sent) Telephony.Mms.MESSAGE_BOX_SENT else 5)
+                        if (verdict != null) put(Telephony.Mms.RESPONSE_STATUS, verdict)
+                        if (sent) confirmation?.messageId?.let { String(it) }
+                            ?.takeIf { it.isNotBlank() }?.let { put(Telephony.Mms.MESSAGE_ID, it) }
+                    }
+                    val (guard, args) = native.guard()
+                    context.contentResolver.update(provider, values, guard, args)
+                }
+                attempt.stagedFile?.takeIf { it.matches(Regex("send\\.[0-9a-f-]{36}\\.dat")) }
+                    ?.let { name ->
+                        runCatching {
+                            val file = File(context.cacheDir, name).canonicalFile
+                            if (file.parentFile == context.cacheDir.canonicalFile) file.delete()
                         }
-                        com.shomer.messages.util.DiagLog.log(
-                            context, "mms-sent",
-                            "send-conf: resp=$carrierVerdict (${respName(carrierVerdict)}) " +
-                                "m_id=$mid stored=$stored"
-                        )
-                    } else {
-                        com.shomer.messages.util.DiagLog.log(
-                            context, "mms-sent", "send-conf payload present but not a SendConf"
-                        )
                     }
-                } else {
-                    com.shomer.messages.util.DiagLog.log(
-                        context, "mms-sent",
-                        "no send-conf payload from this stack — delivery matching not possible for this message"
-                    )
+                if (verdict != null && verdict != 128) {
+                    val stamp = java.text.SimpleDateFormat(
+                        "MM-dd HH:mm", java.util.Locale.US
+                    ).format(java.util.Date())
+                    repo.db.messages().appendDeliveryDebug(messageId,
+                        "[$stamp] carrier rejected: ${respName(verdict)} (resp=$verdict)\n")
                 }
-            } catch (e: Exception) {
-                com.shomer.messages.util.DiagLog.log(
-                    context, "mms-sent", "send-conf parse failed: ${e.message}"
-                )
-            }
-        }
-
-        val rcName = when (resultCode) {
-            android.app.Activity.RESULT_OK -> "OK"
-            1 -> "UNSPECIFIED"
-            2 -> "INVALID_APN"
-            3 -> "UNABLE_TO_CONNECT_MMS"
-            4 -> "HTTP_FAILURE"
-            5 -> "IO_ERROR (usually: message over the carrier size cap, or staged file unreadable)"
-            6 -> "RETRY"
-            7 -> "CONFIGURATION_ERROR"
-            8 -> "NO_DATA_NETWORK"
-            else -> "code $resultCode"
-        }
-        com.shomer.messages.util.DiagLog.log(
-            context, "mms-sent",
-            "engine result: ok=$ok rc=$resultCode ($rcName) msg=${intent.getLongExtra(Sender.EXTRA_MESSAGE_ID, -1L)}"
-        )
-        val messageId = intent.getLongExtra(Sender.EXTRA_MESSAGE_ID, -1L)
-
-        // keep the system provider box in sync (mirrors the reference implementation)
-        var okEffective = ok
-        // carrier said no -> the message did NOT go out, whatever the upload said
-        if (carrierVerdict != -1 && carrierVerdict != 128) {
-            okEffective = false
-            com.shomer.messages.util.DiagLog.log(
-                context, "mms-sent",
-                "carrier REJECTED the message: ${respName(carrierVerdict)} (resp=$carrierVerdict) -> marking FAILED"
-            )
-            // the reason belongs in the message's Details, not just the log
-            val repo0 = com.shomer.messages.data.Repo.get(context)
-            repo0.scope.launch {
-                val stamp = java.text.SimpleDateFormat(
-                    "MM-dd HH:mm:ss", java.util.Locale.US
-                ).format(java.util.Date())
-                repo0.db.messages().appendDeliveryDebug(
-                    messageId,
-                    "[$stamp] carrier rejected: ${respName(carrierVerdict)} (resp=$carrierVerdict)\n"
-                )
-            }
-        }
-        try {
-            val uriString = intent.getStringExtra("content_uri")
-            if (uriString != null) {
-                if (!ok) {
-                    // some stacks return an error code for messages that actually
-                    // went out — if the system already moved the row to SENT,
-                    // trust the store over the code
-                    val boxNow = context.contentResolver.query(
-                        Uri.parse(uriString), arrayOf(Telephony.Mms.MESSAGE_BOX),
-                        null, null, null
-                    )?.use { c -> if (c.moveToFirst()) c.getInt(0) else 0 } ?: 0
-                    if (boxNow == Telephony.Mms.MESSAGE_BOX_SENT) {
-                        if (carrierVerdict == -1 || carrierVerdict == 128) okEffective = true
-                        com.shomer.messages.util.DiagLog.log(
-                            context, "mms-sent",
-                            "rc=$resultCode but store box=SENT — treating as sent"
-                        )
-                    }
-                }
-                if (!(okEffective && !ok)) {
-                    val box = if (okEffective) Telephony.Mms.MESSAGE_BOX_SENT
-                        else Telephony.Mms.MESSAGE_BOX_FAILED
-                    val values = ContentValues(1).apply { put(Telephony.Mms.MESSAGE_BOX, box) }
-                    context.contentResolver.update(Uri.parse(uriString), values, null, null)
-                }
-            }
-        } catch (_: SQLiteException) {
-        } catch (_: Exception) {
-        }
-        try {
-            intent.getStringExtra("file_path")?.let { File(it).delete() }
-        } catch (_: Exception) {}
-
-        if (messageId > 0) {
-            val pending = goAsync()
-            val repo = Repo.get(context)
-            repo.scope.launch {
-                try {
-                    val tId = intent.getStringExtra("content_uri")
-                        ?.let { android.net.Uri.parse(it).lastPathSegment?.toLongOrNull() }
-                    repo.onMmsSent(messageId, okEffective, tId)
-                } finally {
-                    pending.finish()
-                }
+                repo.onDispatchResult(messageId, target, token, 0, sent)
+            } finally {
+                pending.finish()
             }
         }
     }
@@ -319,13 +180,14 @@ class SmsSentStatusReceiver : BroadcastReceiver() {
         val ok = resultCode == Activity.RESULT_OK
         val messageId = intent.getLongExtra(Sender.EXTRA_MESSAGE_ID, -1L)
         val recipient = intent.getStringExtra(Sender.EXTRA_RECIPIENT) ?: ""
-        val isLast = intent.getBooleanExtra(Sender.EXTRA_IS_LAST_PART, true)
-        if (messageId <= 0) return
+        val token = intent.getStringExtra(Sender.EXTRA_ATTEMPT) ?: return
+        val part = intent.getIntExtra(Sender.EXTRA_PART, -1)
+        if (messageId <= 0 || part < 0) return
         val pending = goAsync()
         val repo = Repo.get(context)
         repo.scope.launch {
             try {
-                repo.onSmsPartSent(messageId, recipient, isLast, ok)
+                repo.onDispatchResult(messageId, recipient, token, part, ok)
             } finally {
                 pending.finish()
             }
@@ -348,7 +210,7 @@ class SmsDeliveredStatusReceiver : BroadcastReceiver() {
                 else @Suppress("DEPRECATION") android.telephony.SmsMessage.createFromPdu(pdu)
                 // TP-Status: 0 = delivered; 32+ = temporary/permanent failures
                 tpStatus = sms?.status ?: -1
-                if (tpStatus >= 0) tpStatus < 32 else resultCode == Activity.RESULT_OK
+                if (tpStatus >= 0) tpStatus == 0 else resultCode == Activity.RESULT_OK
             } else {
                 resultCode == Activity.RESULT_OK
             }
@@ -357,12 +219,14 @@ class SmsDeliveredStatusReceiver : BroadcastReceiver() {
         }
         val messageId = intent.getLongExtra(Sender.EXTRA_MESSAGE_ID, -1L)
         val recipient = intent.getStringExtra(Sender.EXTRA_RECIPIENT) ?: ""
-        if (messageId <= 0) return
+        val token = intent.getStringExtra(Sender.EXTRA_ATTEMPT) ?: return
+        val part = intent.getIntExtra(Sender.EXTRA_PART, -1)
+        if (messageId <= 0 || part < 0) return
         val pending = goAsync()
         val repo = Repo.get(context)
         repo.scope.launch {
             try {
-                repo.onSmsDelivered(messageId, recipient, ok, tpStatus, resultCode)
+                repo.onDispatchResult(messageId, recipient, token, part, ok, delivery = true)
             } finally {
                 pending.finish()
             }
@@ -390,9 +254,28 @@ class ScheduledSendReceiver : BroadcastReceiver() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (android.os.Build.VERSION.SDK_INT >= 31 &&
+            intent.action == android.app.AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED
+        ) {
+            if (!UserStorage.isUnlocked(context) ||
+                !com.shomer.messages.util.AlarmTiming.isExactAvailable(context)) return
+            val pending = goAsync()
+            val app = context.applicationContext
+            val repo = Repo.get(app)
+            repo.scope.launch {
+                try {
+                    repo.rescheduleFutureAlarms()
+                    com.shomer.messages.util.Reminders.rescheduleFuture(app)
+                } finally { pending.finish() }
+            }
+            return
+        }
         if (intent.action == Intent.ACTION_BOOT_COMPLETED ||
             intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
         ) {
+            if (!UserStorage.isUnlocked(context)) return
+            (context.applicationContext as? com.shomer.messages.App)?.startUnlocked()
+            AutoRetry.sweep(context)
             Repo.get(context).rescheduleAllAlarms()
             com.shomer.messages.util.Reminders.rescheduleAll(context)
             // some phones silently drop the default-SMS role across reboots;
@@ -415,8 +298,10 @@ class HeadlessSmsSendService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val um0 = getSystemService(android.os.UserManager::class.java)
-        if (um0 != null && !um0.isUserUnlocked) return START_NOT_STICKY
+        if (!UserStorage.isUnlocked(this)) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         if (intent?.action == "android.intent.action.RESPOND_VIA_MESSAGE") {
             val text = intent.getStringExtra(Intent.EXTRA_TEXT)
             val recipients = intent.data?.schemeSpecificPart?.split(";", ",")

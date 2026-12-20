@@ -1,0 +1,12 @@
+<resources>
+    <string name="sched_dst_skipped">This time is skipped by a clock change. Choose another time.</string>
+    <string name="remind_notification_generic_title">Messages reminder</string>
+    <string name="remind_notification_generic_body">Open Messages to see your reminder.</string>
+    <string name="remind_overdue_fmt">Overdue: %1$s</string>
+    <string name="remind_overdue_help_button">Alert help</string>
+    <string name="remind_overdue_help">Overdue reminders stay here if an alert cannot be shown. Check Messages notification settings, or open the reminder here.</string>
+    <string name="remind_target_unavailable">This reminder’s chat or message is no longer available.</string>
+    <string name="remind_retry">Try notification again</string>
+    <string name="remind_still_pending">The alert couldn\'t be shown. The reminder is still saved.</string>
+    <string name="remind_posted">Reminder notification shown.</string>
+</resources>

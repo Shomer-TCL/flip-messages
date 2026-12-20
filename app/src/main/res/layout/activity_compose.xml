@@ -41,6 +41,22 @@
         android:background="?attr/dsmsDivider" />
 
     <TextView
+        android:id="@+id/composeAdmissionStatus"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:accessibilityLiveRegion="polite"
+        android:paddingHorizontal="8dp"
+        android:paddingVertical="4dp"
+        android:visibility="gone" />
+
+    <Button
+        android:id="@+id/composeAdmissionInspect"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/compose_admission_inspect"
+        android:visibility="gone" />
+
+    <TextView
         android:id="@+id/recipientChips"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

@@ -16,19 +16,21 @@ object CarrierMms {
 
     /** Segment count above which a long text should be sent as MMS. Carrier
      *  value when published; the common default (4) otherwise. */
-    fun smsToMmsThreshold(context: Context): Int {
+    fun smsToMmsThreshold(context: Context, subscription: Int? = null): Int {
         return try {
             @Suppress("DEPRECATION")
-            val values = SmsManager.getDefault().carrierConfigValues
+            val wanted = subscription ?: com.shomer.messages.sms.Sender.resolveSubscription(context)
+            val values = wanted?.let { com.shomer.messages.sms.Sender.managerForOutgoing(context, it).carrierConfigValues }
             values?.getInt(SmsManager.MMS_CONFIG_SMS_TO_MMS_TEXT_THRESHOLD, -1)
                 ?.takeIf { it > 0 } ?: 4
         } catch (_: Exception) { 4 }
     }
 
-    fun limits(context: Context): Limits {
+    fun limits(context: Context, subscription: Int? = null): Limits {
         return try {
             @Suppress("DEPRECATION")
-            val values = SmsManager.getDefault().carrierConfigValues
+            val wanted = subscription ?: com.shomer.messages.sms.Sender.resolveSubscription(context)
+            val values = wanted?.let { com.shomer.messages.sms.Sender.managerForOutgoing(context, it).carrierConfigValues }
             val max = values?.getInt(SmsManager.MMS_CONFIG_MAX_MESSAGE_SIZE, FALLBACK_MAX)
                 ?.takeIf { it > 0 } ?: FALLBACK_MAX
             val w = values?.getInt(SmsManager.MMS_CONFIG_MAX_IMAGE_WIDTH, 0) ?: 0

@@ -92,60 +92,80 @@ object AutoReply {
         return a.none { it.isLetter() } && digits.length in 3..7
     }
 
-    /** One rotation cursor shared by all conversations: trivial storage, and
-     *  repeated senders still don't get an identical reply every time. */
-    private fun rotate(p: Prefs, pool: List<String>): String {
-        val idx = p.arRotateIdx % pool.size
-        p.arRotateIdx = idx + 1
-        return pool[idx]
+    /** Validate the recorded sender and actual membership, not the first group participant. */
+    fun senderForReply(p: Prefs, convo: ConversationEntity, msg: MessageEntity): String? {
+        if (!p.arEnabled || msg.isMine || msg.deletedAt != null || msg.blockedByKeyword ||
+            (p.arSkipGroups && convo.isGroup)
+        ) return null
+        val sender = msg.address.trim()
+        if (!AutoReplyAddressPolicy.isOrdinaryPhone(sender) || isShortCode(sender)) return null
+        val senderKey = key(sender)
+        val members = convo.addressList()
+        if (senderKey.isBlank() || (if (convo.isGroup) members.none { key(it) == senderKey }
+            else members.singleOrNull()?.let(::key) != senderKey)
+        ) return null
+        if (p.arOverrideOff(senderKey)) return null
+        when (p.arMode) {
+            "whitelist" -> if (p.arWhitelist.none { key(it) == senderKey }) return null
+            "blacklist" -> if (p.arBlacklist.any { key(it) == senderKey }) return null
+        }
+        return sender
     }
 
-    /**
-     * Decide whether this incoming message earns an auto-reply and with which
-     * text. Returns null for silence. Bookkeeping (the once-per-conversation
-     * flag and the last-replied stamp) is written HERE, before any send, so
-     * two arrivals a second apart can't both pass the frequency window.
-     */
-    fun decide(p: Prefs, convo: ConversationEntity, msg: MessageEntity): String? {
-        if (!p.arEnabled) return null
-        val addr = convo.addressList().firstOrNull().orEmpty()
-        val k = key(addr)
-        if (k.isEmpty()) return null
-        if (isShortCode(addr)) return null
-        if (p.arSkipGroups && convo.isGroup) return null
-        // a per-conversation override outranks everything below
-        if (p.arOverrideOff(k)) return null
-        // who gets a reply
-        when (p.arMode) {
-            "whitelist" -> if (k !in p.arWhitelist.map { key(it) }.toSet()) return null
-            "blacklist" -> if (k in p.arBlacklist.map { key(it) }.toSet()) return null
+    internal data class Decision(val key: String, val text: String, val inputToken: String,
+                                 val once: Boolean, val nextRotation: Int?)
+
+    /** No preference mutation until the Repo proves an outbox insertion succeeded. */
+    internal fun decide(p: Prefs, convo: ConversationEntity, msg: MessageEntity): Decision? {
+        val k = key(senderForReply(p, convo, msg) ?: return null)
+        val token = AutoReplyDispatchGate.token(msg.id, msg.convoId, msg.date, msg.subId,
+            msg.telephonyId, msg.providerFingerprint, msg.inboundPduDigest)
+        val now = System.currentTimeMillis()
+        val mode = p.arFrequency
+        val interval = when (mode) {
+            "every" -> LOOP_WINDOW_MS
+            "interval" -> intervalMillis(p)
+            else -> LOOP_WINDOW_MS
         }
-        // what to send: an active scheduled window names the message; the
-        // default message (with optional rotation) covers everything else
+        val once = mode != "every" && mode != "interval"
+        if (once && p.arConvReplied(k) ||
+            !once && AutoReplyDispatchGate.withinCooldown(p.arLast(k), now, interval) ||
+            !AutoReplyDispatchGate.permitted(
+                AutoReplyDispatchGate.decode(p.sp.getString("ar_pending_$k", null)),
+                token, now, interval.coerceAtLeast(LOOP_WINDOW_MS)) ||
+            p.sp.getString("ar_last_source_$k", null) == token
+        ) return null
+
         val override = p.arOverrideMsg(k)
         val active = schedulesActiveNow(p)
+        var nextRotation: Int? = null
         val message = when {
             override.isNotBlank() -> override
             active.isNotEmpty() -> active.first()
             else -> {
                 val pool = listOf(p.arMessage, p.arAlt1, p.arAlt2).filter { it.isNotBlank() }
-                if (pool.isEmpty()) return null else rotate(p, pool)
+                if (pool.isEmpty()) return null
+                val idx = p.arRotateIdx.coerceAtLeast(0) % pool.size
+                nextRotation = (idx + 1) % pool.size
+                pool[idx]
             }
         }.trim()
-        if (message.isEmpty()) return null
-        // how often
-        val now = System.currentTimeMillis()
-        return when (p.arFrequency) {
-            "every" ->
-                if (now - p.arLast(k) < LOOP_WINDOW_MS) null
-                else { p.setArLast(k, now); message }
-            "interval" ->
-                if (now - p.arLast(k) < intervalMillis(p)) null
-                else { p.setArLast(k, now); message }
-            else -> // once per conversation
-                if (p.arConvReplied(k)) null
-                else { p.setArConvReplied(k); message }
-        }
+        return if (message.isEmpty()) null else Decision(k, message, token, once, nextRotation)
+    }
+
+    /** Called after preflight and immediately before the outbox insert. */
+    internal fun arm(p: Prefs, action: Decision): Boolean =
+        p.sp.edit().putString("ar_pending_${action.key}",
+            AutoReplyDispatchGate.Fence(action.inputToken, System.currentTimeMillis()).encode()).commit()
+
+    /** Called only after the exact outbox write returned its durable ID. */
+    internal fun recordAccepted(p: Prefs, action: Decision): Boolean {
+        val e = p.sp.edit().remove("ar_pending_${action.key}")
+            .putString("ar_last_source_${action.key}", action.inputToken)
+        if (action.once) e.putBoolean("ar_conv_${action.key}", true)
+        else e.putLong("ar_last_${action.key}", System.currentTimeMillis())
+        action.nextRotation?.let { e.putInt("ar_rotate_idx", it) }
+        return e.commit()
     }
 
     /** Messages of every schedule window active right now (a window that
@@ -155,11 +175,7 @@ object AutoReply {
         val nowMin = c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE)
         val today = c.get(Calendar.DAY_OF_WEEK) - 1  // Calendar.SUNDAY == 1 -> 0
         return parseSchedules(p).filter { sch ->
-            val dayOk = sch.days == null || today in sch.days
-            val inWindow = if (sch.startMin <= sch.endMin)
-                nowMin in sch.startMin..sch.endMin
-            else nowMin >= sch.startMin || nowMin <= sch.endMin
-            dayOk && inWindow
+            AutoReplyWindow.isActive(sch.startMin, sch.endMin, sch.days, today, nowMin)
         }.map { it.message }
     }
 

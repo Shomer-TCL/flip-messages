@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="compose_regular_draft_save_failed">Could not save this draft. Your other drafts were not changed.</string>
+</resources>

@@ -171,10 +171,29 @@ object EmojiPicker {
             dialog.dismiss()
         }
         var onGrid = false
-        var select: () -> Unit = {}
+        var pageVersion = 0L
+        val press = EmojiPickerPress()
+        root.viewTreeObserver.addOnWindowFocusChangeListener { focused ->
+            if (!focused) press.clear()
+        }
+        fun selectedRow(): Triple<android.widget.AbsListView, android.view.View, Int>? {
+            val list = pages.getChildAt(0) as? android.widget.AbsListView ?: return null
+            val index = list.selectedItemPosition
+            val rendered = list.selectedView ?: return null
+            if (index !in 0 until list.count || !list.hasFocus()) return null
+            return Triple(list, rendered, index)
+        }
+        val select = {
+            selectedRow()?.let { (list, view, position) ->
+                list.performItemClick(view, position, list.getItemIdAtPosition(position))
+            }
+            Unit
+        }
         lateinit var categoriesPage: () -> Unit
         lateinit var gridPage: (Pair<String, List<String>>) -> Unit
         gridPage = { cat ->
+            press.clear()
+            pageVersion++
             onGrid = true
             val (name, emojis) = cat
             title.text = name
@@ -224,7 +243,8 @@ object EmojiPicker {
                     }
                 }
                 setOnItemClickListener { _, _, pos, _ ->
-                    val emoji = emojis[pos]
+                    press.clear()
+                    val emoji = emojis.getOrNull(pos) ?: return@setOnItemClickListener
                     if (!session.picks.remove(emoji)) session.picks.add(emoji)
                     updateStrip()
                     (adapter as android.widget.BaseAdapter).notifyDataSetChanged()
@@ -232,14 +252,12 @@ object EmojiPicker {
             }
             pages.removeAllViews()
             pages.addView(grid, android.widget.FrameLayout.LayoutParams(-1, -1))
-            select = {
-                val pos = grid.selectedItemPosition.takeIf { it >= 0 } ?: 0
-                if (pos in emojis.indices) grid.performItemClick(grid.selectedView, pos, 0)
-            }
             grid.requestFocus()
             grid.setSelection(0)
         }
         categoriesPage = {
+            press.clear()
+            pageVersion++
             onGrid = false
             title.text = activity.getString(R.string.attach_menu_emoji)
             val cats = allCategories(activity)
@@ -258,16 +276,13 @@ object EmojiPicker {
                 clipToPadding = true
                 isVerticalScrollBarEnabled = true
                 setOnItemClickListener { _, _, pos, _ ->
+                    val category = cats.getOrNull(pos) ?: return@setOnItemClickListener
                     session.categoryPosition = pos
-                    gridPage(cats[pos])
+                    gridPage(category)
                 }
             }
             pages.removeAllViews()
             pages.addView(list, android.widget.FrameLayout.LayoutParams(-1, -1))
-            select = {
-                val pos = list.selectedItemPosition.takeIf { it >= 0 } ?: 0
-                if (pos in cats.indices) list.performItemClick(list.selectedView, pos, 0)
-            }
             list.requestFocus()
             list.setSelection(session.categoryPosition.coerceIn(0, cats.lastIndex))
         }
@@ -279,7 +294,9 @@ object EmojiPicker {
         bar.softRight.setOnClickListener { finish() }
         val prefs = com.shomer.messages.util.Prefs.get(activity)
         dialog.setOnKeyListener { _, code, event ->
-            val action: (() -> Unit)? = when (code) {
+            val selecting = code == android.view.KeyEvent.KEYCODE_DPAD_CENTER ||
+                code == android.view.KeyEvent.KEYCODE_ENTER || code == android.view.KeyEvent.KEYCODE_NUMPAD_ENTER
+            val action: (() -> Unit) = when (code) {
                 android.view.KeyEvent.KEYCODE_BACK -> { { back() } }
                 android.view.KeyEvent.KEYCODE_DPAD_CENTER, android.view.KeyEvent.KEYCODE_ENTER,
                 android.view.KeyEvent.KEYCODE_NUMPAD_ENTER -> { { select() } }
@@ -293,14 +310,29 @@ object EmojiPicker {
                 else -> when {
                     code == android.view.KeyEvent.KEYCODE_SOFT_RIGHT || code == prefs.softkeyRightCode -> { { finish() } }
                     code == android.view.KeyEvent.KEYCODE_SOFT_LEFT || code == prefs.softkeyLeftCode -> { { back() } }
-                    code == android.view.KeyEvent.KEYCODE_MENU -> null // swallow unassigned echo, not a second action
-                    else -> return@setOnKeyListener false
+                    code == android.view.KeyEvent.KEYCODE_MENU -> return@setOnKeyListener true // firmware echo
+                    else -> {
+                        if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) press.clear()
+                        return@setOnKeyListener false
+                    }
                 }
             }
-            if (event.action == android.view.KeyEvent.ACTION_UP && !event.isCanceled && event.repeatCount == 0) action?.invoke()
+            val current = when {
+                session.ended || !dialog.isShowing || dialog.window?.decorView?.hasWindowFocus() != true -> null
+                selecting -> selectedRow()?.let { EmojiPressTarget(pageVersion, it.third) }
+                else -> EmojiPressTarget(pageVersion)
+            }
+            val key = KeypadPressIdentity(code, event.deviceId, event.downTime)
+            if (event.action == android.view.KeyEvent.ACTION_DOWN) {
+                press.down(key, event.repeatCount, current.takeUnless { event.isCanceled })
+            } else if (event.action == android.view.KeyEvent.ACTION_UP &&
+                press.up(key, event.isCanceled || event.repeatCount != 0, current)) {
+                action()
+            }
             true
         }
         dialog.setOnDismissListener {
+            press.clear()
             if (!session.ended) { session.ended = true; insertAll(activity, target, session) }
             if (hadIme) target.postDelayed({
                 if (!activity.isFinishing && !activity.isDestroyed) {
@@ -314,6 +346,7 @@ object EmojiPicker {
         categoriesPage()
         // Content, bar and native-area policy are final BEFORE the first frame.
         dialog.show()
+        pages.getChildAt(0)?.requestFocus()
     }
 
     private fun imeShown(activity: BaseActivity, target: EditText): Boolean = try {
@@ -331,10 +364,10 @@ object EmojiPicker {
         if (session.picks.isEmpty()) return
         val all = session.picks.joinToString("")
         val text = target.text
-        val at = target.selectionStart.coerceIn(0, text.length)
-        val end = target.selectionEnd.coerceIn(at, text.length)
-        text.replace(at, end, all)
-        target.setSelection((at + all.length).coerceAtMost(target.text.length))
+        val oldLength = text.length
+        val selection = emojiSelection(oldLength, target.selectionStart, target.selectionEnd)
+        text.replace(selection.start, selection.end, all)
+        target.setSelection(selection.caretAfterReplacement(oldLength, target.text.length))
         session.picks.forEach { saveRecent(activity, it) }
         session.picks.clear()
     }

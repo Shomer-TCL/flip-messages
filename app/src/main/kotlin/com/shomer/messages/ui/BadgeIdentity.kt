@@ -13,7 +13,10 @@ object BadgeIdentity {
         0xFF6A1B9A.toInt(), 0xFFAD1457.toInt(), 0xFF455A64.toInt(), 0xFF283593.toInt(),
         0xFF006978.toInt(), 0xFF705700.toInt(), 0xFFB43B16.toInt(), 0xFF5D4037.toInt())
 
-    fun color(key: String): Int = palette[Math.floorMod(key.hashCode(), palette.size)]
+    fun color(key: String): Int {
+        val remainder = key.hashCode() % palette.size
+        return palette[if (remainder < 0) remainder + palette.size else remainder]
+    }
 
     private fun firstCluster(word: String): String {
         val upper = Normalizer.normalize(word, Normalizer.Form.NFC).uppercase(Locale.ROOT)
@@ -39,8 +42,18 @@ object BadgeIdentity {
         }
         names.firstOrNull { it.isNotBlank() }?.let { n -> initials(n).takeIf { it.isNotBlank() }?.let { return it } }
         // Unknown numbers: only the last two digits, never more of the number.
-        val digits = address.codePoints().toArray().filter { Character.isDigit(it) }.takeLast(2)
-        if (digits.isNotEmpty()) return digits.joinToString("") { String(Character.toChars(it)) }
+        var last = ""
+        var previous = ""
+        var i = address.length
+        while (i > 0 && previous.isEmpty()) {
+            val cp = Character.codePointBefore(address, i)
+            i -= Character.charCount(cp)
+            if (Character.isDigit(cp)) {
+                if (last.isEmpty()) last = String(Character.toChars(cp))
+                else previous = String(Character.toChars(cp))
+            }
+        }
+        if (last.isNotEmpty()) return previous + last
         if (!address.contains('@')) return "#"
         return initials(address.substringBefore('@')).ifBlank { "@" }
     }

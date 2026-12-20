@@ -1,0 +1,12 @@
+<resources>
+    <string name="database_opening">Opening Messages storage…</string>
+    <string name="database_recovery_message">Messages can’t open its local database. It has not reset your data.</string>
+    <string name="database_recovery_options">Storage recovery</string>
+    <string name="database_recovery_instructions">Don’t clear storage or uninstall. To recover drafts, notes, and queued messages, use a compatible signed build that can open this data without removing the app, or contact support. You can choose another default SMS app in the meantime.</string>
+    <string name="database_try_again">Try again</string>
+    <string name="database_default_apps">Default apps</string>
+    <string name="import_cancelled_kept">Import stopped. Messages already copied are kept.</string>
+    <string name="import_store_outcomes">Phone import incomplete. SMS: %1$s. MMS: %2$s. Messages already copied are kept.</string>
+    <string name="import_store_complete">complete</string>
+    <string name="import_store_incomplete">incomplete</string>
+</resources>

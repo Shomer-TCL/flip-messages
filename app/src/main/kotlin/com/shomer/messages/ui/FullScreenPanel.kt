@@ -25,12 +25,13 @@ class FullScreenPanel(
     title: String,
     content: View,
 ) {
-    val dialog = AppCompatDialog(activity, R.style.Theme_DSMS)
+    val dialog = AppCompatDialog(activity, R.style.Theme_DSMS).also(ConversationPrivacy::bind)
     val bar: ViewSoftkeyBarBinding
     private var onLeft: (() -> Unit)? = null
     private var onRight: (() -> Unit)? = null
     private val prefs = Prefs.get(activity)
     private val titleView: View
+    private val softkeyPress = PanelSoftkeyPress()
 
     init {
         dialog.supportRequestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -52,6 +53,13 @@ class FullScreenPanel(
             setBackgroundDrawable(ColorDrawable(ThemeUtils.pageColor(activity)))
             setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
+        root.viewTreeObserver.addOnWindowFocusChangeListener { focused ->
+            if (!focused) softkeyPress.clear()
+        }
+        root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) = softkeyPress.clear()
+        })
         dialog.setOnKeyListener { _, keyCode, event -> handleKey(keyCode, event) }
     }
 
@@ -66,10 +74,12 @@ class FullScreenPanel(
     }
 
     fun setLeft(label: String?, action: (() -> Unit)?) {
+        softkeyPress.clear()
         bar.softLeft.text = label ?: ""; onLeft = action
     }
 
     fun setRight(label: String?, action: (() -> Unit)?) {
+        softkeyPress.clear()
         bar.softRight.text = label ?: ""; onRight = action
     }
 
@@ -88,9 +98,17 @@ class FullScreenPanel(
             // a stray MENU (Sonim echo of a soft key) must not reach the
             // screen underneath
             code == KeyEvent.KEYCODE_MENU -> return true
-            else -> return false
+            else -> {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) softkeyPress.clear()
+                return false
+            }
         }
-        if (event.action == KeyEvent.ACTION_UP && event.repeatCount == 0 && !event.isCanceled) {
+        val key = KeypadPressIdentity(code, event.deviceId, event.downTime)
+        val available = action != null && dialog.isShowing && dialog.window?.decorView?.hasWindowFocus() == true
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            softkeyPress.down(key, event.repeatCount, available && !event.isCanceled)
+        } else if (event.action == KeyEvent.ACTION_UP &&
+            softkeyPress.up(key, event.isCanceled || event.repeatCount != 0, available)) {
             action?.invoke()
         }
         return true

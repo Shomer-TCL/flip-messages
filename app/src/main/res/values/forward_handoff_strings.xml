@@ -1,0 +1,6 @@
+<resources>
+    <string name="forward_text_too_large">Too much text to forward together. Choose fewer messages.</string>
+    <string name="forward_handoff_unavailable">This forwarded draft is no longer available.</string>
+    <string name="forward_handoff_not_saved">Couldn’t save changes to the forwarded draft.</string>
+    <string name="forward_keep_other_draft">You already have another new-message draft. Remove this forwarded draft and keep the other draft?</string>
+</resources>

@@ -24,10 +24,18 @@ import com.shomer.messages.data.KeywordEntity
 import com.shomer.messages.data.Repo
 import com.shomer.messages.databinding.ActivityListBinding
 import com.shomer.messages.databinding.ItemSuggestionBinding
+import com.shomer.messages.dpad.Dpad
 import com.shomer.messages.ui.BaseActivity
+import com.shomer.messages.ui.ChatBackground
+import com.shomer.messages.ui.DsmsToast
+import com.shomer.messages.ui.KeypadPressIdentity
+import com.shomer.messages.ui.PanelSoftkeyPress
+import com.shomer.messages.ui.backgroundPictureTarget
+import com.shomer.messages.ui.importBackgroundPicture
 import com.shomer.messages.ui.ThemeUtils
 import com.shomer.messages.ui.ThreadActivity
 import com.shomer.messages.util.Formatters
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 // ============================== Settings ==============================
@@ -82,49 +90,14 @@ class SettingsActivity : BaseActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        // dark-theme background picture: stored against its own pref so the
-        // light-theme background is left alone
-        if (requestCode == com.shomer.messages.ui.ChatBackground.REQ_BG_DARK
-            && resultCode == RESULT_OK
-        ) {
-            val uri = data?.data
-            if (uri != null) {
-                lifecycleScope.launch {
-                    try {
-                        val dir = java.io.File(filesDir, "backgrounds").apply { mkdirs() }
-                        val dest = java.io.File(dir, "bg_dark")
-                        contentResolver.openInputStream(uri)?.use { input ->
-                            dest.outputStream().use { input.copyTo(it) }
-                        }
-                        if (dest.exists() && dest.length() > 0) {
-                            com.shomer.messages.util.Prefs
-                                .get(this@SettingsActivity).darkChatBg = dest.absolutePath
-                        }
-                    } catch (_: Exception) {}
-                }
-            }
-            return
-        }
-        if ((requestCode == com.shomer.messages.ui.ChatBackground.REQ_BG_DOC_ALL ||
-             requestCode == com.shomer.messages.ui.ChatBackground.REQ_BG_GALLERY_ALL)
-            && resultCode == RESULT_OK
-        ) {
-            val uri = data?.data ?: return
-            lifecycleScope.launch {
-                try {
-                    val dir = java.io.File(filesDir, "backgrounds").apply { mkdirs() }
-                    val dest = java.io.File(dir, "bg_-1")
-                    contentResolver.openInputStream(uri)?.use { input ->
-                        dest.outputStream().use { input.copyTo(it) }
-                    }
-                    if (dest.exists() && dest.length() > 0) {
-                        com.shomer.messages.util.Prefs.get(this@SettingsActivity)
-                            .setChatBg(com.shomer.messages.ui.ChatBackground.ALL_THREADS,
-                                dest.absolutePath)
-                    }
-                } catch (_: Exception) {}
-            }
-        }
+        val dark = requestCode == ChatBackground.REQ_BG_DARK
+        val common = requestCode == ChatBackground.REQ_BG_DOC_ALL ||
+            requestCode == ChatBackground.REQ_BG_GALLERY_ALL
+        val target = backgroundPictureTarget(null, common, dark) ?: return
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data
+        if (uri != null) lifecycleScope.launch { importBackgroundPicture(uri, target) }
+        else DsmsToast.makeText(this, R.string.background_picture_not_saved, Toast.LENGTH_LONG).show()
     }
 
     class SettingsFragment : PreferenceFragmentCompat() {
@@ -279,8 +252,9 @@ class SettingsActivity : BaseActivity() {
                 if (com.shomer.messages.util.BackgroundTasks.running) {
                     attachTaskDialog(); return@find
                 }
-                // usual places -> whole phone -> "Could not find it" / Select manually
-                startRestoreSearch(com.shomer.messages.data.BackupHelper.FileKind.BACKUP)
+                if (BackupHelper.canRestoreMessages(requireContext())) {
+                    pickRestoreFile(BackupHelper.FileKind.BACKUP)
+                } else showRestoreRoleRequired()
             }
             find("save_settings") {
                 val ctx = requireContext().applicationContext
@@ -300,8 +274,7 @@ class SettingsActivity : BaseActivity() {
                 if (com.shomer.messages.util.BackgroundTasks.running) {
                     attachTaskDialog(); return@find
                 }
-                // usual places -> whole phone -> "Could not find it" / Select manually
-                startRestoreSearch(com.shomer.messages.data.BackupHelper.FileKind.SETTINGS)
+                pickRestoreFile(BackupHelper.FileKind.SETTINGS)
             }
             find("reimport") {
                 DsmsAlertBuilder(requireContext())
@@ -312,16 +285,16 @@ class SettingsActivity : BaseActivity() {
                         val ctx = requireContext()
                         val bt = com.shomer.messages.util.BackgroundTasks
                         if (bt.running) { attachTaskDialog(); return@setPositiveButton }
-                        if (!bt.start(ctx, R.string.reimporting,
-                                R.string.reimport_done, R.string.reimport_done)) return@setPositiveButton
+                        val task = bt.start(ctx, R.string.reimporting,
+                            R.string.reimport_done, R.string.reimport_failed) ?: return@setPositiveButton
                         attachTaskDialog()
                         bt.scope.launch {
                             try {
                                 com.shomer.messages.data.Repo.get(ctx.applicationContext)
-                                    .reimportAll { pct -> bt.report(pct, null) }
-                                bt.finish(true)
+                                    .repairChats { pct -> task.report(pct.coerceIn(0, 100), null) }
+                                task.finish(true)
                             } catch (_: Exception) {
-                                bt.finish(false)
+                                task.finish(false)
                             }
                         }
                     }
@@ -475,28 +448,35 @@ class SettingsActivity : BaseActivity() {
                     .setPositiveButton(R.string.export_go) { _, _ ->
                         com.shomer.messages.ui.DsmsToast.makeText(ctx, R.string.exporting_contacts, Toast.LENGTH_SHORT).show()
                         viewLifecycleOwner.lifecycleScope.launch {
-                            val vcf = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                com.shomer.messages.util.ContactVcf.exportAll(ctx)
-                            }
-                            if (vcf.isBlank()) {
-                                com.shomer.messages.ui.DsmsToast.makeText(ctx, R.string.export_contacts_empty, Toast.LENGTH_LONG).show()
-                                return@launch
-                            }
+                            val app = ctx.applicationContext
                             val stamp = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
                                 .format(java.util.Date())
-                            val loc = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { 
-                                val tmp = java.io.File(ctx.cacheDir, "contacts-export.vcf")
-                                tmp.writeText(vcf)
-                                val r = com.shomer.messages.ui.Saver.save(ctx, tmp,
-                                    "contacts-$stamp.vcf", "text/x-vcard",
-                                    com.shomer.messages.ui.Saver.Kind.CONTACTS)
-                                tmp.delete()
-                                r
+                            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                val target = com.shomer.messages.ui.Saver.openNew(app, "contacts-$stamp.vcf",
+                                    "text/x-vcard", com.shomer.messages.ui.Saver.Kind.CONTACTS)
+                                    ?: return@withContext app.getString(R.string.export_contacts_failed)
+                                var published = false
+                                try {
+                                    val count = target.out.bufferedWriter(Charsets.UTF_8).use {
+                                        com.shomer.messages.util.ContactVcf.exportAll(app, it)
+                                    }
+                                    if (count == 0) {
+                                        app.getString(R.string.export_contacts_empty)
+                                    } else {
+                                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                                        target.publish()
+                                        published = true
+                                        app.getString(R.string.export_contacts_done, target.label)
+                                    }
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    app.getString(R.string.export_contacts_failed)
+                                } finally {
+                                    if (!published) target.discard()
+                                }
                             }
-                            com.shomer.messages.ui.DsmsToast.makeText(ctx,
-                                if (loc != null) ctx.getString(R.string.export_contacts_done, loc)
-                                else ctx.getString(R.string.export_contacts_failed),
-                                Toast.LENGTH_LONG).show()
+                            com.shomer.messages.ui.DsmsToast.makeText(ctx, result, Toast.LENGTH_LONG).show()
                         }
                     }
                     .setNegativeButton(android.R.string.cancel, null)
@@ -517,8 +497,10 @@ class SettingsActivity : BaseActivity() {
             }
             find("import_phone") {
                 val ok = com.shomer.messages.util.PhoneImport.startManual(requireContext())
-                com.shomer.messages.ui.DsmsToast.makeText(requireContext(),
-                    if (ok) R.string.import_started else R.string.import_busy, Toast.LENGTH_LONG).show()
+                if (ok || com.shomer.messages.util.BackgroundTasks.current?.titleRes == R.string.import_title) {
+                    com.shomer.messages.ui.TaskDialogs.attach(requireActivity())
+                } else com.shomer.messages.ui.DsmsToast.makeText(
+                    requireContext(), R.string.import_busy, Toast.LENGTH_LONG).show()
             }
             find("resync") {
                 Repo.get(requireContext()).syncRecentFromTelephony()
@@ -611,8 +593,6 @@ class SettingsActivity : BaseActivity() {
                 }
                 activity?.intent?.removeExtra("focus_preference")
             }
-            // back from the all-files access screen during a restore search
-            resumePendingWholeSearch()
             updateAccentSummary()
             updateThemeSummary()
             updateToneSummary()
@@ -985,21 +965,41 @@ class SettingsActivity : BaseActivity() {
             val uri = data?.data ?: return
             if (resultCode != android.app.Activity.RESULT_OK) return
             when (requestCode) {
-                // 301 (system "save as") is no longer started; kept for a
-                // result that arrives after an app update
-                301 -> runBackupTask(exporting = true, uri = uri)
-                REQ_PICK_BACKUP -> confirmRestore(BackupHelper.FileKind.BACKUP, uri, displayName(uri))
-                REQ_PICK_SETTINGS -> confirmRestore(BackupHelper.FileKind.SETTINGS, uri, displayName(uri))
+                // A late result from an older version must never overwrite a document.
+                301 -> com.shomer.messages.ui.DsmsToast.makeText(requireContext(), R.string.backup_use_new_file,
+                    android.widget.Toast.LENGTH_LONG).show()
+                REQ_PICK_BACKUP -> preparePickedRestore(BackupHelper.FileKind.BACKUP, uri)
+                REQ_PICK_SETTINGS -> preparePickedRestore(BackupHelper.FileKind.SETTINGS, uri)
             }
         }
 
-        private fun displayName(uri: android.net.Uri): String {
-            try {
-                requireContext().contentResolver.query(uri,
-                    arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null
-                )?.use { c -> if (c.moveToFirst()) c.getString(0)?.let { return it } }
-            } catch (_: Exception) {}
-            return uri.lastPathSegment ?: uri.toString()
+        private var pickedRestoreNameJob: kotlinx.coroutines.Job? = null
+
+        private fun preparePickedRestore(kind: BackupHelper.FileKind, uri: android.net.Uri) {
+            val resolver = requireContext().applicationContext.contentResolver
+            pickedRestoreNameJob?.cancel()
+            pickedRestoreNameJob = viewLifecycleOwner.lifecycleScope.launch {
+                val name = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    // Even if a provider delays the query, the settings window stays usable.
+                    // Cancelled work must never open a stale confirmation on return.
+                    val label = try {
+                        resolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                            null, null, null)?.use { cursor ->
+                            if (cursor.moveToFirst()) cursor.getString(0) else null
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    label?.takeUnless { it.isBlank() } ?: uri.lastPathSegment ?: uri.toString()
+                }
+                ensureActive()
+                if (isAdded && !requireActivity().isFinishing &&
+                    viewLifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                    confirmRestore(kind, uri, name)
+                }
+            }
         }
 
         private fun backupToDownloads(
@@ -1008,15 +1008,15 @@ class SettingsActivity : BaseActivity() {
             val ctx = requireContext()
             val bt = com.shomer.messages.util.BackgroundTasks
             if (bt.running) { attachTaskDialog(); return }
-            if (!bt.start(ctx, R.string.backing_up, R.string.backup_done, R.string.backup_failed)) return
-            bt.cancellable = true
+            val task = bt.start(ctx, R.string.backing_up, R.string.backup_done, R.string.backup_failed,
+                cancellable = true) ?: return
             attachTaskDialog()
             bt.scope.launch {
                 val out = try {
                     com.shomer.messages.data.BackupHelper
                         .exportToDownloads(ctx.applicationContext, content) { p, d ->
-                            if (bt.cancelRequested) throw com.shomer.messages.data.BackupHelper.Cancelled()
-                            bt.report(p, d)
+                            if (task.cancelRequested) throw com.shomer.messages.data.BackupHelper.Cancelled()
+                            task.report(p, d)
                         }
                 } catch (e: com.shomer.messages.data.BackupHelper.Cancelled) {
                     com.shomer.messages.data.BackupHelper.Outcome(true,
@@ -1026,258 +1026,93 @@ class SettingsActivity : BaseActivity() {
                         com.shomer.messages.data.BackupHelper
                             .reasonFor(ctx.applicationContext, e, reading = false))
                 }
-                bt.finish(out.ok, out.message, cancelled = out.cancelled)
+                task.finish(out.ok, out.message, cancelled = out.cancelled)
             }
         }
 
-        /** Like openAllFilesAccess, but reports whether the screen opened. */
-        private fun openAllFilesAccessOk(): Boolean {
-            if (android.os.Build.VERSION.SDK_INT < 30) return false
-            val ctx = requireContext()
-            val app = Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                android.net.Uri.parse("package:" + ctx.packageName))
-            val all = Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-            for (i in listOf(app, all)) {
-                try { startActivity(i); return true } catch (_: Exception) {}
-            }
-            return false
-        }
+        // ---------------- restore: choose one file ----------------
 
-        private fun openAllFilesAccess() {
-            if (android.os.Build.VERSION.SDK_INT < 30) return
-            val ctx = requireContext()
-            val app = Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                android.net.Uri.parse("package:" + ctx.packageName))
-            val all = Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-            for (i in listOf(app, all)) {
-                try { startActivity(i); return } catch (_: Exception) {}
-            }
-            DsmsAlertBuilder(ctx)
-                .setMessage(R.string.no_access_screen)
+        private fun showRestoreRoleRequired() {
+            DsmsAlertBuilder(requireContext())
+                .setMessage(R.string.restore_requires_default_sms)
                 .setPositiveButton(android.R.string.ok, null)
                 .show()
         }
 
-        // ---------------- restore: find the file ----------------
-        // 1) usual places (D-SMS/Backups or Settings, old Download/D-SMS, Download) -> list + "Select manually"
-        // 2) none: whole-phone search (needs all-files access on Android 11+;
-        //    "Allow access" is offered first, refusing skips to 3)
-        // 3) still none: "Could not find it" -> Select manually / Cancel
-
-        /** Kind waiting for the user to come back from the all-files access screen. */
-        private var pendingWholeSearch: com.shomer.messages.data.BackupHelper.FileKind? = null
-
-        private fun startRestoreSearch(kind: com.shomer.messages.data.BackupHelper.FileKind) {
-            val ctx = requireContext().applicationContext
-            lifecycleScope.launch {
-                val found = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    try { BackupHelper.findLocal(ctx, kind) } catch (_: Exception) { null }
-                }
-                if (!isAdded) return@launch
-                if (found != null && found.files.isNotEmpty()) showFoundList(kind, found.files)
-                else askAccessThenSearchPhone(kind)
-            }
-        }
-
-        private fun showFoundList(
-            kind: com.shomer.messages.data.BackupHelper.FileKind,
-            files: List<BackupHelper.LocalBackup>
-        ) {
-            if (!isAdded) return
-            val title = if (kind == BackupHelper.FileKind.BACKUP) R.string.pick_backup else R.string.pick_settings_file
-            // name, with the folder underneath when it's not the usual one
-            val labels = files.map { f ->
-                if (f.where.isBlank() || f.where.startsWith("Download")) f.displayName
-                else f.displayName + "\n" + f.where
-            } + getString(R.string.select_manually)
-            DsmsAlertBuilder(requireContext())
-                .setTitle(title)
-                .setItems(labels.toTypedArray()) { _, which ->
-                    if (which < files.size) confirmRestore(kind, files[which].uri, files[which].displayName)
-                    else browseFor(kind)
-                }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
-        }
-
-        private fun askAccessThenSearchPhone(kind: com.shomer.messages.data.BackupHelper.FileKind) {
-            if (!isAdded) return
-            val needAccess = android.os.Build.VERSION.SDK_INT >= 30 &&
-                !android.os.Environment.isExternalStorageManager()
-            if (!needAccess) { searchWholePhone(kind); return }
-            DsmsAlertBuilder(requireContext())
-                .setTitle(R.string.search_phone_title)
-                .setMessage(R.string.search_phone_need_access)
-                .setPositiveButton(R.string.allow_access) { _, _ ->
-                    pendingWholeSearch = kind
-                    if (!openAllFilesAccessOk()) { pendingWholeSearch = null; showNotFound(kind) }
-                }
-                .setNegativeButton(R.string.skip) { _, _ -> showNotFound(kind) }
-                // BACK = refused too: still offer manual selection
-                .setOnCancelListener { showNotFound(kind) }
-                .show()
-        }
-
-        /** Called from onResume: back from the all-files access screen. */
-        private fun resumePendingWholeSearch() {
-            val kind = pendingWholeSearch ?: return
-            pendingWholeSearch = null
-            val granted = android.os.Build.VERSION.SDK_INT < 30 ||
-                android.os.Environment.isExternalStorageManager()
-            if (granted) searchWholePhone(kind) else showNotFound(kind)
-        }
-
-        private fun searchWholePhone(kind: com.shomer.messages.data.BackupHelper.FileKind) {
-            if (!isAdded) return
-            val act = requireActivity()
-            val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
-            // fixed height: the two count lines are reserved, and the
-            // current folder is ONE middle-cut line, so the pop-up never resizes
-            val status = android.widget.TextView(act).apply {
-                setPadding(dp(22), dp(4), dp(22), 0)
-                textSize = 14f
-                setLines(2)
-                text = getString(R.string.search_progress, 0, 0)
-            }
-            val curPath = android.widget.TextView(act).apply {
-                setPadding(dp(22), 0, dp(22), dp(8))
-                textSize = 12f
-                isSingleLine = true
-                setLines(1)
-                ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-                textDirection = android.view.View.TEXT_DIRECTION_LTR   // a path
-                text = " "
-            }
-            val bar = android.widget.ProgressBar(act, null, android.R.attr.progressBarStyleHorizontal).apply {
-                isIndeterminate = true
-                val tint = android.content.res.ColorStateList.valueOf(
-                    com.shomer.messages.ui.ThemeUtils.accentColor(act))
-                indeterminateTintList = tint
-                setPadding(dp(22), 0, dp(22), 0)
-            }
-            val box = android.widget.LinearLayout(act).apply {
-                orientation = android.widget.LinearLayout.VERTICAL
-                addView(bar)
-                addView(status)
-                addView(curPath)
-            }
-            val stop = java.util.concurrent.atomic.AtomicBoolean(false)
-            val dialog = DsmsAlertBuilder(act)
-                .setCustomTitle(com.shomer.messages.ui.Dialogs.title(
-                    act, getString(R.string.searching_whole_phone)))
-                .setView(box)
-                .setNegativeButton(android.R.string.cancel) { _, _ -> stop.set(true) }
-                .setOnCancelListener { stop.set(true) }   // BACK
-                .create()
-            dialog.setCanceledOnTouchOutside(false)
-            dialog.show()
-            val ctx = act.applicationContext
-            lifecycleScope.launch {
-                var lastUi = 0L
-                val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    try {
-                        BackupHelper.searchWholePhone(ctx, kind, { stop.get() }) { dirs, found, cur ->
-                            val now = android.os.SystemClock.uptimeMillis()
-                            if (now - lastUi > 250) {
-                                lastUi = now
-                                status.post {
-                                    if (isAdded) {
-                                        status.text = getString(R.string.search_progress, dirs, found)
-                                        curPath.text = cur.ifEmpty { " " }
-                                    }
-                                }
-                            }
-                        }
-                    } catch (_: Exception) { emptyList() }
-                }
-                if (!isAdded) return@launch
-                try { dialog.dismiss() } catch (_: Exception) {}
-                if (stop.get()) return@launch
-                if (result.isNotEmpty()) showFoundList(kind, result) else showNotFound(kind)
-            }
-        }
-
-        private fun showNotFound(kind: com.shomer.messages.data.BackupHelper.FileKind) {
-            if (!isAdded) return
-            val what = getString(if (kind == BackupHelper.FileKind.BACKUP) R.string.what_backups
-                else R.string.what_settings_files)
-            DsmsAlertBuilder(requireContext())
-                .setTitle(R.string.could_not_find_it)
-                .setMessage(getString(R.string.not_found_on_phone, what))
-                .setPositiveButton(R.string.select_manually) { _, _ -> browseFor(kind) }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
-        }
-
-        /** Restore entry point: the system file picker when the phone has
-         *  one (opening in the D-SMS backup folder where supported);
-         *  otherwise the app's own keypad file browser, starting there. */
-        private fun browseFor(kind: com.shomer.messages.data.BackupHelper.FileKind) {
-            @Suppress("DEPRECATION")
-            val downloads = android.os.Environment
-                .getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
-            // first existing folder of: D-SMS/<Backups|Settings> at the top,
-            // under Download, SD card, then the old Download/D-SMS
-            val sk = if (kind == BackupHelper.FileKind.BACKUP)
-                com.shomer.messages.ui.Saver.Kind.BACKUPS
-                else com.shomer.messages.ui.Saver.Kind.SETTINGS
-            val ourDir = com.shomer.messages.ui.Saver.lookIn(requireContext(), sk)
-                .map { it.first }.firstOrNull { it.isDirectory }
-                ?: java.io.File(downloads, BackupHelper.FOLDER)
-            val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "*/*"
-                // start in that folder (Android 8+; pickers that don't
-                // support it just open their usual place)
-                @Suppress("DEPRECATION")
-                val top = android.os.Environment.getExternalStorageDirectory().absolutePath
-                if (android.os.Build.VERSION.SDK_INT >= 26) {
-                    val docId = if (ourDir.isDirectory && ourDir.absolutePath.startsWith("$top/"))
-                        "primary:" + ourDir.absolutePath.removePrefix("$top/")
-                        else "primary:" + android.os.Environment.DIRECTORY_DOWNLOADS
-                    try {
-                        putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI,
-                            android.provider.DocumentsContract.buildDocumentUri(
-                                "com.android.externalstorage.documents", docId))
-                    } catch (_: Exception) {}
-                }
-            }
+        private fun pickRestoreFile(kind: BackupHelper.FileKind) {
             val req = if (kind == BackupHelper.FileKind.BACKUP) REQ_PICK_BACKUP else REQ_PICK_SETTINGS
-            val hasPicker = try {
-                i.resolveActivity(requireContext().packageManager) != null
-            } catch (_: Exception) { false }
-            if (hasPicker) {
+            // System providers grant access to the picked document only. Keep loose
+            // MIME filtering for older ZIP/JSON files a provider labels generically.
+            for (action in listOf(Intent.ACTION_OPEN_DOCUMENT, Intent.ACTION_GET_CONTENT)) {
+                val intent = Intent(action).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
                 try {
                     @Suppress("DEPRECATION")
-                    startActivityForResult(i, req)
+                    startActivityForResult(intent, req)
                     return
-                } catch (_: Exception) { /* fall through to our own browser */ }
+                } catch (_: android.content.ActivityNotFoundException) {
+                    // Some keypad ROMs ship without DocumentsUI.
+                } catch (_: SecurityException) {
+                    // A ROM may advertise an unavailable picker.
+                }
             }
-            // no system picker: our own browser. On Android 11+ it can only
-            // see files from an earlier install with all-files access, so
-            // offer that first when it is off.
-            val needAccess = android.os.Build.VERSION.SDK_INT >= 30 &&
-                !android.os.Environment.isExternalStorageManager()
-            if (needAccess) {
-                DsmsAlertBuilder(requireContext())
-                    .setMessage(R.string.all_files_access_off)
-                    .setPositiveButton(R.string.allow_access) { _, _ -> openAllFilesAccess() }
-                    .setNeutralButton(R.string.browse_anyway) { _, _ -> openOwnBrowser(kind, ourDir, downloads) }
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .show()
-            } else openOwnBrowser(kind, ourDir, downloads)
+            showLocalRestoreFallback(kind)
         }
 
-        private fun openOwnBrowser(
-            kind: com.shomer.messages.data.BackupHelper.FileKind,
-            ourDir: java.io.File, downloads: java.io.File
-        ) {
-            if (!isAdded) return
-            // settings can also be read from a backup zip
-            val suffixes = if (kind == BackupHelper.FileKind.BACKUP) listOf(".zip") else listOf(".json", ".zip")
-            com.shomer.messages.ui.FileBrowserDialog.show(requireActivity(), suffixes,
-                onPick = { uri, name -> if (isAdded) confirmRestore(kind, uri, name) },
-                start = if (ourDir.isDirectory) ourDir else downloads)
+        private fun showLocalRestoreFallback(kind: BackupHelper.FileKind) {
+            val ctx = requireContext().applicationContext
+            lifecycleScope.launch {
+                val files = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching { BackupHelper.findLocal(ctx, kind) }.getOrDefault(emptyList())
+                }
+                if (!isAdded) return@launch
+                if (files.isEmpty()) {
+                    chooseBackupFolder(kind)
+                    return@launch
+                }
+                val title = if (kind == BackupHelper.FileKind.BACKUP) R.string.pick_backup
+                    else R.string.pick_settings_file
+                val labels = files.map { f ->
+                    if (f.where.isBlank()) f.displayName else f.displayName + "\n" + f.where
+                } + getString(R.string.select_manually)
+                DsmsAlertBuilder(requireContext())
+                    .setTitle(title)
+                    .setItems(labels.toTypedArray()) { _, which ->
+                        files.getOrNull(which)?.let { confirmRestore(kind, it.uri, it.displayName) }
+                            ?: chooseBackupFolder(kind)
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            }
+        }
+
+        private fun chooseBackupFolder(kind: BackupHelper.FileKind) {
+            // Pickerless ROM fallback: select a known backup folder explicitly.
+            // Never walk the whole device or ask for all-files permission.
+            val ctx = requireContext()
+            val folders = BackupHelper.legacyRestoreFolders(ctx, kind)
+                .filter { (folder, _) -> folder.isDirectory && folder.canRead() }
+            if (folders.isEmpty()) {
+                DsmsAlertBuilder(ctx)
+                    .setMessage(R.string.restore_no_accessible_folder)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show()
+                return
+            }
+            DsmsAlertBuilder(ctx)
+                .setTitle(R.string.restore_choose_folder)
+                .setItems(folders.map { it.second }.toTypedArray()) { _, which ->
+                    val (folder, _) = folders[which]
+                    val suffixes = if (kind == BackupHelper.FileKind.BACKUP) listOf(".zip")
+                        else listOf(".json", ".zip")
+                    com.shomer.messages.ui.FileBrowserDialog.show(requireActivity(), suffixes,
+                        onPick = { uri, name -> if (isAdded) confirmRestore(kind, uri, name) },
+                        start = folder, boundary = folder)
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
         }
 
         private fun confirmRestore(
@@ -1286,13 +1121,17 @@ class SettingsActivity : BaseActivity() {
         ) {
             if (!isAdded) return
             if (kind == BackupHelper.FileKind.BACKUP) {
+                if (!BackupHelper.canRestoreMessages(requireContext())) {
+                    showRestoreRoleRequired()
+                    return
+                }
                 val text = getString(R.string.restore_confirm_file, name) + "\n\n" +
                     getString(R.string.restore_warning)
                 DsmsAlertBuilder(requireContext())
                     .setTitle(R.string.restore_title)
                     .setView(com.shomer.messages.ui.Dialogs.scrollableMessageText(
                         requireActivity(), text))
-                    .setPositiveButton(R.string.restore) { _, _ -> runBackupTask(exporting = false, uri = uri) }
+                    .setPositiveButton(R.string.restore) { _, _ -> runRestoreTask(uri) }
                     .setNegativeButton(android.R.string.cancel, null)
                     .show()
             } else {
@@ -1319,7 +1158,7 @@ class SettingsActivity : BaseActivity() {
                     .setPositiveButton(android.R.string.ok, null)
                     .setOnDismissListener {
                         // rebuild the screen so theme / sizes / keys take effect
-                        if (out.ok && !act.isFinishing) act.recreate()
+                        if (out.settingsApplied && !act.isFinishing) act.recreate()
                     }
                     .show()
             }
@@ -1330,30 +1169,24 @@ class SettingsActivity : BaseActivity() {
             com.shomer.messages.ui.TaskDialogs.attach(requireActivity())
         }
 
-        private fun runBackupTask(exporting: Boolean, uri: android.net.Uri) {
+        private fun runRestoreTask(uri: android.net.Uri) {
             val ctx = requireContext()
             val bt = com.shomer.messages.util.BackgroundTasks
             if (bt.running) { attachTaskDialog(); return }
-            val okRes = if (exporting) R.string.backup_done else R.string.restore_done
-            val failRes = if (exporting) R.string.backup_failed else R.string.restore_failed
-            if (!bt.start(ctx, if (exporting) R.string.backing_up else R.string.restoring, okRes, failRes)) return
-            bt.cancellable = true
+            val task = bt.start(ctx, R.string.restoring, R.string.restore_done, R.string.restore_failed,
+                cancellable = true) ?: return
             attachTaskDialog()
             bt.scope.launch {
-                val reporter = com.shomer.messages.data.BackupHelper.Progress { p, d ->
-                    if (exporting && bt.cancelRequested) throw BackupHelper.Cancelled()
-                    bt.report(p, d)
-                }
                 val out = try {
-                    if (exporting) BackupHelper.export(ctx.applicationContext, uri, BackupHelper.Content.ALL, reporter)
-                    else BackupHelper.restore(ctx.applicationContext, uri, reporter,
-                        cancelled = { bt.cancelRequested }, stopNotAllowed = { bt.cancellable = false })
-                } catch (e: BackupHelper.Cancelled) {
-                    BackupHelper.Outcome(true, ctx.getString(R.string.backup_cancelled), cancelled = true)
-                } catch (e: Throwable) {
-                    BackupHelper.Outcome(false, BackupHelper.reasonFor(ctx.applicationContext, e, reading = !exporting))
+                    BackupHelper.restore(ctx.applicationContext, uri, BackupHelper.Progress(task::report),
+                        cancelled = { task.cancelRequested }, stopNotAllowed = task::disallowCancel)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    task.finish(false)
+                    throw e
+                } catch (e: Exception) {
+                    BackupHelper.Outcome(false, BackupHelper.reasonFor(ctx.applicationContext, e, reading = true))
                 }
-                bt.finish(out.ok, out.message, out.settingsApplied, out.cancelled)
+                task.finish(out.ok, out.message, out.settingsApplied, out.cancelled)
             }
         }
 
@@ -1386,23 +1219,34 @@ abstract class SimpleListActivity : BaseActivity() {
         load()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus && ::binding.isInitialized && binding.list.adapter is RowAdapter<*>) {
+            for (i in 0 until binding.list.childCount) {
+                (binding.list.getChildViewHolder(binding.list.getChildAt(i)) as? RowAdapter.VH)?.press?.clear()
+            }
+        }
+    }
+
     protected fun setEmpty(empty: Boolean) {
         binding.emptyLabel.visibility = if (empty) View.VISIBLE else View.GONE
     }
 }
 
-class RowAdapter(
-    private val onClick: (Int) -> Unit
+internal class RowAdapter<T : Any>(
+    private val onClick: (T) -> Unit
 ) : RecyclerView.Adapter<RowAdapter.VH>() {
 
-    var lines: List<Pair<String, String>> = emptyList()
+    private var lines: List<BoundSettingsRow<T>> = emptyList()
 
-    fun submit(list: List<Pair<String, String>>) {
-        lines = list
+    fun submit(list: List<BoundSettingsRow<T>>) {
+        lines = list.toList()
         notifyDataSetChanged()
     }
 
-    class VH(val b: ItemSuggestionBinding) : RecyclerView.ViewHolder(b.root)
+    class VH(val b: ItemSuggestionBinding) : RecyclerView.ViewHolder(b.root) {
+        internal val press = PanelSoftkeyPress()
+    }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
         val b = ItemSuggestionBinding.inflate(LayoutInflater.from(parent.context), parent, false)
@@ -1415,9 +1259,44 @@ class RowAdapter(
     override fun getItemCount(): Int = lines.size
 
     override fun onBindViewHolder(holder: VH, position: Int) {
-        holder.b.suggestionName.text = lines[position].first
-        holder.b.suggestionNumber.text = lines[position].second
-        holder.itemView.setOnClickListener { onClick(position) }
+        val bound = lines[position]
+        holder.press.clear()
+        holder.b.suggestionName.text = bound.title
+        holder.b.suggestionNumber.text = bound.subtitle
+        fun current() = currentBoundSettingsRow(lines, holder.bindingAdapterPosition, bound)
+        holder.itemView.setOnClickListener { current()?.let { onClick(it.target) } }
+        holder.itemView.onFocusChangeListener = View.OnFocusChangeListener { _, focused ->
+            if (!focused) holder.press.clear()
+        }
+        holder.itemView.setOnKeyListener { view, code, event ->
+            if (!Dpad.isOk(code)) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) holder.press.clear()
+                return@setOnKeyListener false
+            }
+            val key = KeypadPressIdentity(code, event.deviceId, event.downTime)
+            val available = view.hasFocus() && view.hasWindowFocus() && view.isAttachedToWindow &&
+                current() != null
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                holder.press.down(key, event.repeatCount, available && !event.isCanceled)
+            } else if (event.action == KeyEvent.ACTION_UP &&
+                holder.press.up(key, event.isCanceled || event.repeatCount != 0, available)) {
+                view.performClick()
+            }
+            true
+        }
+    }
+
+    override fun onViewDetachedFromWindow(holder: VH) {
+        holder.press.clear()
+        super.onViewDetachedFromWindow(holder)
+    }
+
+    override fun onViewRecycled(holder: VH) {
+        holder.press.clear()
+        holder.itemView.setOnKeyListener(null)
+        holder.itemView.setOnClickListener(null)
+        holder.itemView.onFocusChangeListener = null
+        super.onViewRecycled(holder)
     }
 }
 
@@ -1425,8 +1304,7 @@ class RowAdapter(
 
 class KeywordsActivity : SimpleListActivity() {
 
-    private var items: List<KeywordEntity> = emptyList()
-    private val adapter = RowAdapter { pos -> keywordOptions(items[pos]) }
+    private val adapter = RowAdapter<KeywordEntity>(::keywordOptions)
 
     override fun titleRes(): Int = R.string.keywords_title
 
@@ -1440,8 +1318,8 @@ class KeywordsActivity : SimpleListActivity() {
 
     override fun load() {
         lifecycleScope.launch {
-            items = repo.db.keywords().all()
-            adapter.submit(items.map { it.keyword to keywordSubtitle(it) })
+            val items = repo.db.keywords().all()
+            adapter.submit(items.map { BoundSettingsRow(it, it.keyword, keywordSubtitle(it)) })
             setEmpty(items.isEmpty())
         }
     }
@@ -1547,7 +1425,8 @@ class KeywordsActivity : SimpleListActivity() {
 class RecycleBinActivity : SimpleListActivity() {
 
     private var items: List<BinRow> = emptyList()
-    private val adapter = RowAdapter { pos -> rowOptions(items[pos]) }
+    private var loadJob: kotlinx.coroutines.Job? = null
+    private val adapter = BinAdapter(::rowOptions)
 
     override fun titleRes(): Int = R.string.bin_title
 
@@ -1556,47 +1435,128 @@ class RecycleBinActivity : SimpleListActivity() {
         binding.list.adapter = adapter
         binding.btnAction.visibility = View.VISIBLE
         binding.btnAction.setText(R.string.empty_bin)
+        binding.btnAction.isEnabled = false
         binding.btnAction.setOnClickListener { emptyBin() }
     }
 
     override fun load() {
-        lifecycleScope.launch {
-            items = repo.db.messages().binList()
-            adapter.submit(items.map {
-                val label = if (it.body.isNotBlank()) it.body.take(80)
-                else getString(if (it.isMms) R.string.snippet_attachment else R.string.app_name)
-                label to getString(
-                    R.string.deleted_on, Formatters.listStamp(it.deletedAt)
-                )
+        loadJob?.cancel()
+        loadJob = lifecycleScope.launch {
+            val latest = repo.db.messages().binList()
+            ensureActive()
+            items = latest
+            adapter.submitList(latest.map {
+                BinItem(it, labelFor(it), getString(R.string.deleted_on, Formatters.listStamp(it.deletedAt)))
             })
-            setEmpty(items.isEmpty())
+            binding.btnAction.isEnabled = latest.isNotEmpty()
+            setEmpty(latest.isEmpty())
         }
     }
 
-    private fun rowOptions(row: BinRow) {
+    private fun labelFor(row: BinRow): String = if (row.body.isNotBlank()) row.body.take(80)
+        else listOfNotNull(
+            getString(if (row.isMms) R.string.snippet_attachment else R.string.app_name),
+            row.address.takeIf { it.isNotBlank() }
+        ).joinToString(" · ")
+
+    private fun rowOptions(bound: BinItem) {
+        // A focused view can receive CENTER before RecyclerView rebinds it. Never
+        // resolve that event by the old position or silently pick another row.
+        if (bound.row !in items) return
+        lifecycleScope.launch {
+            val current = repo.db.messages().byId(bound.row.id)
+            if (current?.deletedAt != bound.row.deletedAt) {
+                load()
+                return@launch
+            }
+            if (bound.row in items &&
+                lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) &&
+                hasWindowFocus()
+            ) showRowOptions(bound)
+        }
+    }
+
+    private fun showRowOptions(bound: BinItem) {
         val options = arrayOf(getString(R.string.restore), getString(R.string.delete_forever))
         DsmsAlertBuilder(this)
+            .setTitle(bound.label)
             .setItems(options) { _, which ->
-                lifecycleScope.launch {
-                    if (which == 0) repo.restoreMessage(row.id) else repo.hardDeleteMessage(row.id)
-                    load()
+                if (bound.row !in items) return@setItems
+                when (which) {
+                    0 -> lifecycleScope.launch {
+                        repo.restoreMessage(bound.row.id, expectedDeletedAt = bound.row.deletedAt)
+                        load()
+                    }
+                    1 -> confirmDelete(bound)
                 }
             }
+            .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
-    private fun emptyBin() {
-        if (items.isEmpty()) return
+    private fun confirmDelete(bound: BinItem) {
         DsmsAlertBuilder(this)
-            .setMessage(getString(R.string.empty_bin_confirm, items.size))
-            .setPositiveButton(R.string.empty_bin) { _, _ ->
+            .setTitle(R.string.delete_forever)
+            .setMessage(getString(R.string.bin_delete_exact_confirm, bound.label, bound.subtitle))
+            .setPositiveButton(R.string.delete_forever) { _, _ ->
                 lifecycleScope.launch {
-                    items.forEach { repo.hardDeleteMessage(it.id) }
+                    repo.hardDeleteMessage(bound.row.id, expectedDeletedAt = bound.row.deletedAt)
                     load()
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+    }
+
+    private fun emptyBin() {
+        val confirmedRows = items.toList()
+        if (confirmedRows.isEmpty()) return
+        DsmsAlertBuilder(this)
+            .setMessage(getString(R.string.empty_bin_confirm, confirmedRows.size))
+            .setPositiveButton(R.string.empty_bin) { _, _ ->
+                lifecycleScope.launch {
+                    confirmedRows.forEach {
+                        repo.hardDeleteMessage(it.id, expectedDeletedAt = it.deletedAt)
+                    }
+                    load()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private data class BinItem(val row: BinRow, val label: String, val subtitle: String)
+
+    private class BinAdapter(private val onClick: (BinItem) -> Unit) :
+        androidx.recyclerview.widget.ListAdapter<BinItem, RowAdapter.VH>(
+            object : androidx.recyclerview.widget.DiffUtil.ItemCallback<BinItem>() {
+                override fun areItemsTheSame(old: BinItem, new: BinItem) = old.row.id == new.row.id
+                override fun areContentsTheSame(old: BinItem, new: BinItem) = old == new
+            }
+        ) {
+        init { setHasStableIds(true) }
+
+        override fun getItemId(position: Int) = getItem(position).row.id
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RowAdapter.VH {
+            val b = ItemSuggestionBinding.inflate(LayoutInflater.from(parent.context), parent, false)
+            b.root.isFocusable = true
+            b.root.background = ThemeUtils.focusFill(parent.context)
+            b.root.foreground = ThemeUtils.focusStroke(parent.context)
+            return RowAdapter.VH(b)
+        }
+
+        override fun onBindViewHolder(holder: RowAdapter.VH, position: Int) {
+            val bound = getItem(position)
+            holder.b.suggestionName.text = bound.label
+            holder.b.suggestionNumber.text = bound.subtitle
+            holder.itemView.setOnClickListener { onClick(bound) }
+        }
+
+        override fun onViewRecycled(holder: RowAdapter.VH) {
+            holder.itemView.setOnClickListener(null)
+            super.onViewRecycled(holder)
+        }
     }
 }
 
@@ -1604,20 +1564,26 @@ class RecycleBinActivity : SimpleListActivity() {
 
 class HiddenConversationsActivity : SimpleListActivity() {
 
-    private var items: List<ConversationEntity> = emptyList()
-    private val adapter = RowAdapter { pos -> rowOptions(items[pos]) }
+    private val adapter = RowAdapter<ConversationEntity>(::rowOptions)
 
     override fun titleRes(): Int = R.string.hidden_title
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         super.onCreate(savedInstanceState)
         binding.list.adapter = adapter
+        binding.btnAction.visibility = View.VISIBLE
+        binding.btnAction.setText(R.string.menu_search)
+        binding.btnAction.setOnClickListener {
+            startActivity(Intent(this, com.shomer.messages.ui.SearchActivity::class.java)
+                .putExtra(com.shomer.messages.ui.SearchActivity.EXTRA_HIDDEN_ONLY, true))
+        }
     }
 
     override fun load() {
         lifecycleScope.launch {
-            items = com.shomer.messages.data.NotesChat.filterOff(this@HiddenConversationsActivity, repo.db.conversations().hiddenList())
-            adapter.submit(items.map { it.displayTitle() to it.snippet.take(80) })
+            val items = com.shomer.messages.data.NotesChat.filterOff(this@HiddenConversationsActivity, repo.db.conversations().hiddenList())
+            adapter.submit(items.map { BoundSettingsRow(it, it.displayTitle(), it.snippet.take(80)) })
             setEmpty(items.isEmpty())
         }
     }
@@ -1629,10 +1595,10 @@ class HiddenConversationsActivity : SimpleListActivity() {
             .setItems(options) { _, which ->
                 when (which) {
                     0 -> startActivity(Intent(this, ThreadActivity::class.java)
-                        .putExtra(ThreadActivity.EXTRA_CONVO_ID, c.id))
+                        .putExtra(ThreadActivity.EXTRA_CONVO_ID, c.id)
+                        .putExtra(com.shomer.messages.ui.ConversationPrivacy.EXTRA_SECURE_SOURCE, true))
                     1 -> lifecycleScope.launch {
-                        repo.db.conversations().setHidden(c.id, false)
-                        ChangeBus.ping()
+                        repo.setConvoHidden(c.id, false)
                         load()
                     }
                 }
@@ -1645,8 +1611,7 @@ class HiddenConversationsActivity : SimpleListActivity() {
 
 class BlockedMessagesActivity : SimpleListActivity() {
 
-    private var items: List<BinRow> = emptyList()
-    private val adapter = RowAdapter { pos -> rowOptions(items[pos]) }
+    private val adapter = RowAdapter<BinRow>(::rowOptions)
 
     override fun titleRes(): Int = R.string.blocked_title
 
@@ -1657,9 +1622,9 @@ class BlockedMessagesActivity : SimpleListActivity() {
 
     override fun load() {
         lifecycleScope.launch {
-            items = repo.db.messages().blockedList()
+            val items = repo.db.messages().blockedList()
             adapter.submit(items.map {
-                it.body.take(80) to (it.address + "  \u00B7  " + Formatters.listStamp(it.date))
+                BoundSettingsRow(it, it.body.take(80), it.address + "  \u00B7  " + Formatters.listStamp(it.date))
             })
             setEmpty(items.isEmpty())
         }
@@ -1718,12 +1683,9 @@ class SoftkeyConfigActivity : BaseActivity() {
                     KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN,
                     KeyEvent.KEYCODE_POWER, KeyEvent.KEYCODE_CAMERA,
                     KeyEvent.KEYCODE_CLEAR, KeyEvent.KEYCODE_DEL,
-                    KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_SPACE,
+                    KeyEvent.KEYCODE_SPACE,
                     KeyEvent.KEYCODE_TAB, KeyEvent.KEYCODE_SYM,
                     KeyEvent.KEYCODE_HEADSETHOOK,
-                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
-                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
-                    KeyEvent.KEYCODE_DPAD_CENTER,
                     KeyEvent.KEYCODE_COMMA, KeyEvent.KEYCODE_PERIOD,
                     KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT,
                     KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT
@@ -1807,7 +1769,7 @@ class SoftkeyConfigActivity : BaseActivity() {
             .setView(com.shomer.messages.ui.Dialogs.inputPanel(this, input, getString(R.string.key_code_hint)))
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 val code = input.text?.toString()?.toIntOrNull() ?: return@setPositiveButton
-                if (code <= 0 || code in BLOCKED_KEYS) {
+                if (!SoftkeyCapturePolicy.canCapture(code, BLOCKED_KEYS)) {
                     com.shomer.messages.ui.DsmsToast.makeText(this, R.string.not_a_softkey, Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
@@ -1863,27 +1825,20 @@ class SoftkeyConfigActivity : BaseActivity() {
                 true else super.dispatchKeyEvent(event)
         }
         val code = event.keyCode
-        val navKeys = setOf(
-            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT,
-            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER
-        )
-        if (code != KeyEvent.KEYCODE_BACK && code !in navKeys) {
-            lastSeenCode = code
-            render()
-        }
-        if (code == KeyEvent.KEYCODE_BACK) {
-            finishFlow(save = false)
-            return true
-        }
-        // let the D-pad still reach the Skip button; block it from being captured
-        if (code in BLOCKED_KEYS) {
-            if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN ||
-                code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT ||
-                code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER
-            ) {
-                return super.dispatchKeyEvent(event)
+        when (SoftkeyCapturePolicy.physicalDown(code, event.repeatCount, event.isCanceled, BLOCKED_KEYS)) {
+            SoftkeyCapturePolicy.Result.BACK -> {
+                finishFlow(save = false)
+                return true
             }
-            com.shomer.messages.ui.DsmsToast.makeText(this, R.string.not_a_softkey, Toast.LENGTH_SHORT).show()
+            SoftkeyCapturePolicy.Result.NAVIGATION -> return super.dispatchKeyEvent(event)
+            SoftkeyCapturePolicy.Result.IGNORE -> return true
+            SoftkeyCapturePolicy.Result.REJECT, SoftkeyCapturePolicy.Result.CAPTURE -> {
+                lastSeenCode = code
+                render()
+            }
+        }
+        if (!SoftkeyCapturePolicy.canCapture(code, BLOCKED_KEYS)) {
+            DsmsToast.makeText(this, R.string.not_a_softkey, Toast.LENGTH_SHORT).show()
             return true
         }
         acceptCode(code)

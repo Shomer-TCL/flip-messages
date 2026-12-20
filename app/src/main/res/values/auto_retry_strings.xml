@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="auto_retry_waiting">Waiting to retry</string>
+    <string name="auto_retry_cancel">Cancel automatic retry</string>
+    <string name="auto_retry_platform_unavailable">Automatic retry can’t verify SIM service on this Android version. Use Retry instead.</string>
+    <string name="auto_retry_not_armed">Automatic retry wasn’t set. Check the message’s current status.</string>
+    <string name="auto_retry_no_longer_waiting">This message is no longer waiting to retry.</string>
+    <string name="auto_retry_background_unavailable">Automatic retry is queued. Background checks are unavailable; open Messages when service returns.</string>
+</resources>

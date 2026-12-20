@@ -9,11 +9,8 @@ import android.util.LruCache
 object ContactPhotoMemory {
     private val lock = Any()
     // ~24 finished 42dp badges (~1–2 MB). Low-RAM keypad phones stay bounded.
-    private val cache = object : LruCache<String, Bitmap>(24) {
-        override fun entryRemoved(evicted: Boolean, key: String, old: Bitmap, new: Bitmap?) {
-            if (evicted && old !== new && !old.isRecycled) old.recycle()
-        }
-    }
+    // Views can retain a cached bitmap after eviction; only drop the cache reference.
+    private val cache = LruCache<String, Bitmap>(24)
 
     fun key(address: String, color: Int) = "round|${address.trim()}|$color"
 

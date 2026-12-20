@@ -5,6 +5,8 @@ import android.graphics.drawable.GradientDrawable
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.ConcatAdapter
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -14,7 +16,9 @@ import com.shomer.messages.data.ConversationEntity
 import com.shomer.messages.data.Repo
 import com.shomer.messages.databinding.ItemConversationBinding
 import com.shomer.messages.util.Prefs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -38,31 +42,13 @@ object ChatTargetPicker {
         onPickMany: ((List<ConversationEntity>) -> Unit)? = null,
         onPick: (ConversationEntity) -> Unit,
     ) {
-        activity.lifecycleScope.launch {
-            val convos = try {
-                withContext(Dispatchers.IO) {
-                    // the notes chat is a fine target (forward/share to Notes
-                    // just saves) while it is switched on
-                    com.shomer.messages.data.NotesChat.applyToList(activity, Repo.get(activity).db,
-                        Repo.get(activity).db.conversations().visible())
-                }
-                    .sortedByDescending { it.snippetDate }
-            } catch (_: Exception) { emptyList() }
-            if (activity.isFinishing || activity.isDestroyed) return@launch
-            open(activity, title, convos, onNew, onCancel, onPickMany, onPick)
-        }
-    }
-
-    private fun open(
-        activity: BaseActivity, title: String, convos: List<ConversationEntity>,
-        onNew: () -> Unit, onCancel: () -> Unit,
-        onPickMany: ((List<ConversationEntity>) -> Unit)?, onPick: (ConversationEntity) -> Unit,
-    ) {
-        var done = false
+        if (activity.isFinishing || activity.isDestroyed) return
+        val opening = ChatTargetOpening()
+        var load: Job? = null
         var panel: FullScreenPanel? = null
         fun finish(action: () -> Unit) {
-            if (done) return
-            done = true
+            if (!opening.close()) return
+            load?.cancel()
             panel?.dismiss()
             action()
         }
@@ -92,14 +78,15 @@ object ChatTargetPicker {
             onOptions = { },         // no long-press menu here
             isSelected = { id -> id in ticked },
             showTick = onPickMany != null
-        ).also { it.submit(convos) }
+        )
         chatsRef = chats
-        list.adapter = ConcatAdapter(
+        val rows = ConcatAdapter(
             ConcatAdapter.Config.Builder().setIsolateViewTypes(true).setStableIdMode(
                 ConcatAdapter.Config.StableIdMode.NO_STABLE_IDS).build(),
-            newRow, chats
+            newRow
         )
-        val p = FullScreenPanel(activity, title, list)
+        list.adapter = rows
+        val p = FullScreenPanel(activity, activity.getString(R.string.chat_target_loading, title), list)
         panel = p
         // the confirming action is on the RIGHT soft key (owner request),
         // Cancel on the LEFT; both act on key-up (FullScreenPanel)
@@ -110,16 +97,56 @@ object ChatTargetPicker {
             updateSend = {
                 if (ticked.isEmpty()) p.setRight(null, null)
                 else p.setRight(activity.getString(R.string.send_to_n, ticked.size)) {
-                    val picked = ticked.mapNotNull { id -> convos.firstOrNull { it.id == id } }
+                    val picked = ticked.mapNotNull { id -> chats.items.firstOrNull { it.id == id } }
                     if (picked.isNotEmpty()) finish { onPickMany(picked) }
                 }
             }
         }
-        p.dialog.setOnCancelListener { finish(onCancel) }   // BACK
+        val teardown = object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                // Host destruction closes quietly: unlike a user's Back it
+                // must not invoke the caller's destructive cancel callback.
+                if (opening.close()) load?.cancel()
+                p.dismiss()
+            }
+        }
+        activity.lifecycle.addObserver(teardown)
+        p.dialog.setOnCancelListener { finish(onCancel) }   // BACK, including while loading
+        p.dialog.setOnDismissListener {
+            if (opening.close()) load?.cancel()
+            activity.lifecycle.removeObserver(teardown)
+        }
         p.dialog.setCanceledOnTouchOutside(false)
+        // The pending chooser owns Back immediately, not the old page below.
         p.show()
-        // first row ("New number…") takes focus
-        list.post { list.getChildAt(0)?.requestFocus() }
+        list.post {
+            if (opening.isOpen && p.dialog.isShowing && !list.hasFocus())
+                list.getChildAt(0)?.requestFocus()
+        }
+        load = activity.lifecycleScope.launch {
+            val convos = try {
+                withContext(Dispatchers.IO) {
+                    val db = Repo.get(activity).db
+                    // Notes remains a target while enabled.
+                    com.shomer.messages.data.NotesChat.applyToList(activity, db, db.conversations().visible())
+                        .sortedByDescending { it.snippetDate }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            if (!p.dialog.isShowing || activity.isFinishing || activity.isDestroyed ||
+                !opening.publish()) return@launch
+            if (convos == null) p.setTitle(activity.getString(R.string.chat_target_load_failed))
+            else {
+                p.setTitle(title)
+                // Attach after submit so publication doesn't invalidate the
+                // existing New number row or move a user's keypad focus.
+                chats.submit(convos)
+                rows.addAdapter(chats)
+            }
+        }
     }
 
     /** One row styled like a chat card: accent "+" circle and the label. */

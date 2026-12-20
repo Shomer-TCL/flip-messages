@@ -1,0 +1,20 @@
+<resources>
+    <string name="backup_archive_too_large">This backup would be too large to restore. No new backup was saved. Try backing up SMS and MMS separately.</string>
+    <string name="restore_archive_too_large">This backup is too large to restore on this device.</string>
+    <string name="restore_already_running">A restore is already running.</string>
+    <string name="restore_cancelled_rows">Restore stopped. %1$d messages added.</string>
+    <string name="restore_summary">Messages added: %1$d. Could not restore: %2$d. Scheduled messages kept without sending: %3$d.</string>
+    <string name="backup_missing_draft_attachment">A draft attachment is missing, unreadable, or changed during backup. No incomplete backup was saved.</string>
+    <string name="restore_drafts_summary">Drafts restored: %1$d. Existing drafts kept: %2$d. Drafts not restored: %3$d.</string>
+    <string name="restore_settings_invalid">Settings were not changed. The backup contains an invalid setting or an incorrect value type.</string>
+    <string name="restore_settings_write_failed">Android could not save the restored settings. Check storage and try again.</string>
+    <string name="restore_settings_skipped">The settings in this archive could not be applied.</string>
+    <string name="restore_incomplete_import">Android did not finish refreshing all SMS and MMS into the app. Messages already copied to the phone were not removed. Re-run restore when the phone store is available.</string>
+    <string name="restore_settings_protected">Automatic deletion, auto-reply, and carrier options were left unchanged. Review them in Settings.</string>
+    <string name="restore_settings_applied_safe">Settings restored. Automatic deletion, auto-reply, and carrier options were left unchanged.</string>
+    <string name="restore_settings_only_protected">No changes made. Review automatic deletion, auto-reply, and carrier options in Settings.</string>
+    <string name="backup_use_new_file">To protect existing backups, use Back up now to create a new file.</string>
+    <string name="backup_changed_retry">Chats changed while backing up. No new backup was saved. Try again.</string>
+    <string name="restore_partial">Restore incomplete.</string>
+    <string name="backup_incomplete_mms">Backup was not saved because an MMS is still incomplete. Finish downloading it, then try again.</string>
+</resources>

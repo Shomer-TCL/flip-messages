@@ -1,0 +1,15 @@
+<resources>
+    <string name="forward_results_title">Forwarding results</string>
+    <string name="forward_queueing_title">Queueing forwards…</string>
+    <string name="forward_result_summary">%1$d of %2$d accepted locally. This does not confirm delivery.</string>
+    <string name="forward_result_chat">%1$s (%2$d of %3$d accepted)</string>
+    <string name="forward_result_item">Message %1$d: %2$s</string>
+    <string name="forward_result_accepted">Accepted</string>
+    <string name="forward_result_unavailable">Message or attachment unavailable</string>
+    <string name="forward_result_not_queued">Not queued</string>
+    <string name="forward_result_queue_unknown">Queue result unknown. Check the destination chat before sending again.</string>
+    <string name="forward_result_retry">Retry not queued</string>
+    <string name="forward_batch_limit">Too many forwards in one batch. Select fewer messages or chats.</string>
+    <string name="forward_destination_unavailable">Unavailable destination</string>
+    <string name="forward_ledger_unavailable">Could not open saved forwarding results. Check the destination chats before forwarding again.</string>
+</resources>
