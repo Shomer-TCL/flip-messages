@@ -21,6 +21,13 @@ The device-management link of the build this came from (policy client, incoming 
 filters, outgoing per-recipient gates) was removed; the app behaves as if everything is
 allowed.
 
+## ROM requirements
+
+- Install identity: `com.shomer.messages` (debug: `com.shomer.messages.debug`). No platform signing or app-specific `privapp-permissions` XML entry is required for the normal app. Keep Android Telephony, its SMS/MMS provider, and a supported carrier or test SIM available for real delivery.
+- Choose Shomer Messages as Android's default SMS app (`android.app.role.SMS` on Android 10+) for carrier send/receive, provider writes, and full message restore. Android delivers SMS/MMS to the role holder through sender-protected receivers; their `BROADCAST_SMS` and `BROADCAST_WAP_PUSH` gates are not grants for this app or reasons to loosen the ROM's permissions. Do not pregrant protected capabilities to arbitrary packages.
+- Contacts access supplies names; newer Android versions need notification permission for alerts, and scheduled sends may require Android's exact-alarm access. Keep the document picker available for backup and restore. MMS still depends on the SIM, APN and carrier; an emulator cannot validate production delivery.
+- Notifications use Android's notification channels. Any outer-screen notification presentation is an OEM/SystemUI function, not something this APK renders. Verify Flip 2 keypad, carrier and cover behavior on the physical target.
+
 ## Backup and restore
 
 Use **Settings > Backup & restore** to pick a backup ZIP or a settings JSON
@@ -52,6 +59,8 @@ Set all four environment variables for a signed release: `SIGNING_KEYSTORE_PATH`
 With none set, the release APK is unsigned. An incomplete configuration fails
 rather than signing with the debug key. The app has no in-app updater; Shomer
 updates come from the phone's own updater.
+
+**Android end-to-end checks** runs the debug unit suite, installs the resulting APK on a fresh Android 11 AOSP emulator, then opens an external compose request and checks that the synthetic recipient and body appear without sending anything. Run it manually from Actions. The workflow has read-only repository access and does not sign a release, upload APKs, or publish. Release preparation stays manual.
 
 Design notes from upstream are in `docs/`.
 

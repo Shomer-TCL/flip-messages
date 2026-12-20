@@ -1,0 +1,85 @@
+"""Black-box Android 11 smoke on the ephemeral CI device, not a handset."""
+import os
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+
+PACKAGE = "com.shomer.messages.debug"
+DUMP_PATH = "/data/local/tmp/shomer-e2e.xml"
+assert os.environ.get("ANDROID_SERIAL") == "emulator-5554"
+
+
+def adb(*args):
+    return subprocess.check_output(("adb", *args), text=True, timeout=25).strip()
+
+
+def shell(*args):
+    return adb("shell", *args)
+
+
+def start(*args):
+    output = shell("am", "start", "-W", *args)
+    assert "Status: ok" in output and "Error:" not in output, output
+
+
+def key(name):
+    shell("input", "keyevent", "KEYCODE_" + name)
+
+
+def snapshot():
+    shell("rm", "-f", DUMP_PATH)
+    shell("uiautomator", "dump", DUMP_PATH)
+    return [
+        node.attrib for node in ET.fromstring(adb("exec-out", "cat", DUMP_PATH)).iter("node")
+        if node.get("package") == PACKAGE
+    ]
+
+
+def resource(nodes, name):
+    return [node for node in nodes if node.get("resource-id", "").endswith(":id/" + name)]
+
+
+def wait_until(what, condition, seconds=30):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            nodes = snapshot()
+        except (ET.ParseError, subprocess.SubprocessError):
+            time.sleep(0.4)
+            continue
+        if condition(nodes):
+            return nodes
+        time.sleep(0.4)
+    raise AssertionError(f"Timed out waiting for {what}")
+
+
+def launcher():
+    start("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", PACKAGE)
+
+
+def assert_installed():
+    assert shell("pm", "path", PACKAGE).startswith("package:"), f"Missing APK: {PACKAGE}"
+
+
+NUMBER = "2025550107"
+DRAFT = "ShomerSyntheticDraft"
+
+
+def has_draft(ui):
+    body = resource(ui, "bodyInput")
+    recipients = resource(ui, "recipientChips")
+    matching_recipient = any(NUMBER in "".join(c for c in node.get("text", "") if c in "0123456789") for node in recipients)
+    return matching_recipient and any(node.get("text") == DRAFT for node in body)
+
+
+def main():
+    assert_installed()
+    # User-visible external composer only. No role swap, Send key, provider
+    # write helper, account, or carrier interaction is required to render a draft.
+    start("-a", "android.intent.action.SENDTO", "-d", "smsto:" + NUMBER + "?body=" + DRAFT, "-p", PACKAGE)
+    wait_until("synthetic recipient and body in the draft composer", has_draft)
+    print("PASS: installed Messages and opened a synthetic recipient and text in the draft composer without sending")
+
+
+if __name__ == "__main__":
+    main()
