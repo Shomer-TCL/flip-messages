@@ -1761,9 +1761,18 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_CALL && event.repeatCount == 0) {
             convo?.let { c ->
                 if (!c.isGroup && !com.shomer.messages.data.NotesChat.isNotes(c)) {
-                    try {
-                        startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + c.addressList().first())))
-                    } catch (_: Exception) {}
+                    val address = c.addressList().firstOrNull()?.takeIf { it.isNotBlank() }
+                    if (address != null) {
+                        try {
+                            startActivity(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", address, null)))
+                            return true
+                        } catch (_: android.content.ActivityNotFoundException) {
+                            // Report unavailable below, as the inbox does.
+                        } catch (_: SecurityException) {
+                            // Report unavailable below, as the inbox does.
+                        }
+                    }
+                    DsmsToast.makeText(this, R.string.inbox_call_target_unavailable, Toast.LENGTH_SHORT).show()
                     return true
                 }
             }

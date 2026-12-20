@@ -65,12 +65,10 @@ class App : Application(), ImageLoaderFactory {
         unlockedStarted = true
         unlockReceiver?.let { unregisterReceiver(it) }
         unlockReceiver = null
-        // catches the freeze in the act: logs whenever the main thread stops
-        // responding, with the duration
-        com.shomer.messages.util.Perf.startWatchdog(this)
         val debuggable =
             (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (debuggable) {
+            com.shomer.messages.util.Perf.startWatchdog(this)
             // main-thread disk/DB work is the usual cause of a UI stall — have
             // the platform name the offender instead of us guessing
             android.os.StrictMode.setThreadPolicy(
