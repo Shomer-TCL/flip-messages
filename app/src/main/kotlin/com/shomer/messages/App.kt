@@ -113,12 +113,12 @@ class App : Application(), ImageLoaderFactory {
             val upgrading = prefs0.sp.contains("bg_legacy_normalized")
             val e = prefs0.sp.edit()
             if (upgrading && !prefs0.sp.contains("app_zoom")) e.putString("app_zoom", "1.0")
-            e.putBoolean("zoom_labels_v2", true).commit()
+            e.putBoolean("zoom_labels_v2", true).apply()
         }
         // Size now only 80%..120%: snap a saved value outside the list
         prefs0.sp.getString("app_zoom", null)?.let { z ->
             val snapped = com.shomer.messages.util.ZoomSteps.snapZoom(z)
-            if (snapped != z) prefs0.sp.edit().putString("app_zoom", snapped).commit()
+            if (snapped != z) prefs0.sp.edit().putString("app_zoom", snapped).apply()
         }
         // an older version stored the LIGHT app-default background as a
         // literal near-white hex; with dark="same as light" that near-white
