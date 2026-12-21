@@ -70,6 +70,13 @@ android {
     }
 }
 
+// Room writes each schema version to app/schemas, so future migrations can be checked against it
+kapt {
+    arguments {
+        arg("room.schemaLocation", "$projectDir/schemas")
+    }
+}
+
 dependencies {
     testImplementation("junit:junit:4.13.2")
 

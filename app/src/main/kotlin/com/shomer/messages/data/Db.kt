@@ -1055,7 +1055,7 @@ val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
         ElementEntity::class, KeywordEntity::class, ContactNameEntity::class, MessageFts::class, OutgoingDispatch::class
     ],
     version = 12,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class AppDb : RoomDatabase() {
     abstract fun conversations(): ConversationDao
