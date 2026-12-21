@@ -67,6 +67,15 @@ def launcher():
     start("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", PACKAGE)
 
 
+def hide_soft_keyboard():
+    # TCL flip phones type on a hardware keypad and have no on-screen keyboard. The emulator's
+    # soft keyboard takes most of a small screen and pushes the lower fields out of the dump.
+    shell("settings", "put", "secure", "show_ime_with_hard_keyboard", "0")
+    for ime in shell("ime", "list", "-s").split():
+        shell("ime", "disable", ime)
+    print("enabled input methods after disable:", shell("ime", "list", "-s") or "none", flush=True)
+
+
 def assert_installed():
     assert shell("pm", "path", PACKAGE).startswith("package:"), f"Missing APK: {PACKAGE}"
 
@@ -84,6 +93,7 @@ def has_draft(ui):
 
 def main():
     assert_installed()
+    hide_soft_keyboard()
     # User-visible external composer only. No role swap, Send key, provider
     # write helper, account, or carrier interaction is required to render a draft.
     start("-a", "android.intent.action.SENDTO", "-d", "smsto:" + NUMBER + "?body=" + DRAFT, "-p", PACKAGE)
