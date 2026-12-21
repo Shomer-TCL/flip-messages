@@ -36,6 +36,8 @@ done
 [[ $(adb shell getprop ro.build.version.sdk | tr -d '\r') == 30 ]]
 adb shell input keyevent KEYCODE_WAKEUP
 adb shell wm dismiss-keyguard
+adb shell wm size 240x320
+adb shell wm density 160
 for setting in window_animation_scale transition_animation_scale animator_duration_scale; do
   adb shell settings put global "$setting" 0
 done

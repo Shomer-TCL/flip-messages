@@ -66,6 +66,18 @@ class Repo private constructor(private val context: Context) {
     private val smsInsertMutex = Mutex()
     private val restoreInterlock = RestoreInterlock()
     private val syncMutex = restoreInterlock.sync
+    private val recentSyncRequests = kotlinx.coroutines.channels.Channel<Unit>(
+        kotlinx.coroutines.channels.Channel.CONFLATED,
+    )
+    private val recentSyncWorker by lazy {
+        scope.launch {
+            for (request in recentSyncRequests) {
+                syncMutex.withLock {
+                    if (!restoreInterlock.restoring) syncRecentPass()
+                }
+            }
+        }
+    }
 
     // transaction ids we've already fired a sync-path fallback download for, so
     // repeated observer passes don't kick off the same download over and over
@@ -3361,7 +3373,8 @@ class Repo private constructor(private val context: Context) {
     /** Recover verified native rows the app missed; a timestamp is never a dedup key. */
     fun syncRecentFromTelephony() {
         if (restoreInterlock.restoring) return
-        scope.launch { syncMutex.withLock { syncRecentPass() } }
+        recentSyncWorker.start()
+        recentSyncRequests.trySend(Unit)
     }
 
     private suspend fun importProviderSms(id: Long, repairOnly: Boolean, liveSync: Boolean): Long? =
