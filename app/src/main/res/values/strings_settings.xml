@@ -134,11 +134,11 @@
     <string name="cf_pw_enter">Whitelist password</string>
     <string name="cf_pw_new">New password</string>
     <string name="cf_pw_again">Type it again</string>
-    <string name="cf_pw_first">Set a password for the whitelist and blacklist: at least %1$d digits or letters. If you forget it, it cannot be looked up.</string>
+    <string name="cf_pw_first">At least %1$d digits or letters. If you forget it, it cannot be looked up.</string>
     <string name="cf_pw_min">At least %1$d digits or letters.</string>
     <string name="cf_pw_again_sub">The same password once more.</string>
     <string name="cf_pw_short">Too short: at least %1$d.</string>
-    <string name="cf_pw_mismatch">The two were not the same. Type a new password.</string>
+    <string name="cf_pw_mismatch">They were not the same.</string>
     <string name="cf_pw_wrong">Wrong password.</string>
     <string name="cf_pw_wait">Too many wrong tries. Try again in %1$s.</string>
     <string name="cf_pw_checking">Checking\u2026</string>

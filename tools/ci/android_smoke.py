@@ -91,7 +91,39 @@ def has_draft(ui):
     return matching_recipient and any(node.get("text") == DRAFT for node in body)
 
 
+def last_parts():
+    """Only what comes after the long whitelist walk, for a quick round. Not enough for a release."""
+    assert_installed()
+    hide_soft_keyboard()
+    become_the_sms_app()
+    subprocess.check_output(("adb", "root"), timeout=30)
+    subprocess.check_output(("adb", "wait-for-device"), timeout=60)
+    time.sleep(3)
+    for turn in range(3):
+        receive("2025550111", f"Listed one says {turn}", heard=True)
+        receive("2025550122", f"Unlisted one says {turn}", heard=True)
+    open_filter_screen()
+    asked("New password")
+    type_password(PASSWORD)
+    asked("Type it again")
+    type_password(PASSWORD)
+    note("Which chats to show")
+    save_settings_file()
+    filter_screen()
+    dpad_to("Which chats to show")
+    dpad_to("Only the whitelist")
+    dpad_to("Start empty")
+    time.sleep(2)
+    filter_screen("ChatFilterListActivity")
+    add_number("2025550111")
+    writing_to_an_unlisted_number()
+    other_ways_to_the_lists()
+    clearing_the_data()
+
+
 def main():
+    if os.environ.get("ONLY_THE_LAST_PARTS") == "true":
+        return last_parts()
     assert_installed()
     hide_soft_keyboard()
     # User-visible external composer only. No role swap, Send key, provider
@@ -287,8 +319,8 @@ def dpad_to(text, press=True):
             return now
         # In a dialog Down lands on the first button; the others are beside it.
         # Still on Cancel after Right: it is the only button, so go back up through the choices.
-        if now == "Cancel" and direction == "DPAD_DOWN":
-            if seen.count("Cancel") > 1:
+        if now in ("Cancel", "Not now") and direction == "DPAD_DOWN":
+            if seen.count(now) > 1:
                 directions = ["DPAD_UP"] * 25
                 direction = "DPAD_UP"
             else:

@@ -2,6 +2,11 @@ name: Android end-to-end checks
 
 on:
   workflow_dispatch:
+    inputs:
+      only_the_last_parts:
+        description: Quick round, only the end of the walk (not enough for a release)
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
   push:
@@ -19,6 +24,7 @@ jobs:
     timeout-minutes: 55
     env:
       ANDROID_SERIAL: emulator-5554
+      ONLY_THE_LAST_PARTS: ${{ inputs.only_the_last_parts || false }}
     steps:
       - name: Put Android SDK command-line tools on PATH
         # ubuntu-24.04 runner images no longer put sdkmanager/avdmanager on PATH.
