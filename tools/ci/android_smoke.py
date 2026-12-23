@@ -294,15 +294,29 @@ def shade():
     return dump[:dump.find("mArchive")] if "mArchive" in dump else dump
 
 
-def receive(number, text, heard):
+def message_cards():
+    """Every notification of this app that Android shows now, as one text ('' when there is none)."""
+    return "\n".join(part for part in shade().split("NotificationRecord(")[1:] if "pkg=" + PACKAGE + " " in part)
+
+
+def clear_cards():
+    """Mark everything read, as the notification's own button does. With several unread chats the
+    card carries only a count, which would hide whether the next text rang."""
+    shell("am", "broadcast", "-n", PACKAGE + "/com.shomer.messages.notify.MarkReadReceiver", "--el", "convo_id", "-2")
+    wait_for("no notification left", lambda: not message_cards())
+
+
+def receive(number, text, heard, clear=True):
+    if clear:
+        clear_cards()
     adb("emu", "sms", "send", number, text)
     if heard:
-        wait_for("the notification of " + text, lambda: text in shade())
+        wait_for("the notification of " + text, lambda: text in message_cards())
     else:
         wait_for("the text in the store of " + text, lambda: text in shell(
             "content", "query", "--uri", "content://sms", "--projection", "body"), seconds=30)
         time.sleep(4)
-        assert text not in shade(), "a filtered chat made a notification: " + text
+        assert not message_cards(), "a filtered chat made a notification: " + message_cards()[:1500]
     print("PASS:", "rang" if heard else "stayed silent", "-", repr(text), "from", number, flush=True)
 
 
@@ -341,6 +355,17 @@ def whitelist_and_blacklist():
     receive("2025550122", "Unlisted one says hello", heard=False)
     receive("2025550144", "A stranger wants to sell you something", heard=False)
     receive("72645", "Your verification code is 481920", heard=True)
+    # Two chats unread, one of them the code's: one card with the count, and a filtered text does not add to it.
+    adb("emu", "sms", "send", "2025550111", "Listed one again")
+    wait_for("the card with the count", lambda: "2 new messages" in message_cards())
+    adb("emu", "sms", "send", "2025550122", "Unlisted one again")
+    time.sleep(8)
+    assert "2 new messages" in message_cards(), message_cards()[:1500]
+    shell("cmd", "statusbar", "expand-notifications")
+    time.sleep(2)
+    shot("filter-8b-count-card")
+    shell("cmd", "statusbar", "collapse")
+    print("PASS: the count card counts the listed chat and the code, not the filtered text", flush=True)
     shown = list_texts()
     shot("filter-9-main")
     assert "Listed one" in shown and "481920" in shown, shown
