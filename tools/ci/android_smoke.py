@@ -275,7 +275,8 @@ def dpad_to(text, press=True):
                 key("DPAD_CENTER")
                 time.sleep(1)
             return now
-        key(direction)
+        # In a dialog Down lands on the first button; the others are beside it.
+        key("DPAD_RIGHT" if now == "Cancel" else direction)
         time.sleep(0.3)
     shot("failed")
     raise AssertionError(f"the arrows never reached {text!r}; they reached {sorted(set(seen))}")
