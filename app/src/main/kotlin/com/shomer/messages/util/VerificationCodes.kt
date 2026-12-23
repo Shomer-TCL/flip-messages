@@ -64,8 +64,9 @@ object VerificationCodes {
         "[הבל]?קוד|[הבל]?סיסמ[הא]|קאד|код)" + E
     private const val IS = "(?:is|are|:|=|-|–|es|est|ist|é|הוא|היא|הינו|איז)"
     private val looseThenCode = Regex("$LOOSE(?:[^.!?\\n]{0,40}(?:\\s$IS|:) ?:?| ?$IS)?[\\s\"'«*#]*$", RegexOption.IGNORE_CASE)
+    // Android refuses a "?" after a word-edge mark ("\\b?") that desktop Java accepts, so none is used here.
     private val codeThenLoose = Regex(
-        "^[\"'»*]*[ ,-]*(?:$IS\\b?)? ?(?:your|the|tu|su|votre|ihr|seu|dein|זה|הוא|דיין|אייער)?[^.!?\\n]{0,40}?$LOOSE",
+        "^[\"'»*]*[ ,-]*(?:$IS)? ?(?:your|the|tu|su|votre|ihr|seu|dein|זה|הוא|דיין|אייער)?[^.!?\\n]{0,40}?$LOOSE",
         RegexOption.IGNORE_CASE
     )
     private val enterThis = Regex(

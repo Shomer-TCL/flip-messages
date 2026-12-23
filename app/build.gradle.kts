@@ -28,6 +28,7 @@ android {
         targetSdk = 34
         versionCode = 4
         versionName = "0.1.3"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
     }
 
@@ -64,6 +65,9 @@ android {
         buildConfig = true
     }
     sourceSets["main"].java.srcDirs("src/main/kotlin")
+    // Run both on the build machine and on the phone: Android reads some search patterns differently from desktop Java.
+    sourceSets["test"].java.srcDirs("src/sharedTest/kotlin")
+    sourceSets["androidTest"].java.srcDirs("src/sharedTest/kotlin")
 
     packaging {
         resources.excludes += setOf("META-INF/DEPENDENCIES", "META-INF/LICENSE*", "META-INF/NOTICE*")
@@ -79,6 +83,8 @@ kapt {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test:runner:1.6.2")
 
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")

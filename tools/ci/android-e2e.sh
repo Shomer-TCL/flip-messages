@@ -52,4 +52,10 @@ apks=(app/build/outputs/apk/debug/*.apk)
 adb shell svc data disable
 adb shell svc wifi disable
 adb install "${apks[0]}"
+adb install app/build/outputs/apk/androidTest/debug/*.apk
+adb shell am instrument -w -e class com.shomer.messages.util.VerificationCodesTest \
+  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/codes.txt"
+grep -q '^OK (2 tests)' "$RUNNER_TEMP/codes.txt"
+echo "PASS: code texts are told from other texts on Android 11 itself"
+adb uninstall com.shomer.messages.debug.test
 python3 tools/ci/android_smoke.py

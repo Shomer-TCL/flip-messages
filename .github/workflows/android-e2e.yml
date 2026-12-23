@@ -40,7 +40,7 @@ jobs:
       - name: Build and run the debug unit tests
         run: |
           sdkmanager 'platforms;android-34' 'platform-tools'
-          ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g :app:testDebugUnitTest :app:assembleDebug
+          ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Install and exercise the APK on Android 11
         run: bash tools/ci/android-e2e.sh
       - name: Keep the screenshots
