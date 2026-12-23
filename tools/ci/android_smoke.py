@@ -100,6 +100,7 @@ def main():
     wait_until("synthetic recipient and body in the draft composer", has_draft)
     print("PASS: installed Messages and opened a synthetic recipient and text in the draft composer without sending")
     messages_key()
+    green_key_stays_in_messages()
 
 
 def resumed_activity():
@@ -124,6 +125,30 @@ def messages_key():
     key("ENVELOPE")
     wait_until("Messages opened by the ENVELOPE key", lambda ui: PACKAGE + "/" in resumed_activity(), seconds=20)
     print("PASS: the ENVELOPE key (the Messages key in the ROM) opened Messages")
+
+
+def green_key_stays_in_messages():
+    """The green (CALL) key inside Messages never falls through to Android's CALL_BUTTON (a dialer)."""
+    key("HOME")
+    wait_until("the home screen", lambda ui: PACKAGE not in resumed_activity(), seconds=15)
+    # Control: outside Messages this emulator answers the key with its dialer, so the check below means something.
+    key("CALL")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and "dialer" not in resumed_activity().lower():
+        time.sleep(0.5)
+    print("green key on the home screen opened:", resumed_activity() or "nothing", flush=True)
+    key("HOME")
+    wait_until("the home screen", lambda ui: PACKAGE not in resumed_activity(), seconds=15)
+    launcher()
+    wait_until("Messages in front", lambda ui: PACKAGE + "/" in resumed_activity(), seconds=20)
+    before = resumed_activity()
+    for _ in range(2):
+        key("CALL")
+        time.sleep(3)
+        now = resumed_activity()
+        assert PACKAGE + "/" in now and "dialer" not in now.lower(), "green key left Messages: " + now
+    assert resumed_activity() == before, (before, resumed_activity())
+    print("PASS: the green key in Messages opened no dialer and Messages stayed on the same screen")
 
 
 if __name__ == "__main__":
