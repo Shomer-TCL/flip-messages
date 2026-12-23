@@ -172,6 +172,8 @@ class SettingsActivity : BaseActivity() {
             }
             find("open_appearance") { openXml(R.xml.preferences_appearance, R.string.st_appearance) }
             find("open_keys") { openXml(R.xml.preferences_softkeys, R.string.st_keys) }
+            find("open_chat_filter") { startActivity(Intent(requireContext(), ChatFilterActivity::class.java)) }
+            findPreference<Preference>("open_chat_filter")?.summary = getString(R.string.cf_summary)
             find("open_blocked_hidden") { openXml(R.xml.preferences_blocked, R.string.st_blocked) }
             find("open_storage") { openXml(R.xml.preferences_storage, R.string.st_storage) }
             find("open_backup") { openXml(R.xml.preferences_backup, R.string.st_backup) }

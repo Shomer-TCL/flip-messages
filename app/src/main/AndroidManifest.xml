@@ -215,6 +215,9 @@
         <activity android:name=".ui.settings.RecycleBinActivity" android:exported="false" />
         <activity android:name=".ui.settings.HiddenConversationsActivity" android:exported="false" />
         <activity android:name=".ui.settings.BlockedMessagesActivity" android:exported="false" />
+        <activity android:name=".ui.settings.ChatFilterActivity" android:exported="false" />
+        <activity android:name=".ui.settings.ChatFilterListActivity" android:exported="false" />
+        <activity android:name=".ui.settings.FilteredChatsActivity" android:exported="false" />
         <activity android:name=".ui.settings.SoftkeyConfigActivity" android:exported="false" />
 
         <!-- ==================== Default SMS app: required components ==================== -->

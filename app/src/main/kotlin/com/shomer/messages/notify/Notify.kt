@@ -179,6 +179,17 @@ object NotificationHelper {
         }
     }
 
+    /** The whitelist / blacklist moved many chats at once: [change] returns the ones to look at again. */
+    suspend fun changeFiltered(context: Context, change: suspend () -> Collection<Long>) {
+        visibilityLock.withLock {
+            withContext(NonCancellable) {
+                val touched = change()
+                for (id in touched) if (!isEligible(context, id)) withdrawThread(context, id)
+                if (touched.isNotEmpty()) refreshSingleLocked(context)
+            }
+        }
+    }
+
     // A committed deletion and its shade withdrawal must run before another
     // incoming alert can re-read or publish that preview. Do not repost here:
     // Android can dismiss a card independently of this process and lock.
@@ -219,7 +230,7 @@ object NotificationHelper {
         }
         val visible = m.deletedAt == null && !m.blockedByKeyword
         val reducedCount = visible && !m.read && try {
-            isEligible(context, m.convoId)
+            isEligible(context, m.convoId) || m.filterPass
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
           catch (_: Exception) { true }
         val removed = DeletedAlertContent(m.convoId, m.id, visible, reducedCount)
@@ -260,7 +271,8 @@ object NotificationHelper {
 
     private suspend fun isEligible(context: Context, convoId: Long): Boolean =
         Repo.get(context).db.conversations().byId(convoId)?.let {
-            NotificationPrivacy.eligible(it.hidden, it.notifBlocked)
+            NotificationPrivacy.eligible(it.hidden, it.notifBlocked,
+                it.filtered && Repo.get(context).db.messages().unreadPassCount(it.id) == 0)
         } ?: false
 
     /** Mute ladder: hidden / notifBlocked -> nothing; muted -> silent; else full alert. */
@@ -268,8 +280,8 @@ object NotificationHelper {
         visibilityLock.withLock {
             val repo = Repo.get(context)
             val convo = repo.db.conversations().byId(snapshot.id) ?: return@withLock
-            if (!NotificationPrivacy.eligible(convo.hidden, convo.notifBlocked)) return@withLock
             val current = repo.db.messages().byId(msg.id) ?: return@withLock
+            if (!NotificationPrivacy.eligible(convo.hidden, convo.notifBlocked, convo.filtered && !current.filterPass)) return@withLock
             if (current.read || current.deletedAt != null || current.blockedByKeyword || current.convoId != convo.id) return@withLock
             val single = Prefs.get(context).notifMode != "per_convo"
             val total = if (single) repo.db.messages().notificationUnread() else null

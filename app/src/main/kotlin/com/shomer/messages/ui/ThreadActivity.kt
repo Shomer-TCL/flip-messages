@@ -140,7 +140,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 // Covers status/part/deletion changes even when no caller pings ChangeBus.
-                repo.db.invalidationTrackerFlow("messages", "parts", "elements").collect { onDataChanged() }
+                repo.db.invalidationTrackerFlow("messages", "parts", "elements").collect {
+                    onDataChanged()
+                    ConvoMenus.askAboutUnlisted(this@ThreadActivity, repo, convoId)
+                }
             }
         }
 

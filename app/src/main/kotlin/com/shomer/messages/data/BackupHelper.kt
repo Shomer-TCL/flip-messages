@@ -1509,6 +1509,8 @@ object BackupHelper {
                 } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                   catch (_: Exception) { null }
             }
+            // chats made during the restore, with whichever lists the phone has now
+            repo.applyChatFilterSoon()
             progress.report(100, null)
             val summary = context.getString(com.shomer.messages.R.string.restore_summary,
                 insertedSms + insertedMms + noteRestore.added, notRestored, pausedSchedules)

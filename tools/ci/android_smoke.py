@@ -216,6 +216,7 @@ def open_from_notification(number, text):
 
 def back_after_notifications():
     """Owner's report: after opening chats from notifications, Back walked through every old chat screen."""
+    shell("am", "force-stop", PACKAGE)  # the draft composer of the first check is still open
     become_the_sms_app()
     key("HOME")
     wait_for("the home screen", lambda: PACKAGE not in resumed_activity())
@@ -237,6 +238,149 @@ def back_after_notifications():
     assert ".ui.MainActivity" in first, "Back did not land on the chat list: " + first
     assert PACKAGE not in second, "a second Back did not leave the app: " + second
     print("PASS: five chats opened from notifications; one Back left the chat, one more left the app")
+
+
+def shot(name):
+    folder = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "shots")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, name + ".png"), "wb") as out:
+        subprocess.run(("adb", "exec-out", "screencap", "-p"), stdout=out, timeout=25, check=True)
+
+
+def highlighted():
+    """All texts inside the row the D-pad is on."""
+    shell("rm", "-f", DUMP_PATH)
+    shell("uiautomator", "dump", DUMP_PATH)
+    root = ET.fromstring(adb("exec-out", "cat", DUMP_PATH))
+    for wanted in ("selected", "focused"):
+        rows = [n for n in root.iter("node") if n.get(wanted) == "true" and n.get("package") == PACKAGE
+                and not n.get("class", "").endswith(("ListView", "RecyclerView"))]
+        if rows:
+            return " | ".join(n.get("text") for n in rows[-1].iter("node") if n.get("text"))
+    return ""
+
+
+def dpad_to(text, press=True):
+    """Only arrows and OK, as on the phone."""
+    seen = []
+    for direction in ["DPAD_DOWN"] * 25 + ["DPAD_UP"] * 25:
+        try:
+            now = highlighted()
+        except (ET.ParseError, subprocess.SubprocessError):
+            now = ""
+        seen.append(now)
+        if text in now:
+            if press:
+                key("DPAD_CENTER")
+                time.sleep(1)
+            return now
+        key(direction)
+        time.sleep(0.3)
+    shot("failed")
+    raise AssertionError(f"the arrows never reached {text!r}; they reached {sorted(set(seen))}")
+
+
+def filter_screen(name="ChatFilterActivity"):
+    start("-n", PACKAGE + "/com.shomer.messages.ui.settings." + name)
+    wait_for(name, lambda: name in resumed_activity())
+    time.sleep(1)
+
+
+def shade():
+    """Texts of this app's notifications that Android holds."""
+    dump = shell("dumpsys", "notification", "--noredact")
+    return dump[:dump.find("mArchive")] if "mArchive" in dump else dump
+
+
+def receive(number, text, heard):
+    adb("emu", "sms", "send", number, text)
+    if heard:
+        wait_for("the notification of " + text, lambda: text in shade())
+    else:
+        wait_for("the text in the store of " + text, lambda: text in shell(
+            "content", "query", "--uri", "content://sms", "--projection", "body"), seconds=30)
+        time.sleep(4)
+        assert text not in shade(), "a filtered chat made a notification: " + text
+    print("PASS:", "rang" if heard else "stayed silent", "-", repr(text), "from", number, flush=True)
+
+
+def list_texts():
+    launcher()
+    wait_for("the chat list", lambda: ".ui.MainActivity" in resumed_activity())
+    time.sleep(2)
+    return " | ".join(n.get("text") for n in screen_nodes() if n.get("text"))
+
+
+def whitelist_and_blacklist():
+    subprocess.check_output(("adb", "root"), timeout=30)  # the settings screens are private to the app
+    subprocess.check_output(("adb", "wait-for-device"), timeout=60)
+    time.sleep(3)
+    filter_screen()
+    shot("filter-1-off")
+    dpad_to("Which chats to show")
+    shot("filter-2-modes")
+    dpad_to("Only the whitelist")
+    shot("filter-3-empty-whitelist")
+    dpad_to("Start empty")
+    time.sleep(2)
+    shot("filter-4-whitelist-on")
+    dpad_to("Whitelist", press=False)
+    filter_screen("ChatFilterListActivity")
+    shot("filter-5-list-empty")
+    dpad_to("Add from my chats")
+    shot("filter-6-pick-chats")
+    dpad_to("0111")
+    shot("filter-7-picked")
+    dpad_to("Add")
+    time.sleep(2)
+    shot("filter-8-list")
+    key("HOME")
+    receive("2025550111", "Listed one says hello", heard=True)
+    receive("2025550122", "Unlisted one says hello", heard=False)
+    receive("2025550144", "A stranger wants to sell you something", heard=False)
+    receive("72645", "Your verification code is 481920", heard=True)
+    shown = list_texts()
+    shot("filter-9-main")
+    assert "Listed one" in shown and "481920" in shown, shown
+    assert "Unlisted one" not in shown and "stranger" not in shown, shown
+    filter_screen("FilteredChatsActivity")
+    shot("filter-10-filtered")
+    held = " | ".join(n.get("text") for n in screen_nodes() if n.get("text"))
+    assert "Unlisted one" in held or "stranger" in held, held
+    dpad_to("stranger")
+    dpad_to("Add to whitelist")
+    time.sleep(2)
+    shown = list_texts()
+    assert "stranger" in shown, shown
+    filter_screen()
+    dpad_to("Allow verification codes")
+    time.sleep(1)
+    key("HOME")
+    receive("72645", "Your verification code is 775533", heard=False)
+    filter_screen()
+    dpad_to("Which chats to show")
+    dpad_to("All but the blacklist")
+    time.sleep(2)
+    shot("filter-11-blacklist-on")
+    shown = list_texts()
+    assert "Unlisted one" in shown and "775533" in shown, "chats did not come back: " + shown
+    key("HOME")
+    receive("2025550122", "Nobody is blacklisted yet", heard=True)
+    start("-n", PACKAGE + "/com.shomer.messages.ui.settings.ChatFilterListActivity", "--ez", "whitelist", "false")
+    time.sleep(2)
+    dpad_to("Add from my chats")
+    dpad_to("0122")
+    dpad_to("Add")
+    time.sleep(2)
+    shot("filter-12-blacklist")
+    key("HOME")
+    receive("2025550122", "Now blacklisted", heard=False)
+    receive("2025550133", "Not on the blacklist", heard=True)
+    launcher()
+    time.sleep(2)
+    blocked = shell("content", "query", "--uri", "content://com.android.blockednumber/blocked")
+    assert "No result" in blocked, "the phone's own block list was touched: " + blocked
+    print("PASS: whitelist, codes, filtered chats and blacklist mode, by arrows and OK; the phone's block list is untouched")
 
 
 if __name__ == "__main__":

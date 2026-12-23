@@ -10,5 +10,6 @@ class NotificationPrivacyTest {
         assertFalse(NotificationPrivacy.eligible(hidden = false, notificationBlocked = true))
         assertFalse(NotificationPrivacy.eligible(hidden = true, notificationBlocked = true))
         assertTrue(NotificationPrivacy.eligible(hidden = false, notificationBlocked = false))
+        assertFalse(NotificationPrivacy.eligible(hidden = false, notificationBlocked = false, filteredOut = true))
     }
 }

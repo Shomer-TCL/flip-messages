@@ -40,6 +40,7 @@ object ConvoMenus {
                 repo.setNotifBlocked(c.id, !c.notifBlocked); onChanged()
             }
         }
+        if (!com.shomer.messages.data.NotesChat.isNotes(c)) items += listItem(activity, repo, c, onChanged)
         items += activity.getString(R.string.sound_and_vibration) to {
             SoundDialog.show(activity, c.id)
         }
@@ -93,6 +94,56 @@ object ConvoMenus {
         DsmsAlertBuilder(activity)
             .setTitle(R.string.block_and_menu)
             .setItems(items.map { it.first }.toTypedArray()) { _, w -> items[w].second() }
+            .show()
+    }
+
+    /** Whitelist or blacklist, whichever is in use; with neither, the blacklist can start here. */
+    private fun listItem(activity: BaseActivity, repo: Repo, c: ConversationEntity,
+                         onChanged: suspend () -> Unit): Pair<String, () -> Unit> {
+        val mode = com.shomer.messages.util.Prefs.get(activity).chatFilterMode
+        val white = mode == com.shomer.messages.util.ChatFilter.WHITELIST
+        val on = repo.isOnChatList(white, c) && mode != com.shomer.messages.util.ChatFilter.OFF
+        val label = activity.getString(when {
+            white && on -> R.string.cf_remove_white
+            white -> R.string.cf_add_white
+            on -> R.string.cf_remove_black
+            else -> R.string.cf_add_black
+        })
+        fun apply() {
+            activity.lifecycleScope.launch {
+                repo.changeChatList(white, listOf(c.addresses), add = !on)
+                if (!white && !on) repo.setChatFilterMode(com.shomer.messages.util.ChatFilter.BLACKLIST)
+                onChanged()
+            }
+        }
+        return label to {
+            // Leaving the main list deserves one question; coming back does not.
+            if (white == on) DsmsAlertBuilder(activity)
+                .setTitle(label)
+                .setMessage(R.string.cf_leave_confirm)
+                .setPositiveButton(if (white) R.string.remove else R.string.add) { _, _ -> apply() }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+            else apply()
+        }
+    }
+
+    /** Writing to a chat that is not on the whitelist: its answers would come in unseen. Asked once per chat. */
+    suspend fun askAboutUnlisted(activity: BaseActivity, repo: Repo, convoId: Long) {
+        val prefs = com.shomer.messages.util.Prefs.get(activity)
+        if (prefs.chatFilterMode != com.shomer.messages.util.ChatFilter.WHITELIST) return
+        val c = repo.db.conversations().byId(convoId)?.takeIf { it.filtered } ?: return
+        val asked = prefs.chatFilterAsked
+        if (c.id.toString() in asked || repo.db.messages().newest(c.id)?.isMine != true) return
+        if (activity.isFinishing || !activity.hasWindowFocus()) return
+        prefs.chatFilterAsked = asked + c.id.toString()
+        DsmsAlertBuilder(activity)
+            .setTitle(c.displayTitle())
+            .setMessage(R.string.cf_unlisted_ask)
+            .setPositiveButton(R.string.cf_add_white) { _, _ ->
+                activity.lifecycleScope.launch { repo.changeChatList(true, listOf(c.addresses), add = true) }
+            }
+            .setNegativeButton(R.string.cf_not_now, null)
             .show()
     }
 

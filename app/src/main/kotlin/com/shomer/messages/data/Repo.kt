@@ -164,7 +164,7 @@ class Repo private constructor(private val context: Context) {
             ?.let { return@withLock it }
         val convo = ConversationEntity(convoKey = wireKey, addresses = addresses.joinToString("|"),
             isGroup = true, groupMode = GroupMode.GROUP_MMS)
-        db.conversations().byKey(wireKey) ?: convo.copy(id = db.conversations().insert(convo))
+        db.conversations().byKey(wireKey) ?: insertConversation(convo)
     }
 
     suspend fun getOrCreateConversation(addresses: List<String>): ConversationEntity = convoMutex.withLock {
@@ -211,8 +211,93 @@ class Repo private constructor(private val context: Context) {
             isGroup = isGroup,
             groupMode = defaultMode
         )
-        val id = db.conversations().insert(c)
-        return if (id > 0) c.copy(id = id) else db.conversations().byKey(key)!!
+        val fresh = c.copy(filtered = isFilteredOut(c))
+        val id = db.conversations().insert(fresh)
+        return if (id > 0) fresh.copy(id = id) else db.conversations().byKey(key)!!
+    }
+
+    private suspend fun insertConversation(c: ConversationEntity): ConversationEntity {
+        val fresh = c.copy(filtered = isFilteredOut(c))
+        return fresh.copy(id = db.conversations().insert(fresh))
+    }
+
+    // ============================== Whitelist / blacklist of chats ==============================
+
+    private val chatFilterMutex = Mutex()
+
+    private fun filterKey(entry: String) = com.shomer.messages.util.ChatFilter.key(entry, PhoneUtils::normalize)
+
+    private fun isFilteredOut(
+        c: ConversationEntity, prefs: Prefs = Prefs.get(context),
+        white: Set<String>? = null, black: Set<String>? = null
+    ): Boolean {
+        val mode = prefs.chatFilterMode
+        if (mode == com.shomer.messages.util.ChatFilter.OFF || NotesChat.isNotes(c)) return false
+        val key = filterKey(c.addresses)
+        return com.shomer.messages.util.ChatFilter.filtersOut(mode,
+            onWhitelist = key in (white ?: prefs.chatWhitelist.mapTo(HashSet(), ::filterKey)),
+            onBlacklist = key in (black ?: prefs.chatBlacklist.mapTo(HashSet(), ::filterKey)),
+            contactsAllowed = prefs.chatFilterContacts,
+            hasContact = c.nameList().any { it.isNotBlank() })
+    }
+
+    /** Works out again which chats the lists leave out. Nothing is deleted and no number is blocked. */
+    suspend fun applyChatFilter(): Unit = withContext(Dispatchers.IO) {
+        chatFilterMutex.withLock {
+            val prefs = Prefs.get(context)
+            val touched = LinkedHashSet<Long>()
+            com.shomer.messages.notify.NotificationHelper.changeFiltered(context) {
+                if (prefs.chatFilterMode != com.shomer.messages.util.ChatFilter.WHITELIST || !prefs.chatFilterCodes) {
+                    touched += db.messages().chatsWithPasses()
+                    db.messages().clearPasses()
+                }
+                val white = prefs.chatWhitelist.mapTo(HashSet(), ::filterKey)
+                val black = prefs.chatBlacklist.mapTo(HashSet(), ::filterKey)
+                for (c in db.conversations().all()) {
+                    val out = isFilteredOut(c, prefs, white, black)
+                    if (out != c.filtered) {
+                        db.conversations().setFiltered(c.id, out)
+                        touched += c.id
+                    }
+                }
+                touched
+            }
+            for (id in touched) refreshConversation(id, allowTrim = false)
+            if (touched.isNotEmpty()) ChangeBus.ping()
+        }
+    }
+
+    fun applyChatFilterSoon() {
+        scope.launch { runCatching { applyChatFilter() } }
+    }
+
+    suspend fun setChatFilterMode(mode: String) {
+        val prefs = Prefs.get(context)
+        if (prefs.chatFilterMode != mode) prefs.chatFilterAsked = emptySet()
+        prefs.chatFilterMode = mode
+        applyChatFilter()
+    }
+
+    /** [entries]: chats, each as its members' addresses joined with "|". */
+    suspend fun changeChatList(whitelist: Boolean, entries: Collection<String>, add: Boolean) {
+        val prefs = Prefs.get(context)
+        var list = if (whitelist) prefs.chatWhitelist else prefs.chatBlacklist
+        for (e in entries) list = if (add) com.shomer.messages.util.ChatFilter.add(list, e, PhoneUtils::normalize)
+            else com.shomer.messages.util.ChatFilter.remove(list, e, PhoneUtils::normalize)
+        if (whitelist) prefs.chatWhitelist = list else prefs.chatBlacklist = list
+        applyChatFilter()
+    }
+
+    fun isOnChatList(whitelist: Boolean, c: ConversationEntity): Boolean {
+        val prefs = Prefs.get(context)
+        val key = filterKey(c.addresses)
+        return (if (whitelist) prefs.chatWhitelist else prefs.chatBlacklist).any { filterKey(it) == key }
+    }
+
+    private suspend fun codeLetThrough(convoId: Long, body: String): Boolean {
+        val prefs = Prefs.get(context)
+        return com.shomer.messages.util.ChatFilter.letsCodeThrough(prefs.chatFilterMode, prefs.chatFilterCodes,
+            db.conversations().byId(convoId)?.filtered == true, body)
     }
 
     suspend fun refreshAllConversationSummaries() {
@@ -221,8 +306,10 @@ class Repo private constructor(private val context: Context) {
 
     suspend fun refreshConversation(convoId: Long, allowTrim: Boolean = true) {
         val convo = db.conversations().byId(convoId) ?: return
-        val newest = db.messages().newest(convoId)
-        val unread = db.messages().unreadCount(convoId)
+        // A left-out chat is in the main list only for its code, so that is what its row shows.
+        val passed = if (convo.filtered) db.messages().newestPass(convoId) else null
+        val newest = passed ?: db.messages().newest(convoId)
+        val unread = if (passed != null) db.messages().unreadPassCount(convoId) else db.messages().unreadCount(convoId)
         val snippet = newest?.let { snippetFor(it) } ?: ""
         db.conversations().updateSummary(
             convoId, snippet, newest?.date ?: convo.snippetDate, newest?.isMine ?: false, unread
@@ -499,6 +586,7 @@ class Repo private constructor(private val context: Context) {
             convoId = convo.id, address = address, body = body, date = date,
             isMine = false, status = MsgStatus.RECEIVED, read = false,
             subId = subId, blockedByKeyword = blocked,
+            filterPass = !blocked && codeLetThrough(convo.id, body),
             telephonyId = telephonyId, telephonyIsMms = false,
             providerFingerprint = telephonyId?.let { ProviderMessageIdentity.read(context, false, it)?.fingerprint },
             inboundPduDigest = pduDigest
@@ -534,7 +622,7 @@ class Repo private constructor(private val context: Context) {
                     val live = db.messages().byId(msg.id) ?: return@withLock
                     val current = db.conversations().byId(convo.id) ?: return@withLock
                     if (!sameAutoReplySource(msg, live) || live.convoId != current.id || live.deletedAt != null ||
-                        live.isMine || live.blockedByKeyword || current.hidden || NotesChat.isNotes(current) ||
+                        live.isMine || live.blockedByKeyword || current.hidden || current.filtered || NotesChat.isNotes(current) ||
                         current.isGroup != convo.isGroup || !current.matchesForwardTarget(convo) ||
                         db.messages().newest(current.id)?.id != live.id ||
                         !Sender.canUseSubscription(context, live.subId)
@@ -543,7 +631,7 @@ class Repo private constructor(private val context: Context) {
                     if (isNumberBlocked(sender) || matchesKeyword(live.body, sender)) return@withLock
                     // Explicit group auto-reply opt-in can respond to the sender, never the whole group.
                     val destination = if (current.isGroup) getOrCreateConversation(listOf(sender)) else current
-                    if (destination.isGroup || destination.hidden || NotesChat.isNotes(destination)) return@withLock
+                    if (destination.isGroup || destination.hidden || destination.filtered || NotesChat.isNotes(destination)) return@withLock
                     val action = AutoReply.decide(prefs, current, live) ?: return@withLock
                     val evidence = ForwardWriteEvidence(
                         durableArm = { check(AutoReply.arm(prefs, action)) },
@@ -561,7 +649,7 @@ class Repo private constructor(private val context: Context) {
                             val source = db.conversations().byId(current.id)
                             val target = db.conversations().byId(destination.id)
                             latest != null && source != null && target != null &&
-                                sameAutoReplySource(msg, latest) && !source.hidden && !NotesChat.isNotes(source) &&
+                                sameAutoReplySource(msg, latest) && !source.hidden && !source.filtered && !NotesChat.isNotes(source) &&
                                 source.isGroup == current.isGroup && source.matchesForwardTarget(current) &&
                                 !target.isGroup && !NotesChat.isNotes(target) && target.matchesForwardTarget(destination) &&
                                 target.addressList().singleOrNull()?.let(AutoReply::key) == AutoReply.key(sender) &&
@@ -950,6 +1038,7 @@ class Repo private constructor(private val context: Context) {
             convoId = convo.id, address = senderAddress, body = bodyText, date = providerDateMs,
             isMine = isMine, status = status, read = isMine || readAtSnapshot,
             isMms = true, blockedByKeyword = blocked, subId = snapshot.line,
+            filterPass = !isMine && !blocked && !importing && codeLetThrough(convo.id, bodyText),
             telephonyId = mmsId, telephonyIsMms = true, providerFingerprint = snapshot.fingerprint,
             mmsIncomplete = !notDownloaded, mmsExpectedParts = expectedParts ?: -1
         )
@@ -1261,8 +1350,7 @@ class Repo private constructor(private val context: Context) {
         val key = MmsContentPolicy.unresolvedKey(providerId)
         db.conversations().byKey(key)?.let { return@withLock it }
         val convo = ConversationEntity(convoKey = key, addresses = "Unknown")
-        val id = db.conversations().insert(convo)
-        convo.copy(id = id)
+        insertConversation(convo)
     }
 
     private fun extensionFor(mime: String, name: String): String {
@@ -2179,7 +2267,7 @@ class Repo private constructor(private val context: Context) {
                         if (!target.stillRead(current)) return@withLock
                         if (fromShade) {
                             val convo = db.conversations().byId(target.convoId) ?: return@withLock
-                            if (convo.hidden || convo.notifBlocked) return@withLock
+                            if (convo.hidden || convo.notifBlocked || (convo.filtered && !current.filterPass)) return@withLock
                         }
                         NativeReadProjection.mark(context, target)
                     }
@@ -3197,6 +3285,7 @@ class Repo private constructor(private val context: Context) {
             // Drop finished badge bitmaps so the next bind fetches current bytes.
             if (force) com.shomer.messages.ui.ContactPhotoMemory.clear()
             if (changed || force) ChangeBus.ping()
+            if (changed && prefs.chatFilterContacts) applyChatFilter()
           }
         }
     }

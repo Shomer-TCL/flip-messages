@@ -51,6 +51,9 @@ private const val REVOKE_BIN_SEND = "status = CASE WHEN isMine = 0 THEN status "
     "THEN NULL ELSE scheduledAt END"
 
 // Canonical eligibility for opening a message or one of its attachments in a conversation.
+/** On the lists' good side, or holding a verification code that was let through. */
+private const val UNFILTERED_CHAT = "(c.filtered = 0 OR EXISTS(SELECT 1 FROM messages p WHERE p.convoId = c.id " +
+    "AND p.filterPass = 1 AND p.deletedAt IS NULL AND p.blockedByKeyword = 0))"
 private const val VISIBLE_THREAD_MESSAGE = "deletedAt IS NULL AND blockedByKeyword = 0"
 private const val VISIBLE_PARTS = "SELECT p.* FROM parts p JOIN messages m ON p.messageId = m.id " +
     "WHERE m.convoId = :convoId AND m.deletedAt IS NULL AND m.blockedByKeyword = 0"
@@ -103,7 +106,10 @@ data class ConversationEntity(
     // per-conversation notification sound URI ("" = app default, "silent" = no sound)
     val customTone: String = "",
     // 0 = follow app setting, 1 = vibrate on, 2 = vibrate off
-    val vibrateMode: Int = 0
+    val vibrateMode: Int = 0,
+    // 1 = left out by the whitelist / blacklist: Filtered chats, no alert. Worked
+    // out again from the lists by Repo.applyChatFilter; not a setting of its own.
+    @ColumnInfo(defaultValue = "0") val filtered: Boolean = false
 ) {
     fun addressList(): List<String> = addresses.split("|").filter { it.isNotBlank() }
     fun nameList(): List<String> = cachedNames.split("|")
@@ -158,7 +164,9 @@ data class MessageEntity(
     val inboundPduDigest: String? = null,
     @ColumnInfo(defaultValue = "0") val mmsIncomplete: Boolean = false,
     @ColumnInfo(defaultValue = "0") val mmsNoticeMode: Int = 0,
-    @ColumnInfo(defaultValue = "-1") val mmsExpectedParts: Int = -1
+    @ColumnInfo(defaultValue = "-1") val mmsExpectedParts: Int = -1,
+    // a verification code let through from a chat that is not on the whitelist
+    @ColumnInfo(defaultValue = "0") val filterPass: Boolean = false
 )
 
 @Entity(
@@ -286,19 +294,27 @@ interface ConversationDao {
 
     // Visible = not hidden/archived and has at least one live message or a draft
     @Query(
-        """SELECT c.* FROM conversations c WHERE c.hidden = 0 AND c.archived = 0 AND
+        """SELECT c.* FROM conversations c WHERE c.hidden = 0 AND c.archived = 0 AND $UNFILTERED_CHAT AND
            (c.draft != '' OR EXISTS(SELECT 1 FROM messages m WHERE m.convoId = c.id AND m.deletedAt IS NULL AND m.blockedByKeyword = 0))"""
     )
     suspend fun visible(): List<ConversationEntity>
 
     @Query(
-        """SELECT c.* FROM conversations c WHERE c.hidden = 0 AND c.archived = 1 AND
+        """SELECT c.* FROM conversations c WHERE c.hidden = 0 AND c.archived = 1 AND $UNFILTERED_CHAT AND
            EXISTS(SELECT 1 FROM messages m WHERE m.convoId = c.id AND m.deletedAt IS NULL AND m.blockedByKeyword = 0)"""
     )
     suspend fun archivedList(): List<ConversationEntity>
 
     @Query("SELECT * FROM conversations WHERE hidden = 1")
     suspend fun hiddenList(): List<ConversationEntity>
+
+    @Query("""SELECT c.* FROM conversations c WHERE c.filtered = 1 AND c.hidden = 0 AND
+        (c.draft != '' OR EXISTS(SELECT 1 FROM messages m WHERE m.convoId = c.id AND m.deletedAt IS NULL AND m.blockedByKeyword = 0))
+        ORDER BY c.snippetDate DESC""")
+    suspend fun filteredList(): List<ConversationEntity>
+
+    @Query("UPDATE conversations SET filtered = :v WHERE id = :id")
+    suspend fun setFiltered(id: Long, v: Boolean)
 
     @Query("SELECT * FROM conversations")
     suspend fun all(): List<ConversationEntity>
@@ -420,6 +436,19 @@ interface MessageDao {
     @Query("SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND blockedByKeyword = 0 AND read = 0")
     suspend fun unreadCount(convoId: Long): Int
 
+    @Query("SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND blockedByKeyword = 0 AND read = 0 AND filterPass = 1")
+    suspend fun unreadPassCount(convoId: Long): Int
+
+    @Query("SELECT * FROM messages WHERE convoId = :convoId AND filterPass = 1 AND " + VISIBLE_THREAD_MESSAGE +
+        " ORDER BY date DESC, id DESC LIMIT 1")
+    suspend fun newestPass(convoId: Long): MessageEntity?
+
+    @Query("SELECT DISTINCT convoId FROM messages WHERE filterPass = 1")
+    suspend fun chatsWithPasses(): List<Long>
+
+    @Query("UPDATE messages SET filterPass = 0 WHERE filterPass = 1")
+    suspend fun clearPasses()
+
     @Query("SELECT COUNT(*) FROM messages WHERE deletedAt IS NULL AND blockedByKeyword = 0 AND read = 0")
     suspend fun totalUnread(): Int
 
@@ -430,14 +459,15 @@ interface MessageDao {
         SELECT COUNT(DISTINCT m.convoId) AS conversations, COUNT(*) AS total
         FROM messages m JOIN conversations c ON c.id = m.convoId
         WHERE m.read = 0 AND m.deletedAt IS NULL AND m.blockedByKeyword = 0
-        AND c.hidden = 0 AND c.notifBlocked = 0
+        AND c.hidden = 0 AND c.notifBlocked = 0 AND (c.filtered = 0 OR m.filterPass = 1)
     """)
     suspend fun notificationUnread(): NotificationUnread
 
     @Query("""
         UPDATE messages SET read = 1
         WHERE read = 0 AND deletedAt IS NULL AND blockedByKeyword = 0
-        AND convoId IN (SELECT id FROM conversations WHERE hidden = 0 AND notifBlocked = 0)
+        AND convoId IN (SELECT id FROM conversations WHERE hidden = 0 AND notifBlocked = 0
+            AND (filtered = 0 OR messages.filterPass = 1))
     """)
     suspend fun markNotificationUnreadRead()
 
@@ -449,7 +479,8 @@ interface MessageDao {
         WHERE read = 0 AND isMine = 0 AND deletedAt IS NULL AND blockedByKeyword = 0
         AND telephonyId IS NOT NULL AND providerFingerprint IS NOT NULL
         AND (:convoId IS NULL OR convoId = :convoId)
-        AND (:shade = 0 OR convoId IN (SELECT id FROM conversations WHERE hidden = 0 AND notifBlocked = 0))""")
+        AND (:shade = 0 OR convoId IN (SELECT id FROM conversations WHERE hidden = 0 AND notifBlocked = 0
+            AND (filtered = 0 OR messages.filterPass = 1)))""")
     suspend fun nativeReadTargets(convoId: Long?, shade: Boolean): List<NativeReadTarget>
 
     @Query("""SELECT id, convoId, telephonyId, telephonyIsMms, providerFingerprint FROM messages
@@ -562,7 +593,7 @@ interface MessageDao {
     @Query("""SELECT * FROM messages WHERE convoId = :convoId AND id IN (:ids) AND read = 1
         AND deletedAt IS NULL AND blockedByKeyword = 0 AND isMine = 0 AND isMms = 1
         AND mmsIncomplete = 0 AND telephonyIsMms = 1 AND telephonyId > 0 AND subId >= 0 AND date >= :since
-        AND convoId IN (SELECT id FROM conversations WHERE hidden = 0 AND notifBlocked = 0)""")
+        AND convoId IN (SELECT id FROM conversations WHERE hidden = 0 AND notifBlocked = 0 AND filtered = 0)""")
     suspend fun readReceiptCandidates(convoId: Long, ids: List<Long>, since: Long): List<MessageEntity>
 
     @Query("SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND blockedByKeyword = 0")
@@ -1054,7 +1085,7 @@ val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
         ConversationEntity::class, MessageEntity::class, PartEntity::class,
         ElementEntity::class, KeywordEntity::class, ContactNameEntity::class, MessageFts::class, OutgoingDispatch::class
     ],
-    version = 12,
+    version = 13,
     exportSchema = true
 )
 abstract class AppDb : RoomDatabase() {
@@ -1083,10 +1114,17 @@ abstract class AppDb : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_12_13 = object : androidx.room.migration.Migration(12, 13) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE conversations ADD COLUMN filtered INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN filterPass INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile private var instance: AppDb? = null
         fun get(context: Context): AppDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, AppDb::class.java, "dsms.db")
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13)
                 .openHelperFactory(PreservingOpenHelperFactory)
                 .build().also { instance = it }
         }

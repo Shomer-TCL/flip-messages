@@ -218,6 +218,9 @@ object SettingsBackup {
         }
         runCatching { com.shomer.messages.notify.NotificationHelper.refreshAllChannels(context) }
         runCatching { MmsUserAgent.applyToConfig(context) }
+        if (changes.keys.any { it.startsWith("chat_filter") || it.endsWith("list") }) {
+            runCatching { com.shomer.messages.data.Repo.get(context).applyChatFilterSoon() }
+        }
         val theme = runCatching { Prefs.get(context).theme }.getOrDefault("system")
         android.os.Handler(android.os.Looper.getMainLooper()).post {
             com.shomer.messages.ui.ThemeUtils.bumpThemeGeneration()

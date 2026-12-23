@@ -141,6 +141,28 @@ class Prefs(context: Context) {
     // Our own blocked-number list. The system BlockedNumberProvider is the
     // primary store, but it refuses inserts on some ROMs / secondary users —
     // this keeps blocking working there.
+    // ---- whitelist / blacklist of chats (never the phone's blocked numbers) ----
+    var chatFilterMode: String
+        get() = (sp.getString("chat_filter_mode", ChatFilter.OFF) ?: ChatFilter.OFF)
+            .takeIf { it in ChatFilter.MODES } ?: ChatFilter.OFF
+        set(v) = sp.edit().putString("chat_filter_mode", v).apply()
+    var chatWhitelist: Set<String>
+        get() = sp.getStringSet("chat_whitelist", emptySet())?.toSet() ?: emptySet()
+        set(v) = sp.edit().putStringSet("chat_whitelist", v).apply()
+    var chatBlacklist: Set<String>
+        get() = sp.getStringSet("chat_blacklist", emptySet())?.toSet() ?: emptySet()
+        set(v) = sp.edit().putStringSet("chat_blacklist", v).apply()
+    var chatFilterCodes: Boolean
+        get() = sp.getBoolean("chat_filter_codes", true)
+        set(v) = sp.edit().putBoolean("chat_filter_codes", v).apply()
+    var chatFilterContacts: Boolean
+        get() = sp.getBoolean("chat_filter_contacts", false)
+        set(v) = sp.edit().putBoolean("chat_filter_contacts", v).apply()
+    /** Chats already asked about "replies go to Filtered chats". Not part of a backup. */
+    var chatFilterAsked: Set<String>
+        get() = sp.getStringSet("chat_filter_asked", emptySet())?.toSet() ?: emptySet()
+        set(v) = sp.edit().putStringSet("chat_filter_asked", v).apply()
+
     var blockedNumbers: Set<String>
         get() = sp.getStringSet("blocked_numbers", emptySet()) ?: emptySet()
         set(v) { sp.edit().putStringSet("blocked_numbers", v).apply() }

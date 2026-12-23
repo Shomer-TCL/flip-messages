@@ -4,7 +4,7 @@ package com.shomer.messages.util
 internal object SettingsArchivePolicy {
     class Invalid : IllegalArgumentException("Invalid settings values")
     private val booleans = setOf(
-        "ar_enabled", "ar_skip_groups", "auto_delete_old", "auto_download_mms", "color_incoming",
+        "ar_enabled", "ar_skip_groups", "chat_filter_codes", "chat_filter_contacts", "auto_delete_old", "auto_download_mms", "color_incoming",
         "delivery_reports", "group_member_colors", "notes_chat", "notif_persist", "request_read_reports",
         "respond_delivery", "respond_read_reports_opt_in", "save_to_sd", "send_on_left", "sent_colored",
         "show_reactions", "show_search_bar", "softkeys_focusable", "t9_contact_match", "unread_on_top",
@@ -23,6 +23,7 @@ internal object SettingsArchivePolicy {
         "ar_frequency" to setOf("every", "interval", "once_conversation"),
         "ar_interval_unit" to setOf("days", "hours", "minutes", "months", "weeks"),
         "ar_mode" to setOf("always", "blacklist", "whitelist"),
+        "chat_filter_mode" to setOf("off", "whitelist", "blacklist"),
         "bin_retention" to setOf("0", "30", "7", "90"),
         "compose_max_lines" to setOf("2", "3", "4", "5", "6"),
         "default_group_mode" to setOf("broadcast", "group_mms"),
@@ -44,6 +45,8 @@ internal object SettingsArchivePolicy {
         "vibrate_pattern" to setOf("default", "gentle", "heartbeat", "long", "off", "pulse", "three_short", "two_short"),
         "voice_format" to setOf("3gp", "amr", "m4a")
     )
+    /** One entry can be a whole group, so these run longer than one number. */
+    private val chatLists = setOf("chat_whitelist", "chat_blacklist")
     private val autoReplyListKey = Regex("ar_(off|msg)_[^\\p{Cntrl}]{1,180}")
     private val color = Regex("#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?")
     const val MAX_TEXT = 32_768
@@ -52,7 +55,7 @@ internal object SettingsArchivePolicy {
 
     fun type(key: String): String? = when {
         key in booleans -> "b"
-        key == "blocked_numbers" -> "ss"
+        key == "blocked_numbers" || key in chatLists -> "ss"
         key in strings || key in enums || key in setOf("filter_mode", "sort_mode") -> "s"
         autoReplyListKey.matches(key) -> if (key.startsWith("ar_off_")) "b" else "s"
         else -> null
@@ -69,7 +72,7 @@ internal object SettingsArchivePolicy {
     fun validates(key: String, value: Any): Boolean = when (type(key)) {
         "b" -> value is Boolean
         "ss" -> value is Set<*> && value.size <= MAX_SET &&
-            value.all { it is String && it.isNotBlank() && it.length <= 180 }
+            value.all { it is String && it.isNotBlank() && it.length <= (if (key in chatLists) 4_000 else 180) }
         "s" -> value is String && stringOk(key, value)
         else -> false
     }

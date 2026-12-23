@@ -36,6 +36,11 @@
     <Preference
         app:iconSpaceReserved="false"
         android:layout="@layout/pref_row_main"
+        android:key="open_chat_filter"
+        android:title="@string/cf_title" />
+    <Preference
+        app:iconSpaceReserved="false"
+        android:layout="@layout/pref_row_main"
         android:key="open_blocked_hidden"
         android:title="@string/st_blocked" />
     <Preference
