@@ -6,7 +6,7 @@
     <string name="st_search">Search</string>
     <string name="st_search_sum">Find words in your messages</string>
     <string name="st_import_phone">Import from phone</string>
-    <string name="st_import_phone_sum">Copy texts on the phone that aren\'t in Flip Messages yet. Runs in the background; nothing is copied twice.</string>
+    <string name="st_import_phone_sum">Copy texts on the phone that aren\'t in Messages yet. Runs in the background; nothing is copied twice.</string>
 
     <string name="st_notifications">Notifications</string>
     <string name="st_notifications_sum">Style, tone, vibrate</string>
@@ -43,7 +43,7 @@
     <string name="st_keys_sum">Soft keys and key guide</string>
     <string name="st_softkey_bar">Soft key bar</string>
     <string name="st_softkey_setup">Set up soft keys</string>
-    <string name="st_softkey_setup_sum">Teach Flip Messages your left and right keys</string>
+    <string name="st_softkey_setup_sum">Teach Messages your left and right keys</string>
     <string name="st_softkeys_dpad">Soft keys reachable by D-pad</string>
     <string name="st_softkeys_dpad_sum">Arrows can move onto the bar</string>
 

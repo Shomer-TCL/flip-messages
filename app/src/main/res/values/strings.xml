@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Flip Messages</string>
+    <string name="app_name">Messages</string>
 
     <!-- gate / first run -->
-    <string name="gate_message">Flip Messages needs to be your default messaging app to send and receive SMS and MMS.</string>
+    <string name="gate_message">Messages needs to be your default messaging app to send and receive SMS and MMS.</string>
     <string name="sms_role_picker_unavailable">Could not open the messaging app chooser. Try Settings → Apps → Default apps.</string>
     <string name="background_picture_not_saved">Could not save this background. Choose an image up to 32 MB and try again.</string>
     <string name="gate_button">Set as default SMS app</string>
     <string name="import_title">Importing messages</string>
-    <string name="import_running">Copying your existing messages into Flip Messages in the background.</string>
+    <string name="import_running">Copying your existing messages into Messages in the background.</string>
     <string name="import_notif_running">Copying texts from the phone</string>
     <string name="import_n_of_m">%1$d of %2$d texts</string>
     <string name="import_failed">Import from phone did not finish</string>
@@ -16,7 +16,7 @@
     <string name="import_busy">Another task is still running. Try again when it finishes.</string>
     <string name="channel_import">Import</string>
     <string name="battery_title">Reliable notifications</string>
-    <string name="battery_message">To make sure new messages alert you instantly, allow Flip Messages to ignore battery optimizations.</string>
+    <string name="battery_message">To make sure new messages alert you instantly, allow Messages to ignore battery optimizations.</string>
     <string name="allow">Allow</string>
     <string name="later">Later</string>
 
@@ -319,7 +319,7 @@
     <string name="pref_restore">Restore from backup</string>
     <string name="restore_title">Restore backup</string>
     <string name="restore_warning">Restoring adds messages to Android storage, then rebuilds the app from it. A completed restore can replace app-only data such as drafts and scheduled messages. Keep a backup of the current phone before continuing. Recycle-bin contents from the backup are not restored. Continue?</string>
-    <string name="restore_requires_default_sms">Set Flip Messages as the default SMS app before restoring messages. Settings-only restore does not need this.</string>
+    <string name="restore_requires_default_sms">Set Messages as the default SMS app before restoring messages. Settings-only restore does not need this.</string>
     <string name="restore_store_unavailable">Could not read or write Android message storage. Restore stopped; messages already added were kept.</string>
     <string name="restore_choose_folder">Browse a backup folder</string>
     <string name="restore_no_accessible_folder">No document picker or readable backup folder is available. Use a file picker, or put the backup in a folder this app can already read.</string>
@@ -328,9 +328,9 @@
     <string name="backup_done">Backup saved</string>
     <string name="backup_failed">Backup failed</string>
     <string name="restore_done">Restore complete</string>
-    <string name="restore_failed">Restore failed — is that a Flip Messages backup zip?</string>
+    <string name="restore_failed">Restore failed — is that a Messages backup zip?</string>
 
-    <string name="no_backups_found">No Flip Messages backups found in the FlipMessages folders</string>
+    <string name="no_backups_found">No Messages backups found in the FlipMessages folders</string>
     <string name="group_mode_line">Group mode: %1$s — press to change</string>
     <string name="mode_broadcast_short">Broadcast</string>
     <string name="mode_group_mms_short">Group MMS</string>
@@ -438,7 +438,7 @@
     <string name="clear_cache_done">MMS cache cleared</string>
     <string name="notif_status">Notification status</string>
     <string name="about_open_repo">Project page</string>
-    <string name="about_details">Flip Messages\n\nA privacy-respecting SMS/MMS app.\n\nVersion %1$s\n\nBased on NovaLox by theOnionsAreWatching, licensed under the PolyForm Noncommercial License 1.0.0. This app stores your messages only on your device and sends nothing to any server other than your carrier\u2019s messaging service.\n\nUpstream: github.com/theOnionsAreWatching/NovaLox</string>
+    <string name="about_details">Messages\n\nA privacy-respecting SMS/MMS app.\n\nVersion %1$s\n\nBased on NovaLox by theOnionsAreWatching, licensed under the PolyForm Noncommercial License 1.0.0. This app stores your messages only on your device and sends nothing to any server other than your carrier\u2019s messaging service.\n\nUpstream: github.com/theOnionsAreWatching/NovaLox</string>
     <string name="pref_incoming_color">Incoming message color</string>
     <string name="pref_incoming_color_summary">Choose the color of received message bubbles (when incoming coloring is on)</string>
     <string name="incoming_color_accent">Accent color</string>
@@ -538,7 +538,7 @@
     <string name="bg_pick_app">Choose an app</string>
     <string name="next">Next</string>
     <string name="about_title">About</string>
-    <string name="about_app_name">Flip Messages</string>
+    <string name="about_app_name">Messages</string>
     <string name="about_summary">Based on NovaLox by theOnionsAreWatching</string>
     <string name="about_summary_fmt">Version %1$s · PolyForm Noncommercial 1.0.0 · fork of NovaLox</string>
 
@@ -590,8 +590,8 @@
     <string name="notif_mode_single">One notification for all messages</string>
     <string name="notif_mode_per_convo">Separate notification per conversation</string>
     <string name="new_messages_count">%1$d new messages</string>
-    <string name="default_lost_title">Flip Messages is no longer your messaging app</string>
-    <string name="default_lost_text">This phone reset the default messaging app. Tap to make Flip Messages the default again so messages keep arriving here.</string>
+    <string name="default_lost_title">Messages is no longer your messaging app</string>
+    <string name="default_lost_text">This phone reset the default messaging app. Tap to make Messages the default again so messages keep arriving here.</string>
     <string name="pref_softkeys_focusable">Softkeys reachable by D-pad</string>
     <string name="pref_softkeys_focusable_summary">Let the arrow keys move onto the on-screen softkey labels</string>
     <string name="softkeys_focusable_warning">The softkey labels will become extra stops for the arrow keys on every screen, which can make moving around slower. The physical softkeys keep working either way. Turn on?</string>
@@ -807,9 +807,9 @@
     <string name="err_cant_read">Can\'t read the file</string>
     <string name="err_cant_write">Can\'t write the file</string>
     <string name="err_out_of_memory">Out of memory</string>
-    <string name="err_bad_file">Not a Flip Messages backup</string>
+    <string name="err_bad_file">Not a Messages backup</string>
     <string name="err_empty_backup">This backup has no messages</string>
-    <string name="err_not_settings_file">Not a Flip Messages settings file</string>
+    <string name="err_not_settings_file">Not a Messages settings file</string>
     <string name="err_unknown">Something went wrong. Try again.</string>
     <string name="attach_skipped">%1$d not added: too many or too big for MMS</string>
     <string name="unread_new">%1$d new</string>
@@ -827,7 +827,7 @@
     <string name="searching_whole_phone">Searching the whole phone…</string>
     <string name="search_progress">Folders checked: %1$d\nFound: %2$d</string>
     <string name="search_phone_title">Search the whole phone?</string>
-    <string name="search_phone_need_access">Not found in Download. To search the whole phone, Flip Messages needs file access.</string>
+    <string name="search_phone_need_access">Not found in Download. To search the whole phone, Messages needs file access.</string>
     <string name="could_not_find_it">Could not find it</string>
     <string name="not_found_on_phone">%1$s found on the phone.</string>
     <string name="share_to">Send to</string>
@@ -845,10 +845,10 @@
     <string name="key_guide_summary">Keys in a chat and in the reader</string>
     <string name="keys_help">Keys in a chat\nUp/Down: next message (hold = faster)\nLeft/Right or 2/8: one screen up/down\n1: top  7: bottom\nOK on a long message: open reader\n\nIn the reader\nUp/Down: line (hold = faster)\nLeft/Right or 4/6: page\n1: top  7: bottom\nOK or Back: close\nSoft key or Menu: links and numbers\n\nVoice notes\nOK: play / pause\nLeft soft key: earpiece on/off\nRight soft key: options\nLeft/Right: 5 s back/forward\nBack: close</string>
     <string name="attachments_n">Attachments (%1$d)</string>
-    <string name="media_permission_why">To show your photos, videos and audio here, Flip Messages needs access to media on the phone.</string>
-    <string name="media_permission_denied">No media access. Allow it in the phone\'s Settings > Apps > Flip Messages > Permissions.</string>
-    <string name="contacts_permission_why">To list your contacts here, Flip Messages needs access to contacts.</string>
-    <string name="contacts_permission_denied">No contacts access. Allow it in the phone\'s Settings > Apps > Flip Messages > Permissions.</string>
+    <string name="media_permission_why">To show your photos, videos and audio here, Messages needs access to media on the phone.</string>
+    <string name="media_permission_denied">No media access. Allow it in the phone\'s Settings > Apps > Messages > Permissions.</string>
+    <string name="contacts_permission_why">To list your contacts here, Messages needs access to contacts.</string>
+    <string name="contacts_permission_denied">No contacts access. Allow it in the phone\'s Settings > Apps > Messages > Permissions.</string>
     <string name="no_audio_found">No audio found on the phone.</string>
     <string name="no_contacts_found">No contacts found.</string>
     <string name="attach_menu_camera">Camera</string>
