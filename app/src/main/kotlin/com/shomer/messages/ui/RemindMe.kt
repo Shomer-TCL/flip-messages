@@ -1,7 +1,6 @@
 package com.shomer.messages.ui
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.text.format.DateFormat
 import android.text.format.DateUtils
 import android.widget.Toast
@@ -60,7 +59,7 @@ object RemindMe {
         val title = activity.getString(R.string.remind_me).let {
             if (exact) it else "$it\n${activity.getString(R.string.sched_inexact_warning)}"
         }
-        AlertDialog.Builder(activity)
+        GreenKeyFrameworkAlertBuilder(activity)
             .setCustomTitle(Dialogs.title(activity, title))
             .setItems(choices.map { it.first }.toTypedArray()) { _, w -> choices[w].second() }
             .setNegativeButton(android.R.string.cancel, null)
@@ -97,7 +96,7 @@ object RemindMe {
         }
         val title = Dialogs.title(activity, activity.getString(R.string.reminders))
         if (list.isEmpty()) {
-            AlertDialog.Builder(activity).setCustomTitle(title)
+            GreenKeyFrameworkAlertBuilder(activity).setCustomTitle(title)
                 .setMessage(R.string.reminders_none)
                 .setPositiveButton(android.R.string.ok, null)
                 .show()
@@ -117,11 +116,11 @@ object RemindMe {
             "$whenLabel\n$detail"
         }.toTypedArray()
         if (!canPresent()) return
-        AlertDialog.Builder(activity)
+        GreenKeyFrameworkAlertBuilder(activity)
             .setCustomTitle(title)
             .setItems(labels) { _, w -> itemMenu(activity, request, list[w]) }
             .setNeutralButton(R.string.remind_overdue_help_button) { _, _ ->
-                AlertDialog.Builder(activity)
+                GreenKeyFrameworkAlertBuilder(activity)
                     .setMessage(R.string.remind_overdue_help)
                     .setPositiveButton(android.R.string.ok) { _, _ -> showList(activity, request) }
                     .show()
@@ -186,7 +185,7 @@ object RemindMe {
         val returnToList = {
             showList(activity, request)
         }
-        AlertDialog.Builder(activity)
+        GreenKeyFrameworkAlertBuilder(activity)
             .setCustomTitle(Dialogs.title(activity, whenText(activity, r.at)))
             .setItems(actions.map { activity.getString(it.first) }.toTypedArray()) { _, w -> actions[w].second() }
             .setNegativeButton(android.R.string.cancel) { _, _ -> returnToList() }

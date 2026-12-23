@@ -1,6 +1,5 @@
 package com.shomer.messages.ui
 
-import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
 import com.shomer.messages.R
 import com.shomer.messages.data.ConversationEntity
@@ -127,7 +126,7 @@ object ConvoMenus {
                 setPadding(pad, pad, pad, 0)
             }
             box.addView(input)
-            AlertDialog.Builder(activity)
+            GreenKeyAlertBuilder(activity)
                 .setTitle(R.string.ar_ov_msg)
                 .setView(box)
                 .setPositiveButton(R.string.save) { _, _ ->
@@ -143,7 +142,7 @@ object ConvoMenus {
                 .setNegativeButton(android.R.string.cancel, null)
                 .show()
         }
-        AlertDialog.Builder(activity)
+        GreenKeyAlertBuilder(activity)
             .setTitle("${activity.getString(R.string.ar_per_convo)} ($state)")
             .setItems(items.map { it.first }.toTypedArray()) { _, w -> items[w].second() }
             .setNegativeButton(android.R.string.cancel, null)

@@ -1584,6 +1584,12 @@ class ComposeActivity : BaseActivity() {
         }
     }
 
+    /** Green key: sends (as the Send softkey does) only while the text box has focus; else nothing. */
+    override fun onGreenKey() {
+        if (!::binding.isInitialized || admissionHeld || pickMode) return
+        if (GreenKeyPolicy.inChat(binding.bodyInput.hasFocus(), null) == GreenKeyPolicy.Action.Send) start()
+    }
+
     override fun onClipboardChanged() {
         runOnUiThread { updateComposeSoftkeys() }
     }

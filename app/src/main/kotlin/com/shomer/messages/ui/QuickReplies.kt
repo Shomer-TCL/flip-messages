@@ -2,7 +2,6 @@ package com.shomer.messages.ui
 
 import android.app.Activity
 import android.widget.EditText
-import androidx.appcompat.app.AlertDialog
 import com.shomer.messages.R
 import com.shomer.messages.util.Prefs
 
@@ -30,7 +29,7 @@ object QuickReplies {
         if (replies.isNotEmpty()) {
             items += activity.getString(R.string.qr_remove) to { promptRemove(activity) }
         }
-        AlertDialog.Builder(activity)
+        GreenKeyAlertBuilder(activity)
             .setCustomTitle(Dialogs.title(activity, activity.getString(R.string.quick_reply)))
             .setItems(items.map { it.first }.toTypedArray()) { _, which -> items[which].second() }
             .show()
@@ -38,7 +37,7 @@ object QuickReplies {
 
     private fun promptAdd(activity: Activity, onPick: (String) -> Unit) {
         val input = EditText(activity)
-        AlertDialog.Builder(activity)
+        GreenKeyAlertBuilder(activity)
             .setCustomTitle(Dialogs.title(activity, activity.getString(R.string.qr_add)))
             .setView(input)
             .setPositiveButton(android.R.string.ok) { _, _ ->
@@ -56,7 +55,7 @@ object QuickReplies {
 
     private fun promptRemove(activity: Activity) {
         val replies = list(activity)
-        AlertDialog.Builder(activity)
+        GreenKeyAlertBuilder(activity)
             .setCustomTitle(Dialogs.title(activity, activity.getString(R.string.qr_remove)))
             .setItems(replies.toTypedArray()) { _, which ->
                 val list = replies.toMutableList()

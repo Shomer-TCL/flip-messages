@@ -25,7 +25,7 @@ class FullScreenPanel(
     title: String,
     content: View,
 ) {
-    val dialog = AppCompatDialog(activity, R.style.Theme_DSMS).also(ConversationPrivacy::bind)
+    val dialog = AppCompatDialog(activity, R.style.Theme_DSMS).also(ConversationPrivacy::bind).also(GreenKey::guard)
     val bar: ViewSoftkeyBarBinding
     private var onLeft: (() -> Unit)? = null
     private var onRight: (() -> Unit)? = null

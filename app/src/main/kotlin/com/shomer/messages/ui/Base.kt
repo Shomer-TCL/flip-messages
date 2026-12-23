@@ -560,6 +560,8 @@ abstract class BaseActivity : AppCompatActivity() {
         // before any content, so TCL's MenuBar is never added (also below API 29)
         com.shomer.messages.util.TclMenuBar.beforeContent(this)
         super.onCreate(savedInstanceState)
+        // the green key never falls through to Android's CALL_BUTTON (a dialer)
+        GreenKey.install(window) { onGreenKey() }
         // pop-ups the app does not build itself (Settings'
         // list / text pop-ups come from androidx.preference as dialog
         // fragments) get the same finish as DsmsAlertBuilder: accent
@@ -684,6 +686,9 @@ abstract class BaseActivity : AppCompatActivity() {
         cm.primaryClip?.takeIf { it.itemCount > 0 }
             ?.getItemAt(0)?.coerceToText(this)?.toString()
     } catch (_: Exception) { null }
+
+    /** One green (Call) key press on this screen. It does nothing unless a screen says so. */
+    protected open fun onGreenKey() {}
 
     /** Screens that show clipboard-dependent labels override this. */
     open fun onClipboardChanged() {}

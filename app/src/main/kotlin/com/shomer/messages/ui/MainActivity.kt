@@ -1240,26 +1240,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
             }
         }
         if (binding.contentView.visibility == View.VISIBLE && scroller?.onKey(event) == true) return true
-        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_CALL && event.repeatCount == 0) {
-            binding.convoList.focusedChild?.let { view ->
-                val holder = binding.convoList.findContainingViewHolder(view) as? ConversationAdapter.VH
-                val bound = holder?.takeIf { it.bindingAdapter === adapter }?.boundConversation
-                val current = bound?.let { shown -> adapter.items.firstOrNull { it.id == shown.id } }
-                val address = focusedConversationDialAddress(bound, current)
-                if (address == null) {
-                    DsmsToast.makeText(this, R.string.inbox_call_target_unavailable, android.widget.Toast.LENGTH_SHORT).show()
-                } else {
-                    try {
-                        startActivity(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", address, null)))
-                    } catch (_: android.content.ActivityNotFoundException) {
-                        DsmsToast.makeText(this, R.string.inbox_call_target_unavailable, android.widget.Toast.LENGTH_SHORT).show()
-                    } catch (_: SecurityException) {
-                        DsmsToast.makeText(this, R.string.inbox_call_target_unavailable, android.widget.Toast.LENGTH_SHORT).show()
-                    }
-                }
-                return true
-            }
-        }
+        // the green key is taken in BaseActivity: in the inbox it does nothing
         return super.dispatchKeyEvent(event)
     }
 }

@@ -106,6 +106,7 @@ object DialogPolish {
 
     /** Finish [d] before each first frame (also after a dismiss + show). */
     fun hook(d: Dialog) {
+        GreenKey.guard(d)
         val decor = d.window?.decorView ?: return
         if (decor.getTag(R.id.dsms_polish_hooked) == true) return
         decor.setTag(R.id.dsms_polish_hooked, true)
@@ -303,4 +304,13 @@ object DialogPolish {
         if (v is ScrollView || v is NestedScrollView) v.defaultFocusHighlightEnabled = false
         if (v is ViewGroup) for (i in 0 until v.childCount) noGrayBox(v.getChildAt(i))
     }
+}
+
+/** The pop-ups built without [DsmsAlertBuilder] still take the green key (it does nothing there). */
+class GreenKeyAlertBuilder(context: Context) : androidx.appcompat.app.AlertDialog.Builder(context) {
+    override fun create(): androidx.appcompat.app.AlertDialog = super.create().also { GreenKey.guard(it) }
+}
+
+class GreenKeyFrameworkAlertBuilder(context: Context) : android.app.AlertDialog.Builder(context) {
+    override fun create(): android.app.AlertDialog = super.create().also { GreenKey.guard(it) }
 }

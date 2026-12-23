@@ -1763,26 +1763,21 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             }
         }
 
-        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_CALL && event.repeatCount == 0) {
-            convo?.let { c ->
-                if (!c.isGroup && !com.shomer.messages.data.NotesChat.isNotes(c)) {
-                    val address = c.addressList().firstOrNull()?.takeIf { it.isNotBlank() }
-                    if (address != null) {
-                        try {
-                            startActivity(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", address, null)))
-                            return true
-                        } catch (_: android.content.ActivityNotFoundException) {
-                            // Report unavailable below, as the inbox does.
-                        } catch (_: SecurityException) {
-                            // Report unavailable below, as the inbox does.
-                        }
-                    }
-                    DsmsToast.makeText(this, R.string.inbox_call_target_unavailable, Toast.LENGTH_SHORT).show()
-                    return true
-                }
-            }
-        }
         return super.dispatchKeyEvent(event)
+    }
+
+    /** Green key: send from the text box; call the sender of a received bubble; else nothing. */
+    override fun onGreenKey() {
+        if (!::binding.isInitialized || !::adapter.isInitialized) return
+        val inputFocused = composeMode && binding.composeInput.hasFocus()
+        val focused = binding.msgList.focusedChild
+            ?.let { binding.msgList.getChildAdapterPosition(it) }
+            ?.let { adapter.rows.getOrNull(it) }
+        when (val action = GreenKeyPolicy.inChat(inputFocused, focused)) {
+            GreenKeyPolicy.Action.Send -> send()
+            is GreenKeyPolicy.Action.Call -> GreenKey.call(this, action.number)
+            GreenKeyPolicy.Action.None -> {}
+        }
     }
 
     // ============================== sending ==============================

@@ -3,7 +3,7 @@ package com.shomer.messages.ui.settings
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
+import com.shomer.messages.ui.GreenKeyAlertBuilder
 import com.shomer.messages.R
 import com.shomer.messages.ui.BaseActivity
 import com.shomer.messages.util.AutoReply
@@ -21,7 +21,7 @@ object AutoReplyUi {
             val list = AutoReply.parseSchedules(Prefs.get(activity))
             val rows = list.map { it.label() }.toTypedArray() +
                 activity.getString(R.string.ar_sched_add)
-            AlertDialog.Builder(activity)
+            GreenKeyAlertBuilder(activity)
                 .setTitle(R.string.ar_schedules)
                 .setItems(rows) { _, which ->
                     if (which == list.size) editDialog(activity, -1) { open() }
@@ -34,7 +34,7 @@ object AutoReplyUi {
     }
 
     private fun pickDialog(activity: BaseActivity, idx: Int, onDone: () -> Unit) {
-        AlertDialog.Builder(activity)
+        GreenKeyAlertBuilder(activity)
             .setItems(arrayOf(
                 activity.getString(R.string.ar_sched_edit),
                 activity.getString(R.string.ar_sched_delete)
@@ -99,7 +99,7 @@ object AutoReplyUi {
         box.addView(end)
         box.addView(days)
         box.addView(msg)
-        AlertDialog.Builder(activity)
+        GreenKeyAlertBuilder(activity)
             .setTitle(if (idx < 0) R.string.ar_sched_add else R.string.ar_sched_edit)
             .setView(box)
             .setPositiveButton(R.string.save) { _, _ ->
