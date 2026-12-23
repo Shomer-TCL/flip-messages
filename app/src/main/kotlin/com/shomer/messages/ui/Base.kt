@@ -557,6 +557,8 @@ abstract class BaseActivity : AppCompatActivity() {
             theme.applyStyle(ThemeUtils.accentOverlay(this), true)
         }
         ThemeUtils.fullThemeStyle(prefs.theme).takeIf { it != 0 }?.let { theme.applyStyle(it, true) }
+        // before any content, so TCL's MenuBar is never added (also below API 29)
+        com.shomer.messages.util.TclMenuBar.beforeContent(this)
         super.onCreate(savedInstanceState)
         // pop-ups the app does not build itself (Settings'
         // list / text pop-ups come from androidx.preference as dialog

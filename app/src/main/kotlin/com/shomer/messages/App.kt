@@ -45,6 +45,8 @@ class App : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        // Always on: keep the TCL flip phone's MenuBar strip out of every activity's window.
+        com.shomer.messages.util.TclMenuBar.install(this)
         if (Build.VERSION.SDK_INT >= 24 && !UserStorage.isUnlocked(this)) {
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) {

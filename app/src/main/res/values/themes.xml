@@ -13,6 +13,7 @@
         <item name="colorOnSurface">@color/text_primary</item>
         <item name="android:colorBackground">@color/window_background_app</item>
         <item name="android:statusBarColor">@color/window_background_app</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:textColorLink">@color/accent_teal</item>
         <item name="alertDialogTheme">@style/DSMS.AlertDialog</item>
@@ -253,7 +254,7 @@
         <item name="android:textColorTertiary">#9AA4B2</item>
         <item name="android:textColorHint">#9AA4B2</item>
         <item name="android:statusBarColor">#0B0E13</item>
-        <item name="android:navigationBarColor">#0B0E13</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="dsmsText">#F2F4F7</item>
         <item name="dsmsSurface">#161B22</item>
         <item name="dsmsDivider">#339AA4B2</item>
@@ -283,7 +284,7 @@
         <item name="android:textColorTertiary">#B6C3D3</item>
         <item name="android:textColorHint">#B6C3D3</item>
         <item name="android:statusBarColor">#191F27</item>
-        <item name="android:navigationBarColor">#191F27</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="dsmsText">#F0F3F7</item>
         <item name="dsmsSurface">#252D38</item>
         <item name="dsmsDivider">#33B6C3D3</item>
@@ -313,7 +314,7 @@
         <item name="android:textColorTertiary">#C5B7CE</item>
         <item name="android:textColorHint">#C5B7CE</item>
         <item name="android:statusBarColor">#24212C</item>
-        <item name="android:navigationBarColor">#24212C</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="dsmsText">#F4EFF7</item>
         <item name="dsmsSurface">#302C3B</item>
         <item name="dsmsDivider">#33C5B7CE</item>
@@ -343,7 +344,7 @@
         <item name="android:textColorTertiary">#6C6357</item>
         <item name="android:textColorHint">#6C6357</item>
         <item name="android:statusBarColor">#F6F2EA</item>
-        <item name="android:navigationBarColor">#F6F2EA</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="dsmsText">#322F29</item>
         <item name="dsmsSurface">#FFFCF6</item>
         <item name="dsmsDivider">#405B4630</item>
@@ -373,7 +374,7 @@
         <item name="android:textColorTertiary">#99FFFFFF</item>
         <item name="android:textColorHint">#99FFFFFF</item>
         <item name="android:statusBarColor">#000000</item>
-        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="dsmsText">#DEFFFFFF</item>
         <item name="dsmsSurface">#161618</item>
         <item name="dsmsDivider">#33FFFFFF</item>
