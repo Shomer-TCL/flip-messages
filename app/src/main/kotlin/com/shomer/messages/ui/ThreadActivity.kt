@@ -1431,11 +1431,12 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 )
             }
         } else {
-            // scroll mode: the center opens the focused message; it is NOT the
-            // selection action (that's entered by long-press / hold), so it must
-            // not read "Select" — only real selection mode shows that
+            // scroll mode: the center opens the focused message (its actions); it
+            // is NOT the selection action (that's entered by long-press / hold), so
+            // it reads "Open", not "Select" — only real selection mode shows that
             softkeys?.set(
-                getString(R.string.softkey_options), null, getString(R.string.softkey_compose),
+                getString(R.string.softkey_options), getString(R.string.softkey_open),
+                getString(R.string.softkey_compose),
                 onLeft = { threadOptions() },
                 onCenter = { binding.msgList.focusedChild?.performClick() },
                 onRight = { enterComposeMode() },
