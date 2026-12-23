@@ -34,4 +34,15 @@ class SettingsArchivePolicyTest {
             assertFalse(key, SettingsArchivePolicy.mustChooseOnDevice(key))
         }
     }
+
+    @Test fun aFileNeverGetsAroundTheChatFilterPassword() {
+        val keys = listOf("chat_filter_mode", "chat_whitelist", "chat_blacklist", "chat_filter_codes", "chat_filter_contacts")
+        for (key in keys) {
+            assertNotNull(key, SettingsArchivePolicy.type(key))
+            assertTrue(key, SettingsArchivePolicy.behindChatFilterPassword(key, passwordSet = true))
+            assertEquals(key, key == "chat_filter_mode", SettingsArchivePolicy.behindChatFilterPassword(key, passwordSet = false))
+        }
+        assertFalse(SettingsArchivePolicy.behindChatFilterPassword("theme", passwordSet = true))
+        for (key in listOf("hash", "salt", "rounds", "fails", "wait")) assertNull(key, SettingsArchivePolicy.type(key))
+    }
 }

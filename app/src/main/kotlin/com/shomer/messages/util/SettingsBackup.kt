@@ -188,8 +188,13 @@ object SettingsBackup {
         val old = prefs.all
         val changes = LinkedHashMap<String, Any>()
         var protected = 0
+        val passwordSet = ChatFilterLock.get(context).isSet
         for ((key, value) in parsed.values) {
             if (SettingsArchivePolicy.type(key) == null) continue
+            if (SettingsArchivePolicy.behindChatFilterPassword(key, passwordSet)) {
+                if (old[key] != value) protected++
+                continue
+            }
             if (SettingsArchivePolicy.mustChooseOnDevice(key)) {
                 protected++
                 continue

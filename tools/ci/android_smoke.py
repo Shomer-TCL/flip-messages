@@ -103,7 +103,13 @@ def main():
     green_key_stays_in_messages()
     back_after_notifications()
     list_opens_every_time()
+    subprocess.check_output(("adb", "root"), timeout=30)  # the settings screens are private to the app
+    subprocess.check_output(("adb", "wait-for-device"), timeout=60)
+    time.sleep(3)
+    whitelist_password()
     whitelist_and_blacklist()
+    other_ways_to_the_lists()
+    clearing_the_data()
 
 
 def resumed_activity():
@@ -293,11 +299,206 @@ def dpad_to(text, press=True):
     raise AssertionError(f"the arrows never reached {text!r}; they reached {sorted(set(seen))}")
 
 
-def filter_screen(name="ChatFilterActivity"):
+PASSWORD = "2580"
+ASKS = "Whitelist password"
+# Words that are on the locked screens themselves, never on the pop-up in front of them.
+INSIDE = ("Which chats to show", "Add a number or contact", "Change password", "Nothing here")
+
+
+def open_filter_screen(name="ChatFilterActivity", *extras):
+    # From the home screen, so that no earlier one of these screens is still unlocked.
     # A task of its own each time: Android would else only bring an older one of these to the front.
-    start("-f", "0x18000000", "-n", PACKAGE + "/com.shomer.messages.ui.settings." + name)
-    wait_for(name, lambda: name in resumed_activity())
+    key("HOME")
+    wait_for("the home screen", lambda: PACKAGE not in resumed_activity())
     time.sleep(1)
+    start("-f", "0x18000000", "-n", PACKAGE + "/com.shomer.messages.ui.settings." + name, *extras)
+    wait_for(name, lambda: name in resumed_activity())
+
+
+def type_password(text):
+    """On the keys, then OK. The field has the cursor from the start."""
+    shell("input", "text", text)
+    shown = on_screen()
+    assert text not in shown, "the password can be read on the screen: " + shown
+    key("DPAD_CENTER")
+
+
+def asked(title=ASKS):
+    wait_for(title, lambda: title in on_screen())
+    shown = on_screen()
+    for word in INSIDE:
+        assert word not in shown, f"{word!r} shows before the password: {shown}"
+
+
+def note(text):
+    wait_for(text, lambda: text in on_screen())
+
+
+def filter_screen(name="ChatFilterActivity", *extras, password=None):
+    """Opens one of the locked screens, as every time with the password."""
+    open_filter_screen(name, *extras)
+    asked()
+    type_password(password or PASSWORD)
+    wait_for("the screen behind the password", lambda: ASKS not in on_screen() and "Checking" not in on_screen()
+             and name in resumed_activity())
+    time.sleep(1)
+
+
+def closed():
+    wait_for("the settings to close", lambda: "ChatFilter" not in resumed_activity())
+
+
+def change_password(old, new, *pictures):
+    dpad_to("Change password")
+    note(ASKS)
+    type_password(old)
+    note("New password")
+    if pictures:
+        shot(pictures[0])
+    type_password(new)
+    note("Type it again")
+    type_password(new)
+    wait_for("the change", lambda: "Type it again" not in on_screen() and "Saving" not in on_screen())
+    note("Which chats to show")
+
+
+def whitelist_password():
+    """The password in front of the whitelist / blacklist settings, by arrows and OK."""
+    open_filter_screen()
+    asked("New password")
+    shot("password-1-first")
+    key("BACK")
+    closed()
+    for name in ("ChatFilterListActivity", "ChatFilterActivity"):
+        open_filter_screen(name)
+        asked("New password")
+    type_password("12")
+    note("Too short")
+    shell("input", "keyevent", "KEYCODE_DEL", "KEYCODE_DEL")
+    type_password("2580")
+    asked("Type it again")
+    shot("password-2-again")
+    type_password("2581")
+    note("not the same")
+    asked("New password")
+    shot("password-3-not-the-same")
+    type_password("2580")
+    asked("Type it again")
+    type_password("2580")
+    note("Which chats to show")
+    shot("password-4-set")
+    print("PASS: the first opening asks for a new password twice; too short, not the same and Back set nothing", flush=True)
+
+    open_filter_screen()
+    asked()
+    shot("password-5-asks")
+    type_password("1111")
+    note("Wrong password")
+    shot("password-6-wrong")
+    key("BACK")
+    closed()
+    for name in ("ChatFilterListActivity", "ChatFilterActivity"):
+        open_filter_screen(name)
+        asked()
+    dpad_to("Cancel")
+    closed()
+    shell("am", "force-stop", PACKAGE)
+    open_filter_screen()
+    asked()
+    type_password("2580")
+    note("Which chats to show")
+    print("PASS: asked again after leaving and after the app was stopped; a wrong one does not open, the right one does", flush=True)
+
+    key("SLEEP")
+    time.sleep(3)
+    key("WAKEUP")
+    shell("wm", "dismiss-keyguard")
+    time.sleep(3)
+    shown = on_screen()
+    for word in INSIDE:
+        assert word not in shown, "still open after the screen went off: " + shown
+    print("PASS: the screen going off locks the settings", flush=True)
+
+    filter_screen()
+    dpad_to("Change password")
+    note(ASKS)
+    shot("password-7-change-asks-present")
+    type_password("9999")
+    note("Wrong password")
+    key("BACK")
+    note("Which chats to show")
+    dpad_to("Change password")
+    note(ASKS)
+    type_password("2580")
+    note("New password")
+    key("BACK")
+    filter_screen()  # still the old one: an unfinished change changed nothing
+    change_password("2580", "3691", "password-8-change-new")
+    open_filter_screen()
+    asked()
+    type_password("2580")
+    note("Wrong password")
+    type_password("3691")
+    note("Which chats to show")
+    print("PASS: the password changes only after the present one; the old one is refused afterwards", flush=True)
+
+    dpad_to("Change password")
+    note(ASKS)
+    type_password("3691")
+    note("New password")
+    dpad_to("Use letters")
+    note("Use digits")
+    shot("password-9-letters")
+    type_password("shomer7")
+    note("Type it again")
+    type_password("shomer7")
+    note("Which chats to show")
+    open_filter_screen()
+    asked()
+    note("Use digits")
+    type_password("shomer7")
+    note("Which chats to show")
+    change_with_digits()
+    print("PASS: a password with letters works, and the field then starts with letters", flush=True)
+
+    open_filter_screen()
+    asked()
+    for turn in range(5):
+        type_password(f"000{turn}")
+        note("Wrong password" if turn < 4 else "Too many wrong tries")
+        time.sleep(0.5)
+    shot("password-10-wait")
+    shell("am", "force-stop", PACKAGE)
+    open_filter_screen()
+    note("Too many wrong tries")
+    type_password("2580")
+    time.sleep(2)
+    assert "Which chats to show" not in on_screen(), "the right password opened during the wait"
+    wait_for("the end of the wait", lambda: "Too many wrong tries" not in on_screen(), seconds=60)
+    key("BACK")
+    closed()
+    filter_screen()
+    print("PASS: five wrong tries bring a wait that outlives the app; afterwards the right one opens", flush=True)
+    kept = shell("cat", f"/data/data/{PACKAGE}/shared_prefs/chat_filter_lock.xml")
+    assert "hash" in kept and "salt" in kept and "2580" not in kept.replace("rounds", ""), kept
+    found = shell(f"grep -rl shomer7 /data/data/{PACKAGE} || true")
+    assert not found, "the password is written down in " + found
+    log = adb("logcat", "-d")
+    assert "shomer7" not in "".join(l for l in log.splitlines(True) if "input" not in l), "the password is in the log"
+    print("PASS: the app's files hold only a salted hash, and the log holds no password", flush=True)
+
+
+def change_with_digits():
+    dpad_to("Change password")
+    note(ASKS)
+    type_password("shomer7")
+    note("New password")
+    dpad_to("Use digits")
+    note("Use letters")
+    type_password(PASSWORD)
+    note("Type it again")
+    type_password(PASSWORD)
+    note("Which chats to show")
 
 
 def shade():
@@ -413,9 +614,6 @@ def search(term, picture, wants=None):
 
 
 def whitelist_and_blacklist():
-    subprocess.check_output(("adb", "root"), timeout=30)  # the settings screens are private to the app
-    subprocess.check_output(("adb", "wait-for-device"), timeout=60)
-    time.sleep(3)
     filter_screen()
     shot("filter-1-off")
     dpad_to("Which chats to show")
@@ -425,7 +623,6 @@ def whitelist_and_blacklist():
     dpad_to("Start empty")
     time.sleep(2)
     shot("filter-4-whitelist-on")
-    dpad_to("Whitelist", press=False)
     filter_screen("ChatFilterListActivity")
     shot("filter-5-list-empty")
     assert "Add from my chats" not in on_screen(), "the pick list of all chats is offered while the whitelist is on"
@@ -515,6 +712,7 @@ def whitelist_and_blacklist():
     shot("filter-10k-whitelist-off")
     for word in ("Unlisted one", "stranger", "775533", "Listed one"):
         assert word in shown, f"{word!r} did not come back with the whitelist off: {shown}"
+    save_settings_file()  # it says: whitelist off
     print("PASS: with the whitelist off every chat is back, with the texts that came in meanwhile", flush=True)
     filter_screen()
     dpad_to("Which chats to show")
@@ -525,8 +723,7 @@ def whitelist_and_blacklist():
     assert "Unlisted one" in shown and "775533" in shown, "chats did not come back: " + shown
     key("HOME")
     receive("2025550122", "Nobody is blacklisted yet", heard=True)
-    start("-f", "0x18000000", "-n", PACKAGE + "/com.shomer.messages.ui.settings.ChatFilterListActivity", "--ez", "whitelist", "false")
-    time.sleep(2)
+    filter_screen("ChatFilterListActivity", "--ez", "whitelist", "false")
     dpad_to("Add from my chats")
     dpad_to("0122")
     dpad_to("Add")
@@ -560,7 +757,10 @@ def writing_to_an_unlisted_number():
     tap(wait_for("the Send button", lambda: [n for n in screen_nodes() if n.get("text") == "Send"])[0])
     wait_for("the question about the whitelist", lambda: "not on your whitelist" in on_screen())
     shot("filter-14-writing-question")
-    key("BACK")  # the same as Not now
+    dpad_to("Add")
+    note(ASKS)
+    shot("filter-14b-writing-password")
+    key("BACK")
     time.sleep(1)
     shown = list_texts()
     assert "0155" not in shown and "Writing-first" not in shown, shown
@@ -570,6 +770,92 @@ def writing_to_an_unlisted_number():
     shot("filter-15-written-chat-added")
     assert "Writing-first" in shown, shown
     print("PASS: writing to an unlisted number asks once, stays out of the list, and shows when the number is added")
+
+
+def app_settings(*rows):
+    key("HOME")
+    start("-f", "0x10008000", "-n", PACKAGE + "/com.shomer.messages.ui.settings.SettingsActivity")
+    time.sleep(2)
+    for row in rows:
+        dpad_to(row)
+        time.sleep(2)
+
+
+def save_settings_file():
+    app_settings("Backup & restore", "Save settings")
+    time.sleep(3)
+    shot("password-11-settings-file-saved")
+    print("the settings file:", on_screen(), flush=True)
+
+
+def chat_menu_entry(chat, entry):
+    """Holds OK on a chat, Notifications, the entry."""
+    open_list()
+    dpad_to(chat, press=False)
+    shell("input", "keyevent", "--longpress", "KEYCODE_DPAD_CENTER")
+    time.sleep(2)
+    dpad_to("Notifications")
+    dpad_to(entry)
+
+
+def list_file():
+    return shell("cat", f"/data/data/{PACKAGE}/shared_prefs/{PACKAGE}_preferences.xml")
+
+
+def other_ways_to_the_lists():
+    """The chat's own menu and a settings file: neither gets around the password."""
+    before = list_file()
+    assert '"chat_filter_mode">whitelist' in before, before[:3000]
+    chat_menu_entry("0111", "Remove from whitelist")
+    dpad_to("Remove")
+    note(ASKS)
+    shot("password-12-chat-menu")
+    type_password("1111")
+    note("Wrong password")
+    key("BACK")
+    time.sleep(1)
+    assert "2025550111" in list_file().split("chat_whitelist")[1].split("</set>")[0], "removed without the password"
+    chat_menu_entry("0111", "Remove from whitelist")
+    dpad_to("Remove")
+    note(ASKS)
+    type_password(PASSWORD)
+    time.sleep(3)
+    assert "2025550111" not in list_file().split("chat_whitelist")[1].split("</set>")[0], "not removed with the password"
+    print("PASS: a chat's own menu changes the whitelist only with the password", flush=True)
+
+    # Without Android's file picker, as on a phone that has none, Messages lists its own saved files.
+    shell("pm", "disable-user", "--user", "0", "com.android.documentsui")
+    app_settings("Backup & restore", "Restore settings", "nova-settings", "Restore")
+    time.sleep(3)
+    shot("password-13-settings-file-restored")
+    print("after restoring the settings file:", on_screen(), flush=True)
+    assert '"chat_filter_mode">whitelist' in list_file(), "a settings file turned the whitelist off"
+    shell("pm", "enable", "com.android.documentsui")
+    print("PASS: a settings file that says 'off' does not turn the whitelist off", flush=True)
+
+
+def texts_in_android():
+    return shell("content", "query", "--uri", "content://sms", "--projection", "_id").count("Row:")
+
+
+def clearing_the_data():
+    """Not a feature: what Android's own 'Clear data' does to the lock, for the owner to know."""
+    before = texts_in_android()
+    assert before > 5, before
+    print("clear data:", shell("pm", "clear", PACKAGE))
+    time.sleep(3)
+    open_filter_screen()
+    asked("New password")
+    print("FACT: after clearing the data the password is gone and a new one is asked for", flush=True)
+    print("FACT: texts in Android's own store before and after:", before, texts_in_android(), flush=True)
+    print("FACT: SMS app after clearing:", shell("cmd", "role", "get-role-holders", "android.app.role.SMS"), flush=True)
+    assert texts_in_android() == before, "texts were lost"
+    become_the_sms_app()
+    time.sleep(8)
+    shown = list_texts()
+    shot("password-14-after-clear-data")
+    assert "0122" in shown, "the unlisted chat did not come back: " + shown
+    print("FACT: after clearing the data every chat shows, the unlisted ones too: the whitelist is gone", flush=True)
 
 
 if __name__ == "__main__":

@@ -69,6 +69,13 @@ internal object SettingsArchivePolicy {
         "mms_client_profile", "mms_custom_ua", "mms_custom_uaprof"
     )
 
+    private val chatFilter = chatLists + setOf("chat_filter_mode", "chat_filter_codes", "chat_filter_contacts")
+
+    /** With a password on the whitelist / blacklist settings a file changes none of them; without
+     * one it may bring the lists, but never turns a mode on: that is done where the password is set. */
+    fun behindChatFilterPassword(key: String, passwordSet: Boolean): Boolean =
+        key in chatFilter && (passwordSet || key == "chat_filter_mode")
+
     fun validates(key: String, value: Any): Boolean = when (type(key)) {
         "b" -> value is Boolean
         "ss" -> value is Set<*> && value.size <= MAX_SET &&

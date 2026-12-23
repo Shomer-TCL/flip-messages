@@ -10,9 +10,9 @@
     <string name="restore_settings_write_failed">Android could not save the restored settings. Check storage and try again.</string>
     <string name="restore_settings_skipped">The settings in this archive could not be applied.</string>
     <string name="restore_incomplete_import">Android did not finish refreshing all SMS and MMS into the app. Messages already copied to the phone were not removed. Re-run restore when the phone store is available.</string>
-    <string name="restore_settings_protected">Automatic deletion, auto-reply, and carrier options were left unchanged. Review them in Settings.</string>
-    <string name="restore_settings_applied_safe">Settings restored. Automatic deletion, auto-reply, and carrier options were left unchanged.</string>
-    <string name="restore_settings_only_protected">No changes made. Review automatic deletion, auto-reply, and carrier options in Settings.</string>
+    <string name="restore_settings_protected">Automatic deletion, auto-reply, whitelist/blacklist, and carrier options were left unchanged. Review them in Settings.</string>
+    <string name="restore_settings_applied_safe">Settings restored. Automatic deletion, auto-reply, whitelist/blacklist, and carrier options were left unchanged.</string>
+    <string name="restore_settings_only_protected">No changes made. Review automatic deletion, auto-reply, whitelist/blacklist, and carrier options in Settings.</string>
     <string name="backup_use_new_file">To protect existing backups, use Back up now to create a new file.</string>
     <string name="backup_changed_retry">Chats changed while backing up. No new backup was saved. Try again.</string>
     <string name="restore_partial">Restore incomplete.</string>

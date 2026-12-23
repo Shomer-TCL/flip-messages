@@ -7,17 +7,90 @@ import androidx.lifecycle.lifecycleScope
 import com.shomer.messages.R
 import com.shomer.messages.data.ConversationEntity
 import com.shomer.messages.data.NotesChat
+import com.shomer.messages.ui.ChatFilterPassword
 import com.shomer.messages.ui.DsmsAlertBuilder
 import com.shomer.messages.ui.NumberListPicker
 import com.shomer.messages.ui.ThreadActivity
 import com.shomer.messages.util.ChatFilter
 import com.shomer.messages.util.Prefs
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * The whitelist / blacklist screens: nothing is read or drawn before the password. It counts for
+ * these screens together and only while one of them is on the screen: leaving the app, another
+ * screen or the screen going off closes them, and the next opening asks again.
+ */
+abstract class LockedListActivity : SimpleListActivity() {
+
+    companion object {
+        private val shown = HashSet<LockedListActivity>()
+        private val open = HashSet<LockedListActivity>()
+        private var unlocked = false
+    }
+
+    private var asking = false
+    /** A chat opened from here: this screen stays under it, locked. */
+    protected var openingChat = false
+
+    abstract fun loadUnlocked()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        open += this
+        binding.root.visibility = View.INVISIBLE
+    }
+
+    override fun onStart() {
+        super.onStart()
+        shown += this
+        openingChat = false
+    }
+
+    final override fun load() {
+        if (isFinishing || this !in shown) return
+        if (unlocked) {
+            binding.root.visibility = View.VISIBLE
+            loadUnlocked()
+        } else if (!asking) {
+            asking = true
+            ChatFilterPassword.ask(this, onCancel = { finish() }) {
+                asking = false
+                unlocked = true
+                load()
+            }
+        }
+    }
+
+    /** A change that is finished even when this screen closes meanwhile. */
+    protected fun edit(change: suspend () -> Unit) {
+        lifecycleScope.launch { withContext(NonCancellable) { change() }; load() }
+    }
+
+    override fun onStop() {
+        shown -= this
+        asking = false
+        if (shown.isEmpty() && !isChangingConfigurations) {
+            unlocked = false
+            for (screen in open.toList()) {
+                screen.binding.root.visibility = View.INVISIBLE
+                if (!openingChat) screen.finish()
+            }
+        }
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        open -= this
+        super.onDestroy()
+    }
+}
 
 /** Whitelist / blacklist of chats: mode, the two lists, the switches and what was left out. */
-class ChatFilterActivity : SimpleListActivity() {
+class ChatFilterActivity : LockedListActivity() {
 
-    private enum class Row { MODE, WHITELIST, BLACKLIST, CODES, CONTACTS, FILTERED }
+    private enum class Row { MODE, WHITELIST, BLACKLIST, CODES, CONTACTS, FILTERED, PASSWORD }
 
     private val adapter = RowAdapter<Row>(::open)
 
@@ -28,7 +101,7 @@ class ChatFilterActivity : SimpleListActivity() {
         binding.list.adapter = adapter
     }
 
-    override fun load() {
+    override fun loadUnlocked() {
         lifecycleScope.launch {
             val left = repo.db.conversations().filteredList().size
             val mode = prefs.chatFilterMode
@@ -47,6 +120,7 @@ class ChatFilterActivity : SimpleListActivity() {
             }
             // Off the whitelist means out of sight altogether, so there is no word of those chats here.
             if (mode == ChatFilter.BLACKLIST) rows += BoundSettingsRow(Row.FILTERED, getString(R.string.cf_filtered), chats(left))
+            rows += BoundSettingsRow(Row.PASSWORD, getString(R.string.cf_pw_change), getString(R.string.cf_pw_change_sub))
             submitKeepingFocus(rows)
         }
     }
@@ -75,12 +149,15 @@ class ChatFilterActivity : SimpleListActivity() {
             Row.CODES -> change { prefs.chatFilterCodes = !prefs.chatFilterCodes }
             Row.CONTACTS -> change { prefs.chatFilterContacts = !prefs.chatFilterContacts }
             Row.FILTERED -> startActivity(Intent(this, FilteredChatsActivity::class.java))
+            Row.PASSWORD -> ChatFilterPassword.change(this) {
+                android.widget.Toast.makeText(this, R.string.cf_pw_changed, android.widget.Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
-    private fun change(edit: () -> Unit) {
-        edit()
-        lifecycleScope.launch { repo.applyChatFilter(); load() }
+    private fun change(set: () -> Unit) {
+        set()
+        edit { repo.applyChatFilter() }
     }
 
     private fun pickMode() {
@@ -98,7 +175,7 @@ class ChatFilterActivity : SimpleListActivity() {
     }
 
     private fun setMode(mode: String) {
-        lifecycleScope.launch { repo.setChatFilterMode(mode); load() }
+        edit { repo.setChatFilterMode(mode) }
     }
 
     /** An empty whitelist would take every chat away at once, so that is asked first. */
@@ -106,14 +183,13 @@ class ChatFilterActivity : SimpleListActivity() {
         DsmsAlertBuilder(this)
             .setTitle(R.string.cf_start_title)
             .setItems(arrayOf(getString(R.string.cf_start_all), getString(R.string.cf_start_empty))) { _, w ->
-                lifecycleScope.launch {
+                edit {
                     if (w == 0) {
                         val now = NotesChat.filterOff(this@ChatFilterActivity, repo.db.conversations().visible())
                             .filterNot { NotesChat.isNotes(it) }
                         repo.changeChatList(true, now.map { it.addresses }, add = true)
                     }
                     repo.setChatFilterMode(ChatFilter.WHITELIST)
-                    load()
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
@@ -122,7 +198,7 @@ class ChatFilterActivity : SimpleListActivity() {
 }
 
 /** One of the two lists. OK on a row offers to remove it; the button adds. */
-class ChatFilterListActivity : SimpleListActivity() {
+class ChatFilterListActivity : LockedListActivity() {
 
     companion object { const val EXTRA_WHITELIST = "whitelist" }
 
@@ -149,7 +225,7 @@ class ChatFilterListActivity : SimpleListActivity() {
         repo.db.conversations().all().filterNot { NotesChat.isNotes(it) || it.hidden }
             .let { all -> val out = repo.db.conversations().walledOffIds().toHashSet(); all.filterNot { it.id in out } }
 
-    override fun load() {
+    override fun loadUnlocked() {
         lifecycleScope.launch {
             val list = with(Prefs.get(this@ChatFilterListActivity)) { if (whitelist) chatWhitelist else chatBlacklist }
             val named = allChats().associateBy { ChatFilter.key(it.addresses, com.shomer.messages.util.PhoneUtils::normalize) }
@@ -167,7 +243,7 @@ class ChatFilterListActivity : SimpleListActivity() {
 
     private fun add(entries: Collection<String>) {
         if (entries.isEmpty()) return
-        lifecycleScope.launch { repo.changeChatList(whitelist, entries, add = true); load() }
+        edit { repo.changeChatList(whitelist, entries, add = true) }
     }
 
     private fun addFromChats() {
@@ -191,7 +267,7 @@ class ChatFilterListActivity : SimpleListActivity() {
     private fun entryOptions(entry: String) {
         DsmsAlertBuilder(this)
             .setItems(arrayOf(getString(if (whitelist) R.string.cf_remove_white else R.string.cf_remove_black))) { _, _ ->
-                lifecycleScope.launch { repo.changeChatList(whitelist, listOf(entry), add = false); load() }
+                edit { repo.changeChatList(whitelist, listOf(entry), add = false) }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
@@ -199,7 +275,7 @@ class ChatFilterListActivity : SimpleListActivity() {
 }
 
 /** Everything the blacklist left out, whole and readable. The whitelist shows nothing here. */
-class FilteredChatsActivity : SimpleListActivity() {
+class FilteredChatsActivity : LockedListActivity() {
 
     private val adapter = RowAdapter<ConversationEntity>(::rowOptions)
 
@@ -210,7 +286,12 @@ class FilteredChatsActivity : SimpleListActivity() {
         binding.list.adapter = adapter
     }
 
-    override fun load() {
+    override fun onStart() {
+        super.onStart()
+        if (prefs.chatFilterMode != ChatFilter.BLACKLIST) finish()
+    }
+
+    override fun loadUnlocked() {
         if (prefs.chatFilterMode != ChatFilter.BLACKLIST) { finish(); return }
         lifecycleScope.launch {
             val items = repo.db.conversations().filteredList()
@@ -226,9 +307,11 @@ class FilteredChatsActivity : SimpleListActivity() {
         DsmsAlertBuilder(this)
             .setTitle(c.displayTitle())
             .setItems(arrayOf(getString(R.string.open), getString(R.string.cf_remove_black))) { _, w ->
-                if (w == 0) startActivity(Intent(this, ThreadActivity::class.java)
-                    .putExtra(ThreadActivity.EXTRA_CONVO_ID, c.id))
-                else lifecycleScope.launch { repo.changeChatList(false, listOf(c.addresses), add = false); load() }
+                if (w == 0) {
+                    openingChat = true
+                    startActivity(Intent(this, ThreadActivity::class.java)
+                        .putExtra(ThreadActivity.EXTRA_CONVO_ID, c.id))
+                } else edit { repo.changeChatList(false, listOf(c.addresses), add = false) }
             }
             .show()
     }

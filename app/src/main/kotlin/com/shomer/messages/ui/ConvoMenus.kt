@@ -109,7 +109,8 @@ object ConvoMenus {
             on -> R.string.cf_remove_black
             else -> R.string.cf_add_black
         })
-        fun apply() {
+        // The lists are behind their password here too, asked every time.
+        fun apply() = ChatFilterPassword.ask(activity) {
             activity.lifecycleScope.launch {
                 repo.changeChatList(white, listOf(c.addresses), add = !on)
                 if (!white && !on) repo.setChatFilterMode(com.shomer.messages.util.ChatFilter.BLACKLIST)
@@ -142,8 +143,10 @@ object ConvoMenus {
         DsmsAlertBuilder(activity)
             .setTitle(c.displayTitle())
             .setMessage(R.string.cf_unlisted_ask)
-            .setPositiveButton(R.string.cf_add_white) { _, _ ->
-                activity.lifecycleScope.launch { repo.changeChatList(true, listOf(c.addresses), add = true) }
+            .setPositiveButton(R.string.add) { _, _ ->
+                ChatFilterPassword.ask(activity) {
+                    activity.lifecycleScope.launch { repo.changeChatList(true, listOf(c.addresses), add = true) }
+                }
             }
             .setNegativeButton(R.string.cf_not_now, null)
             .show()
