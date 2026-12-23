@@ -102,6 +102,7 @@ def main():
     messages_key()
     green_key_stays_in_messages()
     back_after_notifications()
+    list_opens_every_time()
     whitelist_and_blacklist()
 
 
@@ -327,6 +328,25 @@ def open_list():
     wait_for("the chat list", lambda: ".ui.MainActivity" in resumed_activity())
     wait_for("the chats to be read", lambda: "Opening Messages storage" not in on_screen(), seconds=60)
     time.sleep(3)
+
+
+def list_opens_every_time(times=60):
+    """A new chat list in a Messages that is already running must never stay on the opening line."""
+    stuck = 0
+    for number in range(times):
+        # 0x10008000: a new task without the old screens, so the list is made anew in the same process.
+        start("-f", "0x10008000", "-n", PACKAGE + "/com.shomer.messages.ui.MainActivity")
+        time.sleep(1)
+        shown = on_screen()
+        if "Opening Messages storage" in shown:
+            time.sleep(4)
+            shown = on_screen()
+        if "Opening Messages storage" in shown:
+            stuck += 1
+            print(f"stuck on opening the storage, time {number + 1}", flush=True)
+            shot("stuck-opening")
+    assert stuck == 0, f"the chat list stayed on 'Opening Messages storage' {stuck} of {times} times"
+    print(f"PASS: the chat list opened {times} of {times} times in a running Messages", flush=True)
 
 
 def list_texts():

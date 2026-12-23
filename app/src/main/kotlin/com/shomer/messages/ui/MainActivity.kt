@@ -213,9 +213,10 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         binding.gateButton.visibility = View.GONE
         openDatabaseJob = lifecycleScope.launch {
             databaseReady = DatabaseRecovery.ready(this@MainActivity)
-            if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
-                return@launch
-            }
+            // No look at the lifecycle state here: with the storage already open the answer can come
+            // while onResume is still running, when the state is not RESUMED yet, and giving up then
+            // left "Opening Messages storage" on the screen for good. onPause cancels this job.
+            if (isFinishing || isDestroyed) return@launch
             if (databaseReady) {
                 (application as? com.shomer.messages.App)?.startDatabaseWork()
                 resumeMessages()
