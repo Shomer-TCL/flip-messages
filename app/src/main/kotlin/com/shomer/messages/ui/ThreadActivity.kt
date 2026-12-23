@@ -256,6 +256,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         // the T9 word strip belongs to the phone's keyboard. Show it
         // only while he is typing in the box; hide it the moment focus leaves.
         if (!prefs.touchMode) binding.composeInput.showSoftInputOnFocus = false
+        // OK reaches hold-to-record before the keyboard can type a new line
+        binding.composeInput.preImeKeyHandler = { e ->
+            holdToRecord.claimPreIme(e) && (dispatchKeyEvent(e) || true)
+        }
         binding.composeInput.setOnFocusChangeListener { v, has ->
             if (!has) holdToRecord.cancel()
             updateSendHint(); updateCharCounter()

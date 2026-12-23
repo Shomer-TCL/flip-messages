@@ -23,7 +23,7 @@ class ThreadDraftWiringTest {
         val xml = DocumentBuilderFactory.newInstance().apply {
             setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
         }.newDocumentBuilder().parse(main("res/layout/activity_thread.xml"))
-        val edit = xml.getElementsByTagName("EditText").let { views ->
+        val edit = xml.getElementsByTagName("*").let { views ->
             (0 until views.length).map { views.item(it) as Element }
                 .single { it.getAttribute("android:id") == "@+id/composeInput" }
         }

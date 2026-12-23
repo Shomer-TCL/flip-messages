@@ -220,6 +220,10 @@ class ComposeActivity : BaseActivity() {
             }
         }
         binding.bodyInput.setOnFocusChangeListener { _, focused -> if (!focused) holdToRecord.cancel() }
+        // OK reaches hold-to-record before the keyboard can type a new line
+        binding.bodyInput.preImeKeyHandler = { e ->
+            !admissionHeld && holdToRecord.claimPreIme(e) && (dispatchKeyEvent(e) || true)
+        }
 
         softkeys = Softkeys(this, binding.softkeyBar).also { updateComposeSoftkeys(it) }
         if (softkeys?.shouldShow() == true) {

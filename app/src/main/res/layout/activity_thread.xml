@@ -253,7 +253,7 @@
             android:layout_weight="1"
             android:background="@drawable/bg_compose_pill">
 
-        <EditText
+        <com.shomer.messages.ui.OkHoldEditText
             android:id="@+id/composeInput"
             android:saveEnabled="false"
             android:layout_width="match_parent"

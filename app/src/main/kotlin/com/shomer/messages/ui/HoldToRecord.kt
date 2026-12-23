@@ -11,6 +11,8 @@ import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -39,6 +41,8 @@ class HoldToRecord(
     private var sealedClip: VoiceCapture.Clip? = null
     private var released = false
     private var canceledBack: VoicePress.Key? = null
+    private var wordAcceptedBy: VoicePress.Key? = null
+    private var pendingWordAccept: VoicePress.Key? = null
     private var indicator: View? = null
     private var timerText: TextView? = null
     private var dotView: View? = null
@@ -63,6 +67,36 @@ class HoldToRecord(
     }
 
     private fun fieldStillOwnsGesture() = field != null && focusedField() === field
+
+    /**
+     * OK in the message box, before the keyboard sees it. The keyboard would
+     * turn OK into a new line on key-down, which killed the hold. True means
+     * the caller must route the event to its own key dispatch (which calls
+     * [dispatch]) and keep it from the keyboard. A word the keyboard is still
+     * composing is accepted here instead, as its OK would. Short OK adds no
+     * new line; hold OK records a voice note.
+     */
+    fun claimPreIme(event: KeyEvent): Boolean {
+        if (event.keyCode != KeyEvent.KEYCODE_DPAD_CENTER) return false
+        val key = event.pressKey()
+        val focused = focusedField()
+        if (!press.matches(key) && !press.isSuppressed(key) && focused == null) return false
+        if (focused != null && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+            !press.matches(key) && acceptComposingWord(focused)) {
+            pendingWordAccept = key
+        }
+        return true
+    }
+
+    private fun acceptComposingWord(f: EditText): Boolean {
+        val text = f.text ?: return false
+        if (BaseInputConnection.getComposingSpanStart(text) < 0) return false
+        BaseInputConnection.removeComposingSpans(text)
+        try {
+            (activity.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as InputMethodManager).restartInput(f)
+        } catch (_: Exception) {}
+        return true
+    }
 
     /** True only for keys owned by the composer or the gesture being canceled. */
     fun dispatch(event: KeyEvent): Boolean {
@@ -90,6 +124,9 @@ class HoldToRecord(
                 cancel()
                 field = focused
                 press.arm(key)
+                // this press only accepted the keyboard's word: no tap action
+                wordAcceptedBy = key.takeIf { pendingWordAccept == it }
+                pendingWordAccept = null
                 pendingStart = Runnable {
                     pendingStart = null
                     if (!fieldStillOwnsGesture()) {
@@ -114,7 +151,11 @@ class HoldToRecord(
                 if (!owned) return release == VoicePress.Release.CONSUME || focusedField() != null
                 clearPendingStart()
                 when (release) {
-                    VoicePress.Release.TAP -> { cancel(); onTap() }
+                    VoicePress.Release.TAP -> {
+                        val acceptedWord = wordAcceptedBy == key
+                        cancel()
+                        if (!acceptedWord) onTap()
+                    }
                     VoicePress.Release.ATTACH -> releaseCapture()
                     else -> cancel()
                 }
@@ -127,6 +168,7 @@ class HoldToRecord(
     /** Stop capture and discard anything not explicitly attached. */
     fun cancel() {
         press.cancel()
+        wordAcceptedBy = null
         field = null
         clearPendingStart()
         discard()
