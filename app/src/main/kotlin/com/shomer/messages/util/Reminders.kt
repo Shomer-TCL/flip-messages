@@ -358,7 +358,9 @@ class ReminderOpenActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 if (!Reminders.withVisibleTarget(this@ReminderOpenActivity,
-                        Reminders.Reminder(0, convo, msg, 0)) { startActivity(it) }) {
+                        Reminders.Reminder(0, convo, msg, 0)) {
+                            com.shomer.messages.ui.ChatFromAlert.open(this@ReminderOpenActivity, it)
+                        }) {
                     android.widget.Toast.makeText(this@ReminderOpenActivity,
                         R.string.remind_target_unavailable, android.widget.Toast.LENGTH_SHORT).show()
                 }

@@ -43,6 +43,13 @@ private val liveRegularEditors = ComposeRegularEditors()
 private val livePrivateEditors = ComposePrivateEditors()
 
 class ComposeActivity : BaseActivity() {
+    companion object {
+        private val liveScreens = java.util.Collections.newSetFromMap(java.util.WeakHashMap<ComposeActivity, Boolean>())
+
+        /** A shared, forwarded or half-sent message is open and exists only in its own screen. */
+        fun holdsUnsavedShare(): Boolean = liveScreens.any { it.holdsOwnContent() }
+    }
+
     private val externalEntry get() = intent.getBooleanExtra(EXTRA_PUBLIC_ENTRY, false)
     private var transferredAdmissionDraft = false
     private var detachedRegularDraft = false
@@ -129,6 +136,7 @@ class ComposeActivity : BaseActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        liveScreens.add(this)
         transferredAdmissionDraft = savedInstanceState?.getBoolean(ADMISSION_TRANSFERRED) == true
         cameraCapture.restore(savedInstanceState)
         if (!com.shomer.messages.util.UserStorage.isUnlocked(this) ||
@@ -1429,6 +1437,7 @@ class ComposeActivity : BaseActivity() {
             }
         }
         releasePrivateEditor()
+        liveScreens.remove(this)
         super.onDestroy()
     }
 
@@ -1583,6 +1592,10 @@ class ComposeActivity : BaseActivity() {
             )
         }
     }
+
+    /** Something here is not in the ordinary draft and would go with this screen. */
+    private fun holdsOwnContent() = !isFinishing && !draftDone && ::binding.isInitialized &&
+        (admissionHeld || (privateStandaloneEditor || forwardToken != null) && hasUnsent())
 
     /** Green key: sends (as the Send softkey does) only while the text box has focus; else nothing. */
     override fun onGreenKey() {

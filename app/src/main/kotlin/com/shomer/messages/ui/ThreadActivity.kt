@@ -50,6 +50,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     companion object {
         const val EXTRA_CONVO_ID = "convo_id"
+        const val EXTRA_FROM_ALERT = "from_alert"
         /** Pause between forwarded messages (and between chats). */
         const val FORWARD_GAP_MS = 1000L
         private const val REQ_CHAT_BG = 207
@@ -125,6 +126,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         repo = Repo.get(this)
         convoId = intent.getLongExtra(EXTRA_CONVO_ID, -1L)
         if (convoId <= 0) { finish(); return }
+        if (intent.getBooleanExtra(EXTRA_FROM_ALERT, false)) ChatFromAlert.opened(this)
         lifecycleScope.launch {
             repo.db.conversations().observeHidden(convoId).collect { privacy.update(it) }
         }

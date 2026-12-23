@@ -575,8 +575,9 @@ class NotificationOpenActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 NotificationHelper.shadeAction(this@NotificationOpenActivity, convoId) {
-                    startActivity(Intent(this@NotificationOpenActivity, ThreadActivity::class.java)
-                        .putExtra(ThreadActivity.EXTRA_CONVO_ID, convoId))
+                    com.shomer.messages.ui.ChatFromAlert.open(this@NotificationOpenActivity,
+                        Intent(this@NotificationOpenActivity, ThreadActivity::class.java)
+                            .putExtra(ThreadActivity.EXTRA_CONVO_ID, convoId))
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e

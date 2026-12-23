@@ -101,6 +101,7 @@ def main():
     print("PASS: installed Messages and opened a synthetic recipient and text in the draft composer without sending")
     messages_key()
     green_key_stays_in_messages()
+    back_after_notifications()
 
 
 def resumed_activity():
@@ -149,6 +150,93 @@ def green_key_stays_in_messages():
         assert PACKAGE + "/" in now and "dialer" not in now.lower(), "green key left Messages: " + now
     assert resumed_activity() == before, (before, resumed_activity())
     print("PASS: the green key in Messages opened no dialer and Messages stayed on the same screen")
+
+
+def screen_nodes():
+    """Every node on the screen, the notification shade included."""
+    shell("rm", "-f", DUMP_PATH)
+    shell("uiautomator", "dump", DUMP_PATH)
+    return [node.attrib for node in ET.fromstring(adb("exec-out", "cat", DUMP_PATH)).iter("node")]
+
+
+def wait_for(what, condition, seconds=30):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            found = condition()
+        except (ET.ParseError, subprocess.SubprocessError):
+            found = None
+        if found:
+            return found
+        time.sleep(0.4)
+    raise AssertionError(f"Timed out waiting for {what}; in front: {resumed_activity()}; shown: " + repr(
+        [n.get("text") for n in screen_nodes() if n.get("text")][:20]))
+
+
+def tap(node):
+    left, top, right, bottom = (int(v) for v in node["bounds"].replace("][", ",").strip("[]").split(","))
+    shell("input", "tap", str((left + right) // 2), str((top + bottom) // 2))
+
+
+def chat_screens():
+    """How many chat screens Android holds, on top of each other or in other tasks."""
+    return sum(1 for line in shell("dumpsys", "activity", "activities").splitlines()
+               if line.strip().startswith("* Hist") and ".ui.ThreadActivity" in line)
+
+
+def become_the_sms_app():
+    shell("cmd", "role", "add-role-holder", "android.app.role.SMS", PACKAGE)
+    for permission in ("READ_CONTACTS", "READ_PHONE_STATE"):
+        shell("pm", "grant", PACKAGE, "android.permission." + permission)
+    shell("dumpsys", "deviceidle", "whitelist", "+" + PACKAGE)
+    launcher()
+
+    def list_shown():
+        # First start: the soft key set-up may come up once; Back skips it.
+        if "SoftkeyConfigActivity" in resumed_activity():
+            key("BACK")
+            time.sleep(1)
+        return ".ui.MainActivity" in resumed_activity() and any(
+            n.get("resource-id", "").endswith(":id/convoList") for n in screen_nodes())
+    wait_for("the chat list as the default SMS app", list_shown, seconds=60)
+    print("PASS: Messages is the default SMS app and shows its chat list", flush=True)
+
+
+def open_from_notification(number, text):
+    """A text comes in from the network; its notification is opened from the shade."""
+    adb("emu", "sms", "send", number, text)
+    shell("cmd", "statusbar", "expand-notifications")
+    node = wait_for("the notification of " + text, lambda: next(
+        (n for n in screen_nodes() if text in n.get("text", "")), None))
+    tap(node)
+    wait_for("the chat opened by the notification", lambda: ".ui.ThreadActivity" in resumed_activity() and any(
+        n.get("package") == PACKAGE and text in n.get("text", "") for n in screen_nodes()))
+    time.sleep(2)  # read marking
+
+
+def back_after_notifications():
+    """Owner's report: after opening chats from notifications, Back walked through every old chat screen."""
+    become_the_sms_app()
+    key("HOME")
+    wait_for("the home screen", lambda: PACKAGE not in resumed_activity())
+    for turn, number in enumerate(("2025550111", "2025550122", "2025550111", "2025550133")):
+        open_from_notification(number, f"SyntheticText{turn}")
+        print("chat screens open after notification", turn + 1, ":", chat_screens(), flush=True)
+        key("HOME")  # leave the app without closing the chat, as with the red key
+        wait_for("the home screen", lambda: PACKAGE not in resumed_activity())
+    open_from_notification("2025550111", "SyntheticLast")
+    held = chat_screens()
+    key("BACK")
+    time.sleep(2)
+    first = resumed_activity()
+    key("BACK")
+    time.sleep(2)
+    second = resumed_activity()
+    print("chat screens:", held, "| after Back:", first, "| after Back again:", second, flush=True)
+    assert held == 1, f"{held} chat screens are stacked"
+    assert ".ui.MainActivity" in first, "Back did not land on the chat list: " + first
+    assert PACKAGE not in second, "a second Back did not leave the app: " + second
+    print("PASS: five chats opened from notifications; one Back left the chat, one more left the app")
 
 
 if __name__ == "__main__":
