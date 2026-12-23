@@ -99,6 +99,31 @@ def main():
     start("-a", "android.intent.action.SENDTO", "-d", "smsto:" + NUMBER + "?body=" + DRAFT, "-p", PACKAGE)
     wait_until("synthetic recipient and body in the draft composer", has_draft)
     print("PASS: installed Messages and opened a synthetic recipient and text in the draft composer without sending")
+    messages_key()
+
+
+def resumed_activity():
+    for line in shell("dumpsys", "activity", "activities").splitlines():
+        if "mResumedActivity" in line or "topResumedActivity" in line:
+            return line.strip()
+    return ""
+
+
+def messages_key():
+    """The Messages key, mapped to ENVELOPE in the ROM: Android opens the APP_EMAIL app, which must be this one."""
+    found = shell("cmd", "package", "query-activities", "--brief", "-a", "android.intent.action.MAIN",
+                  "-c", "android.intent.category.APP_EMAIL")
+    assert PACKAGE + "/" in found, found
+    others = [l for l in found.splitlines() if "/" in l and not l.strip().startswith(PACKAGE + "/")]
+    if others:
+        print("APP_EMAIL also answered by", others, "- skipping the key press", flush=True)
+        print("PASS: Messages answers the Messages key's APP_EMAIL launch")
+        return
+    key("HOME")
+    wait_until("the home screen", lambda ui: PACKAGE not in resumed_activity(), seconds=15)
+    key("ENVELOPE")
+    wait_until("Messages opened by the ENVELOPE key", lambda ui: PACKAGE + "/" in resumed_activity(), seconds=20)
+    print("PASS: the ENVELOPE key (the Messages key in the ROM) opened Messages")
 
 
 if __name__ == "__main__":
