@@ -102,6 +102,7 @@ def main():
     messages_key()
     green_key_stays_in_messages()
     back_after_notifications()
+    whitelist_and_blacklist()
 
 
 def resumed_activity():
