@@ -211,17 +211,38 @@ class Repo private constructor(private val context: Context) {
             isGroup = isGroup,
             groupMode = defaultMode
         )
-        val fresh = c.copy(filtered = isFilteredOut(c))
+        val fresh = withFilter(c)
         val id = db.conversations().insert(fresh)
         return if (id > 0) fresh.copy(id = id) else db.conversations().byKey(key)!!
     }
 
     private suspend fun insertConversation(c: ConversationEntity): ConversationEntity {
-        val fresh = c.copy(filtered = isFilteredOut(c))
+        val fresh = withFilter(c)
         return fresh.copy(id = db.conversations().insert(fresh))
     }
 
     // ============================== Whitelist / blacklist of chats ==============================
+
+    /** A new chat is judged as it is made, so nothing of it can show in between. */
+    private fun withFilter(c: ConversationEntity): ConversationEntity {
+        val out = isFilteredOut(c)
+        return c.copy(filtered = out, walled = walls(out))
+    }
+
+    /** Off the whitelist shows nowhere; on the blacklist is still found under Filtered chats. */
+    private fun walls(filteredOut: Boolean) = com.shomer.messages.util.ChatFilter.walls(
+        Prefs.get(context).chatFilterMode, filteredOut)
+
+    /** For texts read straight off the SIM card, which are not in this app's own store. */
+    fun showsTextFrom(address: String, body: String): Boolean {
+        val prefs = Prefs.get(context)
+        if (prefs.chatFilterMode != com.shomer.messages.util.ChatFilter.WHITELIST) return true
+        val chat = ConversationEntity(convoKey = "", addresses = address,
+            cachedNames = ContactsHelper.lookupName(context, address).orEmpty())
+        val out = isFilteredOut(chat, prefs)
+        return !out || com.shomer.messages.util.ChatFilter.letsCodeThrough(
+            prefs.chatFilterMode, prefs.chatFilterCodes, out, body)
+    }
 
     private val chatFilterMutex = Mutex()
 
@@ -255,8 +276,9 @@ class Repo private constructor(private val context: Context) {
                 val black = prefs.chatBlacklist.mapTo(HashSet(), ::filterKey)
                 for (c in db.conversations().all()) {
                     val out = isFilteredOut(c, prefs, white, black)
-                    if (out != c.filtered) {
-                        db.conversations().setFiltered(c.id, out)
+                    val walled = walls(out)
+                    if (out != c.filtered || walled != c.walled) {
+                        db.conversations().setFiltered(c.id, out, walled)
                         touched += c.id
                     }
                 }

@@ -221,6 +221,7 @@ object Reminders {
         if (convo.hidden || convo.notifBlocked) return null
         val text = if (r.messageId > 0) {
             val msg = repo.db.messages().byId(r.messageId) ?: return null
+            if (convo.walled && !msg.isMine && !msg.filterPass) return null
             if (msg.convoId != r.convoId || msg.deletedAt != null || msg.blockedByKeyword) return null
             when {
                 MmsStub.isStub(msg.body) -> context.getString(R.string.snippet_mms_pending)
@@ -228,7 +229,10 @@ object Reminders {
                 msg.isMms -> context.getString(R.string.snippet_attachment)
                 else -> context.getString(R.string.remind_notif_chat)
             }
-        } else context.getString(R.string.remind_notif_chat)
+        } else {
+            if (convo.id in repo.db.conversations().walledOffIds()) return null
+            context.getString(R.string.remind_notif_chat)
+        }
         return Preview(convo.displayTitle(), text)
     }
 

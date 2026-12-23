@@ -213,7 +213,9 @@ class SearchActivity : BaseActivity() {
             try {
                 val notesEnabled = NotesChat.enabled(this@SearchActivity)
                 val (combined, titles) = repo.db.withTransaction {
+                    val walledOff = repo.db.conversations().walledOffIds().toHashSet()
                     val titles = repo.db.conversations().all().asSequence()
+                        .filter { it.id !in walledOff }
                         .filter { SearchScope.includes(it.hidden, NotesChat.isNotes(it), notesEnabled, hiddenOnly) }
                         .associate { it.id to it.displayTitle() }
                     val body = if (fts.isBlank()) emptyList() else repo.db.messages().search(fts, hiddenOnly)

@@ -17,13 +17,16 @@ internal object ChatFilter {
     fun key(entry: String, normalize: (String) -> String): String =
         AddressIdentity.setKey(entry.split("|").filter { it.isNotBlank() }, normalize)
 
-    /** True: the chat leaves the main list and stays silent. Nothing is deleted. */
+    /** True: the chat leaves the lists and stays silent. Nothing is deleted. */
     fun filtersOut(mode: String, onWhitelist: Boolean, onBlacklist: Boolean,
                    contactsAllowed: Boolean, hasContact: Boolean): Boolean = when (mode) {
         WHITELIST -> !onWhitelist && !(contactsAllowed && hasContact)
         BLACKLIST -> onBlacklist
         else -> false
     }
+
+    /** Not on the whitelist: the chat shows nowhere in the app, not even under Filtered chats. */
+    fun walls(mode: String, filteredOut: Boolean): Boolean = filteredOut && mode == WHITELIST
 
     /** Only a whitelist can let a code through; a blacklisted chat stays silent. */
     fun letsCodeThrough(mode: String, codesAllowed: Boolean, filtered: Boolean, body: String): Boolean =

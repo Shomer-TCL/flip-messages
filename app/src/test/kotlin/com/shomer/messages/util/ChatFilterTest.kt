@@ -51,4 +51,11 @@ class ChatFilterTest {
         assertFalse(ChatFilter.letsCodeThrough(ChatFilter.WHITELIST, true, false, code))
         assertFalse(ChatFilter.letsCodeThrough(ChatFilter.WHITELIST, true, true, "See you at 8"))
     }
+
+    @Test fun onlyTheWhitelistTakesAChatOutOfSight() {
+        assertTrue(ChatFilter.walls(ChatFilter.WHITELIST, true))
+        assertFalse(ChatFilter.walls(ChatFilter.WHITELIST, false))
+        assertFalse(ChatFilter.walls(ChatFilter.BLACKLIST, true))
+        assertFalse(ChatFilter.walls(ChatFilter.OFF, true))
+    }
 }

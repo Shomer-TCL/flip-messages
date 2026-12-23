@@ -51,12 +51,22 @@ private const val REVOKE_BIN_SEND = "status = CASE WHEN isMine = 0 THEN status "
     "THEN NULL ELSE scheduledAt END"
 
 // Canonical eligibility for opening a message or one of its attachments in a conversation.
+//
+// With the whitelist on, a chat that is not on it is "walled": it shows nowhere in the app. Its
+// messages are kept, unread as they came, and come back when it is added or the whitelist is off.
+// The only things of a walled chat that show are a verification code that was let through and,
+// inside the chat itself, what was written from this phone.
+private const val HAS_CODE = "EXISTS(SELECT 1 FROM messages p WHERE p.convoId = c.id " +
+    "AND p.filterPass = 1 AND p.deletedAt IS NULL AND p.blockedByKeyword = 0)"
 /** On the lists' good side, or holding a verification code that was let through. */
-private const val UNFILTERED_CHAT = "(c.filtered = 0 OR EXISTS(SELECT 1 FROM messages p WHERE p.convoId = c.id " +
-    "AND p.filterPass = 1 AND p.deletedAt IS NULL AND p.blockedByKeyword = 0))"
-private const val VISIBLE_THREAD_MESSAGE = "deletedAt IS NULL AND blockedByKeyword = 0"
+private const val UNFILTERED_CHAT = "(c.filtered = 0 OR $HAS_CODE)"
+private const val WALLED_CHATS = "SELECT w.id FROM conversations w WHERE w.walled = 1"
+private const val NOT_WALLED = "(isMine = 1 OR filterPass = 1 OR convoId NOT IN ($WALLED_CHATS))"
+private const val NOT_WALLED_LIST = "(m.filterPass = 1 OR m.convoId NOT IN ($WALLED_CHATS))"
+private const val VISIBLE_THREAD_MESSAGE = "deletedAt IS NULL AND blockedByKeyword = 0 AND $NOT_WALLED"
 private const val VISIBLE_PARTS = "SELECT p.* FROM parts p JOIN messages m ON p.messageId = m.id " +
-    "WHERE m.convoId = :convoId AND m.deletedAt IS NULL AND m.blockedByKeyword = 0"
+    "WHERE m.convoId = :convoId AND m.deletedAt IS NULL AND m.blockedByKeyword = 0 " +
+    "AND (m.isMine = 1 OR $NOT_WALLED_LIST)"
 private const val VISIBLE_MEDIA = VISIBLE_PARTS +
     " AND (p.mimeType LIKE 'image/%' OR p.mimeType LIKE 'video/%')" +
     " ORDER BY m.date DESC, p.id DESC"
@@ -109,7 +119,9 @@ data class ConversationEntity(
     val vibrateMode: Int = 0,
     // 1 = left out by the whitelist / blacklist: Filtered chats, no alert. Worked
     // out again from the lists by Repo.applyChatFilter; not a setting of its own.
-    @ColumnInfo(defaultValue = "0") val filtered: Boolean = false
+    @ColumnInfo(defaultValue = "0") val filtered: Boolean = false,
+    // filtered by the whitelist: shows nowhere at all (a blacklisted chat is in Filtered chats)
+    @ColumnInfo(defaultValue = "0") val walled: Boolean = false
 ) {
     fun addressList(): List<String> = addresses.split("|").filter { it.isNotBlank() }
     fun nameList(): List<String> = cachedNames.split("|")
@@ -305,16 +317,20 @@ interface ConversationDao {
     )
     suspend fun archivedList(): List<ConversationEntity>
 
-    @Query("SELECT * FROM conversations WHERE hidden = 1")
+    @Query("SELECT c.* FROM conversations c WHERE c.hidden = 1 AND (c.walled = 0 OR $HAS_CODE)")
     suspend fun hiddenList(): List<ConversationEntity>
 
-    @Query("""SELECT c.* FROM conversations c WHERE c.filtered = 1 AND c.hidden = 0 AND
+    @Query("""SELECT c.* FROM conversations c WHERE c.filtered = 1 AND c.walled = 0 AND c.hidden = 0 AND
         (c.draft != '' OR EXISTS(SELECT 1 FROM messages m WHERE m.convoId = c.id AND m.deletedAt IS NULL AND m.blockedByKeyword = 0))
         ORDER BY c.snippetDate DESC""")
     suspend fun filteredList(): List<ConversationEntity>
 
-    @Query("UPDATE conversations SET filtered = :v WHERE id = :id")
-    suspend fun setFiltered(id: Long, v: Boolean)
+    @Query("UPDATE conversations SET filtered = :v, walled = :walled WHERE id = :id")
+    suspend fun setFiltered(id: Long, v: Boolean, walled: Boolean)
+
+    /** Chats that must not be named anywhere, search and pickers included. */
+    @Query("SELECT c.id FROM conversations c WHERE c.walled = 1 AND NOT $HAS_CODE")
+    suspend fun walledOffIds(): List<Long>
 
     @Query("SELECT * FROM conversations")
     suspend fun all(): List<ConversationEntity>
@@ -433,7 +449,7 @@ interface MessageDao {
     @Query("SELECT COUNT(*) FROM messages WHERE isMms = :isMms")
     suspend fun countOfKind(isMms: Boolean): Int
 
-    @Query("SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND blockedByKeyword = 0 AND read = 0")
+    @Query("SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND read = 0 AND " + VISIBLE_THREAD_MESSAGE)
     suspend fun unreadCount(convoId: Long): Int
 
     @Query("SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND blockedByKeyword = 0 AND read = 0 AND filterPass = 1")
@@ -478,7 +494,7 @@ interface MessageDao {
     @Query("""SELECT id, convoId, telephonyId, telephonyIsMms, providerFingerprint FROM messages
         WHERE read = 0 AND isMine = 0 AND deletedAt IS NULL AND blockedByKeyword = 0
         AND telephonyId IS NOT NULL AND providerFingerprint IS NOT NULL
-        AND (:convoId IS NULL OR convoId = :convoId)
+        AND $NOT_WALLED AND (:convoId IS NULL OR convoId = :convoId)
         AND (:shade = 0 OR convoId IN (SELECT id FROM conversations WHERE hidden = 0 AND notifBlocked = 0
             AND (filtered = 0 OR messages.filterPass = 1)))""")
     suspend fun nativeReadTargets(convoId: Long?, shade: Boolean): List<NativeReadTarget>
@@ -490,12 +506,12 @@ interface MessageDao {
     suspend fun exactNativeReadTargets(convoId: Long, ids: List<Long>): List<NativeReadTarget>
 
     @Query("""UPDATE messages SET read = 1
-        WHERE convoId = :convoId AND read = 0 AND deletedAt IS NULL AND blockedByKeyword = 0""")
+        WHERE convoId = :convoId AND read = 0 AND $VISIBLE_THREAD_MESSAGE""")
     suspend fun markVisibleThreadRead(convoId: Long): Int
 
     @Query("""UPDATE messages SET read = 0 WHERE id = (
         SELECT id FROM messages WHERE convoId = :convoId AND isMine = 0
-        AND deletedAt IS NULL AND blockedByKeyword = 0 ORDER BY date DESC, id DESC LIMIT 1
+        AND $VISIBLE_THREAD_MESSAGE ORDER BY date DESC, id DESC LIMIT 1
     )""")
     suspend fun markNewestVisibleIncomingUnread(convoId: Long): Int
 
@@ -513,12 +529,12 @@ interface MessageDao {
 
     @Query(
         """SELECT id FROM messages WHERE convoId = :convoId AND read = 0
-           AND deletedAt IS NULL AND blockedByKeyword = 0 ORDER BY date, id LIMIT 1"""
+           AND $VISIBLE_THREAD_MESSAGE ORDER BY date, id LIMIT 1"""
     )
     suspend fun firstUnreadId(convoId: Long): Long?
 
     @Query(
-        """SELECT * FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND blockedByKeyword = 0
+        """SELECT * FROM messages WHERE convoId = :convoId AND $VISIBLE_THREAD_MESSAGE
            ORDER BY date DESC, id DESC LIMIT 1"""
     )
     suspend fun newest(convoId: Long): MessageEntity?
@@ -572,7 +588,7 @@ interface MessageDao {
     suspend fun setDeliveryDebug(id: Long, v: String)
 
     @Query("""SELECT COUNT(*) FROM parts JOIN messages ON parts.messageId = messages.id
-        WHERE messages.convoId = :convoId AND (parts.mimeType LIKE 'image/%'
+        WHERE messages.convoId = :convoId AND $NOT_WALLED AND (parts.mimeType LIKE 'image/%'
         OR parts.mimeType LIKE 'video/%' OR parts.mimeType LIKE 'audio/%')""")
     suspend fun mediaCountForConvo(convoId: Long): Int
 
@@ -584,9 +600,10 @@ interface MessageDao {
         " WHERE id = :id AND deletedAt IS NULL")
     suspend fun softDelete(id: Long, now: Long): Int
 
+    // Deleting a chat that shows only its code must not take the unseen texts along.
     // The visible rows a thread deletion can hit — read first so their telephony
     // backing rows can be purged too (stops re-import resurrection)
-    @Query("SELECT * FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND (:includeLocked = 1 OR locked = 0)")
+    @Query("SELECT * FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND (:includeLocked = 1 OR locked = 0) AND $NOT_WALLED")
     suspend fun threadMessagesForDelete(convoId: Long, includeLocked: Int): List<MessageEntity>
 
     /** Read reports are allowed for this exact set of visible, locally read, received MMS only. */
@@ -621,21 +638,21 @@ interface MessageDao {
     suspend fun stillBeyondRetention(convoId: Long, maxId: Long, date: Long, id: Long, offset: Int): Boolean
 
     @Query(
-        """SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL
-           AND blockedByKeyword = 0 AND (date < :beforeDate OR (date = :beforeDate AND id < :beforeId))"""
+        """SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND $VISIBLE_THREAD_MESSAGE
+           AND (date < :beforeDate OR (date = :beforeDate AND id < :beforeId))"""
     )
     suspend fun countOlderThan(convoId: Long, beforeDate: Long, beforeId: Long): Int
 
     @Query(
-        """SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL
-           AND blockedByKeyword = 0 AND (date > :afterDate OR (date = :afterDate AND id > :afterId))"""
+        """SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND $VISIBLE_THREAD_MESSAGE
+           AND (date > :afterDate OR (date = :afterDate AND id > :afterId))"""
     )
     suspend fun countNewerThan(convoId: Long, afterDate: Long, afterId: Long): Int
 
     @Query("SELECT DISTINCT convoId FROM messages WHERE status IN (6, 13) AND deletedAt IS NULL")
     suspend fun convoIdsWithScheduled(): List<Long>
 
-    @Query("SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND locked = 1")
+    @Query("SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND locked = 1 AND $NOT_WALLED")
     suspend fun lockedCount(convoId: Long): Int
 
     @Query("UPDATE messages SET deletedAt = NULL, " + REVOKE_BIN_SEND +
@@ -654,14 +671,14 @@ interface MessageDao {
     @Query(
         """SELECT m.id AS id, m.convoId AS convoId, m.body AS body, m.date AS date, m.deletedAt AS deletedAt,
                   m.isMine AS isMine, m.isMms AS isMms, m.address AS address
-           FROM messages m WHERE m.deletedAt IS NOT NULL ORDER BY m.deletedAt DESC"""
+           FROM messages m WHERE m.deletedAt IS NOT NULL AND $NOT_WALLED_LIST ORDER BY m.deletedAt DESC"""
     )
     suspend fun binList(): List<BinRow>
 
     @Query(
         """SELECT m.id AS id, m.convoId AS convoId, m.body AS body, m.date AS date, m.deletedAt AS deletedAt,
                   m.isMine AS isMine, m.isMms AS isMms, m.address AS address
-           FROM messages m WHERE m.blockedByKeyword = 1 AND m.deletedAt IS NULL ORDER BY m.date DESC"""
+           FROM messages m WHERE m.blockedByKeyword = 1 AND m.deletedAt IS NULL AND $NOT_WALLED_LIST ORDER BY m.date DESC"""
     )
     suspend fun blockedList(): List<BinRow>
 
@@ -833,6 +850,7 @@ interface MessageDao {
         """SELECT m.id AS id, m.convoId AS convoId, m.body AS body, m.date AS date, m.isMine AS isMine
            FROM messages m JOIN messages_fts f ON m.id = f.rowid JOIN conversations c ON c.id = m.convoId
            WHERE messages_fts MATCH :query AND m.deletedAt IS NULL AND m.blockedByKeyword = 0 AND c.hidden = :hidden
+           AND (c.walled = 0 OR m.filterPass = 1)
            ORDER BY m.date DESC LIMIT 100"""
     )
     suspend fun search(query: String, hidden: Boolean = false): List<SearchRow>
@@ -1117,6 +1135,7 @@ abstract class AppDb : RoomDatabase() {
         private val MIGRATION_12_13 = object : androidx.room.migration.Migration(12, 13) {
             override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE conversations ADD COLUMN filtered INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE conversations ADD COLUMN walled INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE messages ADD COLUMN filterPass INTEGER NOT NULL DEFAULT 0")
             }
         }

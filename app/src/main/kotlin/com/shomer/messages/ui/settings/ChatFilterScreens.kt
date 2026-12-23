@@ -35,7 +35,8 @@ class ChatFilterActivity : SimpleListActivity() {
             fun onOff(on: Boolean, detail: Int) = getString(if (on) R.string.cf_on else R.string.cf_off_switch) +
                 " \u00B7 " + getString(detail)
             val rows = ArrayList<BoundSettingsRow<Row>>()
-            rows += BoundSettingsRow(Row.MODE, getString(R.string.cf_mode), getString(modeLabel(mode)))
+            rows += BoundSettingsRow(Row.MODE, getString(R.string.cf_mode),
+                if (mode == ChatFilter.WHITELIST) getString(R.string.cf_mode_whitelist_sub) else getString(modeLabel(mode)))
             rows += BoundSettingsRow(Row.WHITELIST, getString(R.string.cf_whitelist), chats(prefs.chatWhitelist.size))
             rows += BoundSettingsRow(Row.BLACKLIST, getString(R.string.cf_blacklist), chats(prefs.chatBlacklist.size))
             if (mode == ChatFilter.WHITELIST) {
@@ -44,7 +45,8 @@ class ChatFilterActivity : SimpleListActivity() {
                 rows += BoundSettingsRow(Row.CONTACTS, getString(R.string.cf_contacts),
                     onOff(prefs.chatFilterContacts, R.string.cf_contacts_sub))
             }
-            rows += BoundSettingsRow(Row.FILTERED, getString(R.string.cf_filtered), chats(left))
+            // Off the whitelist means out of sight altogether, so there is no word of those chats here.
+            if (mode == ChatFilter.BLACKLIST) rows += BoundSettingsRow(Row.FILTERED, getString(R.string.cf_filtered), chats(left))
             submitKeepingFocus(rows)
         }
     }
@@ -99,7 +101,7 @@ class ChatFilterActivity : SimpleListActivity() {
         lifecycleScope.launch { repo.setChatFilterMode(mode); load() }
     }
 
-    /** An empty whitelist would silence every chat at once, so that is asked first. */
+    /** An empty whitelist would take every chat away at once, so that is asked first. */
     private fun startWhitelist() {
         DsmsAlertBuilder(this)
             .setTitle(R.string.cf_start_title)
@@ -132,7 +134,8 @@ class ChatFilterListActivity : SimpleListActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding.list.adapter = adapter
-        binding.btnAction.visibility = View.VISIBLE
+        // With the whitelist on, a pick list of the other chats would show what must not show.
+        binding.btnAction.visibility = if (whitelist && prefs.chatFilterMode == ChatFilter.WHITELIST) View.GONE else View.VISIBLE
         binding.btnAction.setText(R.string.cf_add_chats)
         binding.btnAction.setOnClickListener { addFromChats() }
         binding.btnAction2.visibility = View.VISIBLE
@@ -144,6 +147,7 @@ class ChatFilterListActivity : SimpleListActivity() {
 
     private suspend fun allChats(): List<ConversationEntity> =
         repo.db.conversations().all().filterNot { NotesChat.isNotes(it) || it.hidden }
+            .let { all -> val out = repo.db.conversations().walledOffIds().toHashSet(); all.filterNot { it.id in out } }
 
     override fun load() {
         lifecycleScope.launch {
@@ -194,7 +198,7 @@ class ChatFilterListActivity : SimpleListActivity() {
     }
 }
 
-/** Everything the lists left out, whole and readable. */
+/** Everything the blacklist left out, whole and readable. The whitelist shows nothing here. */
 class FilteredChatsActivity : SimpleListActivity() {
 
     private val adapter = RowAdapter<ConversationEntity>(::rowOptions)
@@ -207,6 +211,7 @@ class FilteredChatsActivity : SimpleListActivity() {
     }
 
     override fun load() {
+        if (prefs.chatFilterMode != ChatFilter.BLACKLIST) { finish(); return }
         lifecycleScope.launch {
             val items = repo.db.conversations().filteredList()
             adapter.submit(items.map {
@@ -218,14 +223,12 @@ class FilteredChatsActivity : SimpleListActivity() {
     }
 
     private fun rowOptions(c: ConversationEntity) {
-        val white = Prefs.get(this).chatFilterMode == ChatFilter.WHITELIST
         DsmsAlertBuilder(this)
             .setTitle(c.displayTitle())
-            .setItems(arrayOf(getString(R.string.open),
-                getString(if (white) R.string.cf_add_white else R.string.cf_remove_black))) { _, w ->
+            .setItems(arrayOf(getString(R.string.open), getString(R.string.cf_remove_black))) { _, w ->
                 if (w == 0) startActivity(Intent(this, ThreadActivity::class.java)
                     .putExtra(ThreadActivity.EXTRA_CONVO_ID, c.id))
-                else lifecycleScope.launch { repo.changeChatList(white, listOf(c.addresses), add = white); load() }
+                else lifecycleScope.launch { repo.changeChatList(false, listOf(c.addresses), add = false); load() }
             }
             .show()
     }

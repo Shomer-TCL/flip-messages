@@ -283,7 +283,8 @@ def dpad_to(text, press=True):
 
 
 def filter_screen(name="ChatFilterActivity"):
-    start("-n", PACKAGE + "/com.shomer.messages.ui.settings." + name)
+    # A task of its own each time: Android would else only bring an older one of these to the front.
+    start("-f", "0x18000000", "-n", PACKAGE + "/com.shomer.messages.ui.settings." + name)
     wait_for(name, lambda: name in resumed_activity())
     time.sleep(1)
 
@@ -327,6 +328,46 @@ def list_texts():
     return " | ".join(n.get("text") for n in screen_nodes() if n.get("text"))
 
 
+ADD_ROW = "Add number"
+NO_RESULTS = "No results"
+
+
+def on_screen():
+    return " | ".join(n.get("text") for n in screen_nodes() if n.get("text") and n.get("package") == PACKAGE)
+
+
+def assert_nothing_unlisted(shown):
+    for word in ("0122", "Unlisted", "0144", "stranger", "Big sale"):
+        assert word not in shown, f"{word!r} shows although it is not on the whitelist: {shown}"
+
+
+def add_number(number, *pictures):
+    """Types a number into the whitelist, as one would on the keypad."""
+    dpad_to("Add a number or contact")
+    shell("input", "text", number)
+    time.sleep(1)
+    if pictures:
+        shot(pictures[0])
+    dpad_to(ADD_ROW)
+    if pictures:
+        shot(pictures[1])
+    dpad_to("Save")
+    time.sleep(2)
+    assert number[-4:] in on_screen(), "not on the list: " + on_screen()
+
+
+def search(term, picture, wants=None):
+    start("-f", "0x18000000", "-n", PACKAGE + "/com.shomer.messages.ui.SearchActivity", "--es", "query", f"'{term}'")
+    wait_for("the search", lambda: "SearchActivity" in resumed_activity())
+    if wants:
+        wait_for(wants + " in the search", lambda: wants in on_screen())
+    else:
+        wait_for("an empty search", lambda: NO_RESULTS in on_screen())
+    shot(picture)
+    if term in ("Listed", "hello"):
+        assert_nothing_unlisted(on_screen())
+
+
 def whitelist_and_blacklist():
     subprocess.check_output(("adb", "root"), timeout=30)  # the settings screens are private to the app
     subprocess.check_output(("adb", "wait-for-device"), timeout=60)
@@ -343,12 +384,8 @@ def whitelist_and_blacklist():
     dpad_to("Whitelist", press=False)
     filter_screen("ChatFilterListActivity")
     shot("filter-5-list-empty")
-    dpad_to("Add from my chats")
-    shot("filter-6-pick-chats")
-    dpad_to("0111")
-    shot("filter-7-picked")
-    dpad_to("Add")
-    time.sleep(2)
+    assert "Add from my chats" not in on_screen(), "the pick list of all chats is offered while the whitelist is on"
+    add_number("2025550111", "filter-6-type-number", "filter-7-number-chosen")
     shot("filter-8-list")
     key("HOME")
     receive("2025550111", "Listed one says hello", heard=True)
@@ -366,24 +403,65 @@ def whitelist_and_blacklist():
     shot("filter-8b-count-card")
     shell("cmd", "statusbar", "collapse")
     print("PASS: the count card counts the listed chat and the code, not the filtered text", flush=True)
+    receive("72645", "Big sale at our store today", heard=False)
     shown = list_texts()
     shot("filter-9-main")
     assert "Listed one" in shown and "481920" in shown, shown
-    assert "Unlisted one" not in shown and "stranger" not in shown, shown
-    filter_screen("FilteredChatsActivity")
-    shot("filter-10-filtered")
-    held = " | ".join(n.get("text") for n in screen_nodes() if n.get("text"))
-    assert "Unlisted one" in held or "stranger" in held, held
-    dpad_to("stranger")
-    dpad_to("Add to whitelist")
+    assert_nothing_unlisted(shown)
+
+    search("Listed", "filter-10-search-listed", wants="Listed one says hello")
+    search("hello", "filter-10b-search-hello", wants="Listed one says hello")
+    search("0122", "filter-10c-search-number")
+    search("stranger", "filter-10d-search-text")
+    search("Big sale", "filter-10e-search-code-sender")
+    print("PASS: search finds the listed chat and nothing of the unlisted ones", flush=True)
+
+    filter_screen()
+    shot("filter-10f-settings")
+    shown = on_screen()
+    for _ in range(8):
+        key("DPAD_DOWN")
+    shown += on_screen()
+    assert "Allow verification codes" in shown and "Filtered chats" not in shown, shown
+    assert_nothing_unlisted(shown)
+    start("-f", "0x18000000", "-n", PACKAGE + "/com.shomer.messages.ui.settings.FilteredChatsActivity")
+    time.sleep(3)
+    assert "FilteredChatsActivity" not in resumed_activity(), "Filtered chats opened while the whitelist is on"
+    print("PASS: the settings do not name the unlisted chats and Filtered chats does not open", flush=True)
+
+    launcher()
     time.sleep(2)
+    dpad_to("481920")
+    wait_for("the chat with the code", lambda: ".ui.ThreadActivity" in resumed_activity() and "481920" in on_screen())
+    shot("filter-10g-code-chat")
+    assert_nothing_unlisted(on_screen())
+    key("BACK")
+    print("PASS: the chat of the code's sender shows the code and not its other text", flush=True)
+
+    filter_screen("ChatFilterListActivity")
+    add_number("72645")
+    add_number("2025550144")
     shown = list_texts()
-    assert "stranger" in shown, shown
+    shot("filter-10h-after-adding")
+    assert "stranger" in shown and "Big sale" in shown, "the added chats did not come back: " + shown
+    assert "0122" not in shown, shown
+    dpad_to("Big sale")
+    wait_for("the whole chat of the added sender", lambda: "Big sale" in on_screen() and "481920" in on_screen())
+    shot("filter-10i-whole-chat")
+    key("BACK")
+    print("PASS: after adding the numbers both chats show again, with every text that came in meanwhile", flush=True)
+    filter_screen("ChatFilterListActivity")
+    dpad_to("72645")
+    dpad_to("Remove from whitelist")
+    time.sleep(2)
     filter_screen()
     dpad_to("Allow verification codes")
     time.sleep(1)
     key("HOME")
     receive("72645", "Your verification code is 775533", heard=False)
+    shown = list_texts()
+    shot("filter-10j-codes-off")
+    assert "72645" not in shown and "775533" not in shown and "481920" not in shown, "codes are off but show: " + shown
     filter_screen()
     dpad_to("Which chats to show")
     dpad_to("All but the blacklist")
@@ -403,11 +481,38 @@ def whitelist_and_blacklist():
     key("HOME")
     receive("2025550122", "Now blacklisted", heard=False)
     receive("2025550133", "Not on the blacklist", heard=True)
+    shown = list_texts()
+    assert "0122" not in shown, "a blacklisted chat is in the main list: " + shown
+    filter_screen("FilteredChatsActivity")
+    shot("filter-13-filtered-chats")
+    assert "Now blacklisted" in on_screen(), on_screen()
     launcher()
     time.sleep(2)
     blocked = shell("content", "query", "--uri", "content://com.android.blockednumber/blocked")
     assert "No result" in blocked, "the phone's own block list was touched: " + blocked
     print("PASS: whitelist, codes, filtered chats and blacklist mode, by arrows and OK; the phone's block list is untouched")
+    writing_to_an_unlisted_number()
+
+
+def writing_to_an_unlisted_number():
+    filter_screen()
+    dpad_to("Which chats to show")
+    dpad_to("Only the whitelist")
+    time.sleep(2)
+    start("-f", "0x18000000", "-a", "android.intent.action.SENDTO", "-d", "smsto:2025550155?body=Writing-first", "-p", PACKAGE)
+    wait_for("the composer", lambda: "Writing-first" in on_screen())
+    key("SOFT_RIGHT")
+    wait_for("the question about the whitelist", lambda: "not on your whitelist" in on_screen())
+    shot("filter-14-writing-question")
+    dpad_to("Not now")
+    shown = list_texts()
+    assert "0155" not in shown and "Writing-first" not in shown, shown
+    filter_screen("ChatFilterListActivity")
+    add_number("2025550155")
+    shown = list_texts()
+    shot("filter-15-written-chat-added")
+    assert "Writing-first" in shown, shown
+    print("PASS: writing to an unlisted number asks once, stays out of the list, and shows when the number is added")
 
 
 if __name__ == "__main__":

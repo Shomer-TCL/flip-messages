@@ -103,12 +103,13 @@
     <string name="cf_mode">Which chats to show</string>
     <string name="cf_mode_off">All chats (off)</string>
     <string name="cf_mode_whitelist">Only the whitelist</string>
+    <string name="cf_mode_whitelist_sub">Only the whitelist. Other chats are saved but do not show</string>
     <string name="cf_mode_blacklist">All but the blacklist</string>
     <string name="cf_whitelist">Whitelist</string>
     <string name="cf_blacklist">Blacklist</string>
     <string name="cf_filtered">Filtered chats</string>
     <string name="cf_codes">Allow verification codes</string>
-    <string name="cf_codes_sub">login codes from any number still ring</string>
+    <string name="cf_codes_sub">login codes from any number still show and ring</string>
     <string name="cf_contacts">Allow all my contacts</string>
     <string name="cf_contacts_sub">saved contacts count as on the whitelist</string>
     <string name="cf_on">On</string>
@@ -128,6 +129,7 @@
     <string name="cf_add_black">Add to blacklist</string>
     <string name="cf_remove_black">Remove from blacklist</string>
     <string name="cf_leave_confirm">This chat moves to Filtered chats (Settings, Whitelist and blacklist) and new messages come in without a sound. Nothing is deleted, and calls still ring.</string>
-    <string name="cf_unlisted_ask">This chat is not on your whitelist. Answers will go to Filtered chats without a sound.</string>
+    <string name="cf_leave_white_confirm">This chat will no longer show anywhere in Messages, and new messages from it will not show or ring. Nothing is deleted: add the number again, or turn the whitelist off, and it all comes back. Calls still ring.</string>
+    <string name="cf_unlisted_ask">This chat is not on your whitelist. It and its answers will not show in Messages unless you add it.</string>
     <string name="cf_not_now">Not now</string>
 </resources>

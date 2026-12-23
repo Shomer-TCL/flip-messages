@@ -106,7 +106,11 @@ class SimMessagesActivity : BaseActivity() {
                 when (val result = withContext(Dispatchers.IO) { reader.read(chosen) }) {
                     is SimReadResult.Failure -> status.text = failure(result.code)
                     is SimReadResult.Records -> {
-                        rows = result.rows
+                        // a text from a number off the whitelist does not show here either
+                        rows = withContext(Dispatchers.IO) {
+                            val repo = com.shomer.messages.data.Repo.get(this@SimMessagesActivity)
+                            result.rows.filter { repo.showsTextFrom(it.address, it.body) }
+                        }
                         status.text = if (rows.isEmpty()) "No messages stored on SIM ${chosen.slot + 1}."
                             else "${rows.size} messages on SIM ${chosen.slot + 1}" +
                                 if (rows.any { !deletable(it) }) " • some records read-only" else ""

@@ -120,7 +120,7 @@ object ConvoMenus {
             // Leaving the main list deserves one question; coming back does not.
             if (white == on) DsmsAlertBuilder(activity)
                 .setTitle(label)
-                .setMessage(R.string.cf_leave_confirm)
+                .setMessage(if (white) R.string.cf_leave_white_confirm else R.string.cf_leave_confirm)
                 .setPositiveButton(if (white) R.string.remove else R.string.add) { _, _ -> apply() }
                 .setNegativeButton(android.R.string.cancel, null)
                 .show()
@@ -128,7 +128,7 @@ object ConvoMenus {
         }
     }
 
-    /** Writing to a chat that is not on the whitelist: its answers would come in unseen. Asked once per chat. */
+    /** Writing to a chat that is not on the whitelist: neither it nor its answers would show. Asked once per chat. */
     suspend fun askAboutUnlisted(activity: BaseActivity, repo: Repo, convoId: Long) {
         val prefs = com.shomer.messages.util.Prefs.get(activity)
         if (prefs.chatFilterMode != com.shomer.messages.util.ChatFilter.WHITELIST) return
