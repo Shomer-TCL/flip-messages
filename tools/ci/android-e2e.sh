@@ -23,6 +23,9 @@ diagnostics() {
   if [[ $status != 0 ]]; then
     tail -n 100 "$RUNNER_TEMP/emulator.log" >&2 || true
     timeout 10s adb logcat -d -t 200 AndroidRuntime:E '*:S' >&2 || true
+    echo "system process at the end: $(timeout 10s adb shell pidof system_server || true)" >&2
+    timeout 10s adb logcat -d -b crash -t 80 >&2 || true
+    timeout 10s adb logcat -d Watchdog:W Zygote:E DEBUG:F libc:F '*:S' 2>/dev/null | tail -n 60 >&2 || true
   fi
   kill "$emulator_pid" 2>/dev/null || true
   exit "$status"
@@ -36,6 +39,18 @@ for ((try=0; try<120; try++)); do
   fi
   sleep 2
 done
+[[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]
+# Android's own system process can still die and start over right after its first boot.
+# Go on only when the same one has been running for 30 seconds.
+system_pid() { adb shell pidof system_server | tr -d '\r' || true; }
+steady=0; was=''
+for ((try=0; try<60 && steady<6; try++)); do
+  now=$(system_pid)
+  if [[ -n $now && $now == "$was" ]]; then steady=$((steady+1)); else steady=0; echo "system process: ${now:-none}"; fi
+  was=$now
+  sleep 5
+done
+(( steady == 6 ))
 [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]
 [[ $(adb shell getprop ro.build.version.sdk | tr -d '\r') == 30 ]]
 adb shell input keyevent KEYCODE_WAKEUP
