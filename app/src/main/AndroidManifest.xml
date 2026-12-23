@@ -133,6 +133,14 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.APP_MESSAGING" />
             </intent-filter>
+            <!-- The Flip's Messages key: the stock framework sends its own key code (MESSENGER) to the removed
+                 com.android.mms only. Mapped to ENVELOPE in the ROM's keylayout, Android opens the APP_EMAIL app,
+                 from anywhere: that is this screen. -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.APP_EMAIL" />
+            </intent-filter>
         </activity>
 
         <activity
