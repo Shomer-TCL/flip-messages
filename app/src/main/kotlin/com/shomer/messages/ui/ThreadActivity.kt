@@ -1560,7 +1560,11 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             binding.msgList.removeCallbacks(markReadSoon)
             (binding.msgList.focusedChild?.let(binding.msgList::getChildViewHolder) as? MessageAdapter.VH)?.cancelPress?.invoke()
             holdToRecord.cancel()
-        } else scheduleMarkRead()
+        } else {
+            scheduleMarkRead()
+            // The text just written can be stored before this screen is in front; ask then.
+            lifecycleScope.launch { ConvoMenus.askAboutUnlisted(this@ThreadActivity, repo, convoId) }
+        }
     }
 
     override fun onDestroy() {

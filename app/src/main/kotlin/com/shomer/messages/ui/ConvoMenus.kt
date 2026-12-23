@@ -133,8 +133,10 @@ object ConvoMenus {
         val prefs = com.shomer.messages.util.Prefs.get(activity)
         if (prefs.chatFilterMode != com.shomer.messages.util.ChatFilter.WHITELIST) return
         val c = repo.db.conversations().byId(convoId)?.takeIf { it.filtered } ?: return
+        if (repo.db.messages().newest(c.id)?.isMine != true) return
+        // Read after the storage answered: two callers must not both ask.
         val asked = prefs.chatFilterAsked
-        if (c.id.toString() in asked || repo.db.messages().newest(c.id)?.isMine != true) return
+        if (c.id.toString() in asked) return
         if (activity.isFinishing || !activity.hasWindowFocus()) return
         prefs.chatFilterAsked = asked + c.id.toString()
         DsmsAlertBuilder(activity)

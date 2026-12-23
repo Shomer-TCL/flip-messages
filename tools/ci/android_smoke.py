@@ -171,6 +171,7 @@ def wait_for(what, condition, seconds=30):
         if found:
             return found
         time.sleep(0.4)
+    shot("failed")
     raise AssertionError(f"Timed out waiting for {what}; in front: {resumed_activity()}; shown: " + repr(
         [n.get("text") for n in screen_nodes() if n.get("text")][:20]))
 
@@ -554,7 +555,9 @@ def writing_to_an_unlisted_number():
     time.sleep(2)
     start("-f", "0x18000000", "-a", "android.intent.action.SENDTO", "-d", "smsto:2025550155?body=Writing-first", "-p", PACKAGE)
     wait_for("the composer", lambda: "Writing-first" in on_screen())
-    key("SOFT_RIGHT")
+    # This emulator counts as a touch phone without soft keys, so Messages shows a Send button
+    # instead of its soft-key bar; on the Flip 2 the right soft key sends.
+    tap(wait_for("the Send button", lambda: [n for n in screen_nodes() if n.get("text") == "Send"])[0])
     wait_for("the question about the whitelist", lambda: "not on your whitelist" in on_screen())
     shot("filter-14-writing-question")
     key("BACK")  # the same as Not now
