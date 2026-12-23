@@ -20,7 +20,6 @@ class ChatFilterActivity : SimpleListActivity() {
     private enum class Row { MODE, WHITELIST, BLACKLIST, CODES, CONTACTS, FILTERED }
 
     private val adapter = RowAdapter<Row>(::open)
-    private val prefs by lazy { Prefs.get(this) }
 
     override fun titleRes(): Int = R.string.cf_title
 
