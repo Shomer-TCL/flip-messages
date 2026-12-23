@@ -438,7 +438,9 @@ def whitelist_and_blacklist():
     shown += on_screen()
     assert "Allow verification codes" in shown and "Filtered chats" not in shown, shown
     assert_nothing_unlisted(shown)
-    start("-f", "0x18000000", "-n", PACKAGE + "/com.shomer.messages.ui.settings.FilteredChatsActivity")
+    # No -W: this screen closes itself before it draws, and -W would wait for a drawing that never comes.
+    output = shell("am", "start", "-f", "0x18000000", "-n", PACKAGE + "/com.shomer.messages.ui.settings.FilteredChatsActivity")
+    assert "Starting:" in output and "Error" not in output, output
     time.sleep(3)
     assert "FilteredChatsActivity" not in resumed_activity(), "Filtered chats opened while the whitelist is on"
     print("PASS: the settings do not name the unlisted chats and Filtered chats does not open", flush=True)
