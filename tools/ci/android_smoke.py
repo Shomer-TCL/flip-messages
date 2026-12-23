@@ -265,7 +265,9 @@ def highlighted():
 def dpad_to(text, press=True):
     """Only arrows and OK, as on the phone."""
     seen = []
-    for direction in ["DPAD_DOWN"] * 25 + ["DPAD_UP"] * 25:
+    directions = ["DPAD_DOWN"] * 25 + ["DPAD_UP"] * 25
+    while directions:
+        direction = directions.pop(0)
         try:
             now = highlighted()
         except (ET.ParseError, subprocess.SubprocessError):
@@ -277,7 +279,14 @@ def dpad_to(text, press=True):
                 time.sleep(1)
             return now
         # In a dialog Down lands on the first button; the others are beside it.
-        key("DPAD_RIGHT" if now == "Cancel" else direction)
+        # Still on Cancel after Right: it is the only button, so go back up through the choices.
+        if now == "Cancel" and direction == "DPAD_DOWN":
+            if seen.count("Cancel") > 1:
+                directions = ["DPAD_UP"] * 25
+                direction = "DPAD_UP"
+            else:
+                direction = "DPAD_RIGHT"
+        key(direction)
         time.sleep(0.3)
     shot("failed")
     raise AssertionError(f"the arrows never reached {text!r}; they reached {sorted(set(seen))}")
