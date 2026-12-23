@@ -101,7 +101,7 @@
     <string name="retry_on_service_armed">Will retry when service is back</string>
     <string name="detail_sent_at">Sent (sender\u2019s time)</string>
     <string name="pref_save_to_sd">Save to SD card</string>
-    <string name="pref_save_to_sd_summary">Saved files go to FlipMessages on the SD card. With no card, to phone storage</string>
+    <string name="pref_save_to_sd_summary">Saved files go to the Messages folder on the SD card. With no card, to phone storage</string>
     <string name="pref_save_to_sd_none">No SD card detected</string>
     <string name="saved_to_sd">SD card (%1$s)</string>
     <string name="pref_send_on_left">Send on the left</string>
@@ -200,7 +200,7 @@
     <string name="save">Save</string>
     <string name="play">Play</string>
     <string name="media_counter">%1$d / %2$d</string>
-    <string name="saved_to_downloads">Saved to Downloads/FlipMessages</string>
+    <string name="saved_to_downloads">Saved to Downloads/Messages</string>
     <!-- picture viewer -->
     <string name="viewer_all">All</string>
     <string name="viewer_all_title">Choose a picture</string>
@@ -330,7 +330,7 @@
     <string name="restore_done">Restore complete</string>
     <string name="restore_failed">Restore failed — is that a Messages backup zip?</string>
 
-    <string name="no_backups_found">No Messages backups found in the FlipMessages folders</string>
+    <string name="no_backups_found">No Messages backups found in the Messages or FlipMessages folders</string>
     <string name="group_mode_line">Group mode: %1$s — press to change</string>
     <string name="mode_broadcast_short">Broadcast</string>
     <string name="mode_group_mms_short">Group MMS</string>
@@ -517,7 +517,7 @@
 
     <!-- v0.9.15 additions -->
     <string name="pref_save_log">Save diagnostic log</string>
-    <string name="pref_save_log_summary">Saves a small log to FlipMessages/Logs, to send with a problem report</string>
+    <string name="pref_save_log_summary">Saves a small log to Messages/Logs, to send with a problem report</string>
     <string name="log_saved">Log saved to %1$s</string>
     <string name="log_empty">Nothing logged yet</string>
 
@@ -646,7 +646,7 @@
     <string name="sent_color_set">Sent message color set</string>
     <string name="background_set">Background set</string>
     <string name="pref_export_contacts">Export contacts</string>
-    <string name="pref_export_contacts_summary">Save all contacts to one .vcf in FlipMessages/Contacts</string>
+    <string name="pref_export_contacts_summary">Save all contacts to one .vcf in Messages/Contacts</string>
     <string name="export_contacts_empty">No contacts to export</string>
     <string name="export_contacts_done">Contacts saved to %1$s</string>
     <string name="export_contacts_failed">Could not save the export</string>
@@ -659,7 +659,7 @@
     <string name="attach_menu_contact">Contact</string>
     <string name="attach_menu_audio">Audio</string>
     <string name="attach_menu_file">File</string>
-    <string name="export_contacts_confirm">Save all contacts into one .vcf file in FlipMessages/Contacts?</string>
+    <string name="export_contacts_confirm">Save all contacts into one .vcf file in Messages/Contacts?</string>
     <string name="export_go">Export</string>
 
     <!-- v0.9.43 additions -->
@@ -770,7 +770,7 @@
 
     <!-- settings save / restore, backup choice, file finding -->
     <string name="pref_save_settings">Save settings</string>
-    <string name="pref_save_settings_summary">To the FlipMessages folder</string>
+    <string name="pref_save_settings_summary">To the Messages folder</string>
     <string name="pref_restore_settings">Restore settings</string>
     <string name="settings_saved">Settings saved.</string>
     <string name="settings_saved_to">Settings saved to %1$s</string>

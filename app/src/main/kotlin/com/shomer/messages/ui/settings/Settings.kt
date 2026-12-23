@@ -487,7 +487,7 @@ class SettingsActivity : BaseActivity() {
                 viewLifecycleOwner.lifecycleScope.launch {
                     val f = com.shomer.messages.util.DiagLog.file(ctx)
                     val loc = if (!f.exists()) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.shomer.messages.ui.Saver
-                        .save(ctx, f, "novalox-log.txt", "text/plain",
+                        .save(ctx, f, "messages-log.txt", "text/plain",
                             com.shomer.messages.ui.Saver.Kind.LOGS) }
                     com.shomer.messages.ui.DsmsToast.makeText(ctx,
                         if (loc != null) ctx.getString(R.string.log_saved, loc)

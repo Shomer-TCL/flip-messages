@@ -41,7 +41,13 @@ import java.io.IOException
  */
 object Saver {
 
-    const val ROOT = "FlipMessages"
+    /** The folder new saves go to (shown in the Files app as "Messages"). */
+    const val ROOT = "Messages"
+
+    /** Folders earlier versions saved into. Never written any more; restore
+     *  and the backup lists still look in them, so nothing saved is lost.
+     *  Their files are left where they are (not moved). */
+    val OLD_ROOTS = listOf("FlipMessages")
 
     enum class Kind(val folder: String) {
         PICTURES("Pictures"), VIDEOS("Videos"), VOICE("Voice notes"), AUDIO("Audio"),
@@ -170,12 +176,17 @@ object Saver {
         val base = Environment.getExternalStorageDirectory()
         @Suppress("DEPRECATION")
         val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        out.add(File(base, "$ROOT/$sub") to "$ROOT/$sub")
-        out.add(File(dl, "$ROOT/$sub") to "${Environment.DIRECTORY_DOWNLOADS}/$ROOT/$sub")
-        sdRoot(app)?.let { out.add(File(it, "$ROOT/$sub") to sdLabelOf(app, "$ROOT/$sub")) }
-        sdAppDir(app)?.let { out.add(File(it, "$ROOT/$sub") to sdLabelOf(app, "$ROOT/$sub")) }
-        // older versions wrote straight into Download/D-SMS
-        out.add(File(dl, ROOT) to "${Environment.DIRECTORY_DOWNLOADS}/$ROOT")
+        val sdTop = sdRoot(app)
+        val sdApp = sdAppDir(app)
+        // the current folder first, then the folders older versions used
+        for (root in listOf(ROOT) + OLD_ROOTS) {
+            out.add(File(base, "$root/$sub") to "$root/$sub")
+            out.add(File(dl, "$root/$sub") to "${Environment.DIRECTORY_DOWNLOADS}/$root/$sub")
+            sdTop?.let { out.add(File(it, "$root/$sub") to sdLabelOf(app, "$root/$sub")) }
+            sdApp?.let { out.add(File(it, "$root/$sub") to sdLabelOf(app, "$root/$sub")) }
+        }
+        // older versions wrote straight into Download/<folder>
+        for (root in OLD_ROOTS) out.add(File(dl, root) to "${Environment.DIRECTORY_DOWNLOADS}/$root")
         return out
     }
 

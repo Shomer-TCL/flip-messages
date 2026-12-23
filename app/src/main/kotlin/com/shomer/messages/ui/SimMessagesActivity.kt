@@ -43,7 +43,7 @@ class SimMessagesActivity : BaseActivity() {
         (::list.isInitialized && Dpad.stepList(list, event)) || super.dispatchKeyEvent(event)
 
     private fun failure(code: SimFailure) = when (code) {
-        SimFailure.ROLE -> "Set D-SMS as the default SMS app first."
+        SimFailure.ROLE -> "Set Messages as the default SMS app first."
         SimFailure.PHONE_PERMISSION -> "Phone permission missing. Check app permissions."
         SimFailure.SMS_PERMISSION -> "SMS permission missing. Check app permissions."
         SimFailure.NO_ACTIVE -> "No active SIM subscription reported. Check SIM settings."

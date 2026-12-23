@@ -1,4 +1,4 @@
-# Flip Messages daily-driver gate
+# Messages daily-driver gate
 
 The source review, host tests, and APK builds do not replace tests using the actual Flip 2, firmware, SIMs, and carrier. Run the following as a single acceptance pass on a spare device, with disposable test conversations and a verified backup. Do not use a daily-driver database or real recipients to exercise failure paths.
 

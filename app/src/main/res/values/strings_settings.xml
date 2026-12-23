@@ -95,5 +95,5 @@
     <string name="st_hint_appearance">Message text and time sizes are under Advanced display.</string>
     <string name="st_hint_keys">Soft keys act when you let go of the key.</string>
     <string name="st_hint_blocked">Open a list to add or remove entries.</string>
-    <string name="st_hint_storage">Saved pictures, voice notes and files go to the FlipMessages folder.</string>
+    <string name="st_hint_storage">Saved pictures, voice notes and files go to the Messages folder.</string>
 </resources>

@@ -25,7 +25,7 @@ object ElementActions {
 
     fun copy(context: Context, value: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("FlipMessages", value))
+        cm.setPrimaryClip(ClipData.newPlainText("Messages", value))
         com.shomer.messages.util.ClipboardGuard.markCopied(value)
         com.shomer.messages.ui.DsmsToast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
     }

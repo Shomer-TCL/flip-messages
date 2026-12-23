@@ -43,7 +43,7 @@ internal class AtomicPublicFile private constructor(private val stage: File, val
             if (!folder.isDirectory && !folder.mkdirs() && !folder.isDirectory) {
                 throw IOException("could not create export directory")
             }
-            val stage = File.createTempFile(".flipmessages-", ".pending", folder)
+            val stage = File.createTempFile(".messages-", ".pending", folder)
             return try {
                 AtomicPublicFile(stage, FileOutputStream(stage))
             } catch (e: Exception) {
