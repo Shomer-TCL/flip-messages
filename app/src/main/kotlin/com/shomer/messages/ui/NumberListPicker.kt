@@ -202,6 +202,8 @@ object NumberListPicker {
             .setPositiveButton(R.string.save) { _, _ -> onDone(chosen.toList()) }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+        // The keypad types into the field at once; without this the cursor starts on Save.
+        input.requestFocus()
 
         val loadScope = CoroutineScope(Dispatchers.Main)
         dialog.setOnDismissListener { loadScope.cancel() }
