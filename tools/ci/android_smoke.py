@@ -321,11 +321,25 @@ def receive(number, text, heard, clear=True):
     print("PASS:", "rang" if heard else "stayed silent", "-", repr(text), "from", number, flush=True)
 
 
-def list_texts():
+def open_list():
+    """The chat list, once it has been read from the storage."""
     launcher()
     wait_for("the chat list", lambda: ".ui.MainActivity" in resumed_activity())
-    time.sleep(2)
-    return " | ".join(n.get("text") for n in screen_nodes() if n.get("text"))
+    wait_for("the chats to be read", lambda: "Opening Messages storage" not in on_screen(), seconds=60)
+    time.sleep(3)
+
+
+def list_texts():
+    """Every text of the whole list: the small screen shows only a few rows at a time."""
+    open_list()
+    seen = [on_screen()]
+    for _ in range(5):
+        shell("input", "keyevent", "KEYCODE_DPAD_DOWN", "KEYCODE_DPAD_DOWN")
+        time.sleep(0.5)
+        seen.append(on_screen())
+    shell("input", "keyevent", *["KEYCODE_DPAD_UP"] * 14)
+    time.sleep(1)
+    return " | ".join(seen)
 
 
 ADD_ROW = "Add number"
@@ -429,8 +443,7 @@ def whitelist_and_blacklist():
     assert "FilteredChatsActivity" not in resumed_activity(), "Filtered chats opened while the whitelist is on"
     print("PASS: the settings do not name the unlisted chats and Filtered chats does not open", flush=True)
 
-    launcher()
-    time.sleep(2)
+    open_list()
     dpad_to("481920")
     wait_for("the chat with the code", lambda: ".ui.ThreadActivity" in resumed_activity() and "481920" in on_screen())
     shot("filter-10g-code-chat")
@@ -464,6 +477,15 @@ def whitelist_and_blacklist():
     assert "72645" not in shown and "775533" not in shown and "481920" not in shown, "codes are off but show: " + shown
     filter_screen()
     dpad_to("Which chats to show")
+    dpad_to("All chats (off)")
+    time.sleep(2)
+    shown = list_texts()
+    shot("filter-10k-whitelist-off")
+    for word in ("Unlisted one", "stranger", "775533", "Listed one"):
+        assert word in shown, f"{word!r} did not come back with the whitelist off: {shown}"
+    print("PASS: with the whitelist off every chat is back, with the texts that came in meanwhile", flush=True)
+    filter_screen()
+    dpad_to("Which chats to show")
     dpad_to("All but the blacklist")
     time.sleep(2)
     shot("filter-11-blacklist-on")
@@ -471,7 +493,7 @@ def whitelist_and_blacklist():
     assert "Unlisted one" in shown and "775533" in shown, "chats did not come back: " + shown
     key("HOME")
     receive("2025550122", "Nobody is blacklisted yet", heard=True)
-    start("-n", PACKAGE + "/com.shomer.messages.ui.settings.ChatFilterListActivity", "--ez", "whitelist", "false")
+    start("-f", "0x18000000", "-n", PACKAGE + "/com.shomer.messages.ui.settings.ChatFilterListActivity", "--ez", "whitelist", "false")
     time.sleep(2)
     dpad_to("Add from my chats")
     dpad_to("0122")
@@ -504,7 +526,8 @@ def writing_to_an_unlisted_number():
     key("SOFT_RIGHT")
     wait_for("the question about the whitelist", lambda: "not on your whitelist" in on_screen())
     shot("filter-14-writing-question")
-    dpad_to("Not now")
+    key("BACK")  # the same as Not now
+    time.sleep(1)
     shown = list_texts()
     assert "0155" not in shown and "Writing-first" not in shown, shown
     filter_screen("ChatFilterListActivity")
