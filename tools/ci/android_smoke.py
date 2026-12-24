@@ -388,27 +388,26 @@ def the_menu_in_a_chat():
           "can be undone", flush=True)
 
 
-CENTER_CODES = (("0161", 353), ("0160", 352), ("00e8", 232))  # what Android's key layouts call DPAD_CENTER
+def hold_center(picture):
+    """The OK key held for four seconds, repeats and all, then let go.
 
-
-def hold_center(seconds, picture=None):
-    """The OK key held down: a real key press of the emulator's own keyboard, down and up separately."""
-    devices, device = [], None
-    for line in shell("getevent", "-p").splitlines():
-        if "add device" in line:
-            device = line.split(":")[-1].strip()
-            devices.append([device, ""])
-        elif devices:
-            devices[-1][1] += " " + line.strip()
-    able = [(name, code) for name, keys in devices for hexed, code in CENTER_CODES if re.search(rf"\b{hexed}\b", keys)]
-    assert able, "no keyboard of this emulator has an OK key"
-    device, code = able[0]
-    shell(f"sendevent {device} 1 {code} 1; sendevent {device} 0 0 0")
-    time.sleep(seconds)
-    if picture:
-        shot(picture)
-    shell(f"sendevent {device} 1 {code} 0; sendevent {device} 0 0 0")
-    print("held OK by", device, code, flush=True)
+    No keyboard of this emulator has an OK key to hold, and 'input keyevent --longpress' lets go at once.
+    Android's own monkey plays a list of key events at their recorded times.
+    """
+    lines = ["type= raw events", "count= 1", "speed= 1.0", "start data >>"]
+    lines += [f"DispatchKey(1000,{1000 + after},0,23,{turn},0,0,0)" for turn, after in enumerate((0, 500, 1000, 2000, 3000))]
+    lines += ["DispatchKey(1000,5000,1,23,0,0,0,0)"]
+    local = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "hold.txt")
+    with open(local, "w", encoding="ascii") as out:
+        out.write("\n".join(lines) + "\n")
+    adb("push", local, "/data/local/tmp/hold.txt")
+    player = subprocess.Popen(("adb", "shell", "monkey", "-p", PACKAGE, "-v", "-v", "-f", "/data/local/tmp/hold.txt", "1"),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(3.5)
+    shot(picture)
+    said = player.communicate(timeout=30)[0]
+    print("held OK:", " / ".join(said.split("\n"))[-600:], flush=True)
+    assert player.returncode == 0, said
 
 
 def staged(name="attachmentRow"):
@@ -417,7 +416,7 @@ def staged(name="attachmentRow"):
 
 def a_voice_note_and_nothing_else(before, picture):
     assert not staged(), "something is attached already"
-    hold_center(2.5, picture)
+    hold_center(picture)
     wait_for("the voice note to be attached", staged, seconds=10)
     assert box() == before, f"holding OK changed the text from {before!r} to {box()!r}"
 
@@ -473,8 +472,13 @@ KEYBOARD = "com.shomer.keyboard/io.github.sspanak.tt9.ime.TraditionalT9"
 
 def ok_with_the_shomer_keyboard():
     """The ROM's own T9 keyboard: a short OK is the keyboard's, a held one is not."""
-    apk = os.environ["SHOMER_KEYBOARD_APK"]
-    adb("install", "-r", apk)
+    # As released if this image takes it, else the copy without the ARM voice code.
+    for apk in (os.environ["SHOMER_KEYBOARD_RELEASED"], os.environ["SHOMER_KEYBOARD_APK"]):
+        done = subprocess.run(("adb", "install", "-r", apk), text=True, capture_output=True, timeout=90)
+        print("installing", os.path.basename(apk), ":", (done.stdout + done.stderr).strip()[-300:], flush=True)
+        if done.returncode == 0:
+            break
+    assert done.returncode == 0, "the keyboard could not be installed"
     try:
         shell("ime", "enable", KEYBOARD)
         shell("ime", "set", KEYBOARD)
