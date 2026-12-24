@@ -110,21 +110,27 @@ def last_parts():
     asked("Type it again")
     type_password(PASSWORD)
     note("Which chats to show")
-    save_settings_file()
-    filter_screen()
-    dpad_to("Which chats to show")
-    dpad_to("Only the whitelist")
-    dpad_to("Start empty")
+    for mode in ("on", "off", "on"):  # off again before saving, so that the file says so
+        if mode == "off":
+            dpad_to("Which chats to show")
+            dpad_to("All chats (off)")
+            time.sleep(2)
+            save_settings_file()
+            filter_screen()
+            continue
+        dpad_to("Which chats to show")
+        dpad_to("Only the whitelist")
+        dpad_to("Start empty")
+        time.sleep(2)
     time.sleep(2)
     filter_screen("ChatFilterListActivity")
     add_number("2025550111")
-    writing_to_an_unlisted_number()
-    each_on_its_own()
+    each_on_its_own(a_settings_file, clearing_the_data)
 
 
-def each_on_its_own():
+def each_on_its_own(*parts):
     failed = []
-    for part in (the_chats_own_menu, a_settings_file, clearing_the_data):
+    for part in parts:
         try:
             part()
         except Exception as problem:  # go on, so that one round tells about all of them
@@ -154,7 +160,7 @@ def main():
     time.sleep(3)
     whitelist_password()
     whitelist_and_blacklist()
-    each_on_its_own()
+    each_on_its_own(the_chats_own_menu, a_settings_file, clearing_the_data)
 
 
 def resumed_activity():
@@ -913,18 +919,24 @@ def a_settings_file():
     listed = whitelisted()
     assert listed, "nothing on the whitelist to lose"
     # Without Android's file picker, as on a phone that has none, Messages lists its own saved files.
-    pickers = {"com.android.documentsui"}
+    # Music and Gallery offer themselves for any file too. The type is quoted for the phone's shell.
+    installed = re.findall(r"package:(\S+)", shell("pm", "list", "packages"))
+    pickers = {p for p in installed if re.search(r"documentsui|gallery|music|soundpicker", p)}
     for action in ("OPEN_DOCUMENT", "GET_CONTENT"):
-        pickers |= set(re.findall(r"^\s*([\w.]+)/", shell("cmd", "package", "query-activities", "--brief", "-a",
-            "android.intent.action." + action, "-c", "android.intent.category.OPENABLE", "-t", "*/*"), re.M))
+        pickers |= set(re.findall(r"([\w.]+)/[\w.$]+", shell(
+            f"cmd package query-activities --brief -a android.intent.action.{action} "
+            "-c android.intent.category.OPENABLE -t '*/*'"))) & set(installed)
     pickers.discard(PACKAGE)
     print("file pickers switched off for this:", sorted(pickers), flush=True)
     for picker in pickers:
         shell("pm", "disable-user", "--user", "0", picker)
+    saved = shell("cat /sdcard/Download/Messages/Settings/nova-settings-*.json")
+    assert re.search(r'chat_filter_mode"[^}]{0,60}"off"', saved), "the file does not say 'off': " + saved[:3000]
     app_settings("Backup & restore", "Restore settings", "nova-settings", "Restore")
     time.sleep(3)
     shot("password-13-settings-file-restored")
     print("after restoring the settings file:", on_screen(), flush=True)
+    assert "blacklist" in on_screen() and "left unchanged" in on_screen(), "the restore did not say what it left alone"
     assert '"chat_filter_mode">whitelist' in list_file(), "a settings file turned the whitelist off"
     assert whitelisted() == listed, f"a settings file changed the whitelist: {listed} -> {whitelisted()}"
     for picker in pickers:
@@ -946,7 +958,7 @@ def clearing_the_data():
     asked("New password")
     print("FACT: after clearing the data the password is gone and a new one is asked for", flush=True)
     print("FACT: texts in Android's own store before and after:", before, texts_in_android(), flush=True)
-    print("FACT: SMS app after clearing:", shell("cmd", "role", "get-role-holders", "android.app.role.SMS"), flush=True)
+    print("FACT: SMS app after clearing:", shell("settings", "get", "secure", "sms_default_application").strip(), flush=True)
     assert texts_in_android() == before, "texts were lost"
     become_the_sms_app()
     time.sleep(8)
