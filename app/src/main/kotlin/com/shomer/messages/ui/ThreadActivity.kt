@@ -98,11 +98,11 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private var submitting = false
     private var stagingJob: kotlinx.coroutines.Job? = null
     private var draftGeneration: Long? = null
+    private var clearText: ClearText? = null
     private val holdToRecord = HoldToRecord(
         this,
         fieldProvider = { binding.composeInput.takeIf { composeMode && !submitting && it.hasFocus() } },
         onDone = { path, mime, name -> addRecordedAttachment(path, mime, name) },
-        onTap = { if (sendHintActive()) send() },
         maxBytes = { VoiceRecordingBudget.available(this, pendingAttachments, binding.composeInput.text.toString()) }
     )
 
@@ -213,7 +213,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         binding.btnAttach.setOnClickListener {
             AttachOrPaste.open(this, binding.composeInput,
                 onAttach = { pickAttachment() },
-                onRecord = { recordAudioAttachment() })
+                onRecord = { recordAudioAttachment() },
+                clear = clearText?.entry().orEmpty())
         }
         binding.btnSend.setOnClickListener { send() }
         binding.attachmentRow.setOnClickListener { manageAttachments() }
@@ -240,6 +241,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             }
         })
 
+        clearText = ClearText(this, binding.composeInput) { !submitting }
         softkeys = Softkeys(this, binding.softkeyBar)
         applyTopBarSymbols()
         applyComposeButtonLayout()
@@ -254,14 +256,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     .showSoftInput(v, 0)
             }
         }
-        // On phones whose keyboard steals the right D-pad as Space (e.g. Kyocera
-        // E4810) the user can't reach the on-screen Send button, and if the
-        // softkey bar is off there's no softkey Send either. So when softkeys
-        // are off, D-pad center sends while the compose box has focus.
         // the T9 word strip belongs to the phone's keyboard. Show it
         // only while he is typing in the box; hide it the moment focus leaves.
         if (!prefs.touchMode) binding.composeInput.showSoftInputOnFocus = false
-        // OK reaches hold-to-record before the keyboard can type a new line
+        // hold-to-record sees OK first; a short OK goes on to the keyboard
         binding.composeInput.preImeKeyHandler = { e ->
             holdToRecord.claimPreIme(e) && (dispatchKeyEvent(e) || true)
         }
@@ -984,11 +982,6 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     /** Opened straight into this thread (notification, dialer)? Back should
      *  land on the conversation list, not exit the app. */
-    override fun onClipboardChanged() {
-        // the compose-mode left label depends on the clipboard state
-        if (composeMode) runOnUiThread { updateSoftkeys() }
-    }
-
     private fun goBack() {
         viewportNavigation++
         scroller?.cancelPendingFocus()
@@ -1411,7 +1404,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
     }
 
-    /** Compose mode: Attach | Send on the softkeys. Scroll mode: Options | Select | Compose. */
+    /** Compose mode: Menu | Send on the softkeys. Scroll mode: Menu | Open | Compose. */
     private fun updateSoftkeys() {
         if (selecting) { updateSelectionUi(); return }
         if (composeMode) {
@@ -1427,13 +1420,9 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     onMenu = { threadOptions() }
                 )
             } else {
-                val leftLabel = if (clipboardText().isNullOrBlank())
-                    getString(R.string.softkey_attach) else getString(R.string.softkey_options)
                 softkeys?.set(
-                    leftLabel, null, getString(R.string.softkey_send),
-                    onLeft = { AttachOrPaste.open(this, binding.composeInput,
-                        onAttach = { pickAttachment() },
-                        onRecord = { recordAudioAttachment() }) },
+                    getString(R.string.softkey_menu), null, getString(R.string.softkey_send),
+                    onLeft = { threadOptions() },
                     onCenter = null,
                     onRight = { send() },
                     onMenu = { threadOptions() }
@@ -1444,7 +1433,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             // is NOT the selection action (that's entered by long-press / hold), so
             // it reads "Open", not "Select" — only real selection mode shows that
             softkeys?.set(
-                getString(R.string.softkey_options), getString(R.string.softkey_open),
+                getString(R.string.softkey_menu), getString(R.string.softkey_open),
                 getString(R.string.softkey_compose),
                 onLeft = { threadOptions() },
                 onCenter = { binding.msgList.focusedChild?.performClick() },
@@ -1453,14 +1442,6 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             )
         }
     }
-
-    /** D-pad-center sends only when the softkey bar is off (otherwise a
-     *  softkey Send exists) and the compose box is focused. The on-screen
-     *  "Send" hint bar this used to drive is gone (user request) — the
-     *  BEHAVIOR stays as the escape hatch for keyboards that eat the right
-     *  D-pad as Space. */
-    private fun sendHintActive(): Boolean =
-        softkeys?.shouldShow() != true && binding.composeInput.hasFocus()
 
     private fun updateCharCounter() {
         binding.charCounter.visibility = View.GONE
@@ -3075,6 +3056,18 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             try { repo.db.messages().mediaCountForConvo(c.id) > 0 } catch (_: Exception) { true }
         }
         val items = ArrayList<Pair<String, () -> Unit>>()
+        // what is for the message being written comes first
+        items += getString(R.string.softkey_attach) to { pickAttachment() }
+        items += clearText?.entry().orEmpty()
+        items += getString(R.string.attach_menu_record) to { recordAudioAttachment() }
+        clipboardText()?.takeIf { it.isNotBlank() }?.let { clip ->
+            val glimpse = clip.trim().replace(Regex("\\s+"), " ")
+            items += getString(R.string.paste_glimpse,
+                if (glimpse.length > 40) glimpse.take(40).trimEnd() + "\u2026" else glimpse) to {
+                if (!composeMode) enterComposeMode()
+                AttachOrPaste.paste(binding.composeInput, clip)
+            }
+        }
         if (prefs.pendingThreadShare(c.id) != null) {
             items += getString(R.string.thread_share_pending) to { applySharedContent(c) }
         }

@@ -142,6 +142,8 @@ def each_on_its_own(*parts):
 
 
 def main():
+    if os.environ.get("ONLY_THE_KEYS") == "true":
+        return keys_round()
     if os.environ.get("ONLY_THE_LAST_PARTS") == "true":
         return last_parts()
     assert_installed()
@@ -158,6 +160,7 @@ def main():
     subprocess.check_output(("adb", "root"), timeout=30)  # the settings screens are private to the app
     subprocess.check_output(("adb", "wait-for-device"), timeout=60)
     time.sleep(3)
+    the_keys()
     whitelist_password()
     whitelist_and_blacklist()
     each_on_its_own(the_chats_own_menu, a_settings_file, clearing_the_data)
@@ -209,6 +212,348 @@ def green_key_stays_in_messages():
         assert PACKAGE + "/" in now and "dialer" not in now.lower(), "green key left Messages: " + now
     assert resumed_activity() == before, (before, resumed_activity())
     print("PASS: the green key in Messages opened no dialer and Messages stayed on the same screen")
+
+
+def keys_round():
+    """Only the soft keys and OK, for a quick round. Not enough for a release."""
+    assert_installed()
+    hide_soft_keyboard()
+    become_the_sms_app()
+    subprocess.check_output(("adb", "root"), timeout=30)
+    subprocess.check_output(("adb", "wait-for-device"), timeout=60)
+    time.sleep(3)
+    receive("2025550111", "Listed one says 0", heard=True)
+    the_keys()
+
+
+def the_keys():
+    """The soft keys, "Clear text", and OK in the text box: without a keyboard, then with the ROM's own."""
+    shell("pm", "grant", PACKAGE, "android.permission.RECORD_AUDIO")
+    soft_key_bar("always")  # Messages takes this emulator for a touch phone, which has no soft keys
+    try:
+        each_on_its_own(chat_list_soft_keys, the_menu_in_a_chat, short_and_long_ok, pasting_from_the_menu,
+                        a_new_message, ok_with_the_shomer_keyboard)
+    finally:
+        soft_key_bar(None)
+        hide_soft_keyboard()
+
+
+def soft_key_bar(mode):
+    """The setting "Soft key bar", written while Messages is stopped; None takes it out again."""
+    shell("am", "force-stop", PACKAGE)
+    time.sleep(1)
+    path = f"/data/data/{PACKAGE}/shared_prefs/{PACKAGE}_preferences.xml"
+    lines = [l for l in shell("cat", path).splitlines() if 'name="softkey_mode"' not in l]
+    if mode:
+        lines.insert(lines.index("</map>"), f'    <string name="softkey_mode">{mode}</string>')
+    local = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "prefs.xml")
+    with open(local, "w", encoding="utf-8") as out:
+        out.write("\n".join(lines) + "\n")
+    adb("push", local, "/data/local/tmp/prefs.xml")
+    shell(f"cat /data/local/tmp/prefs.xml > {path}")  # keeps the file's owner
+
+
+def labels():
+    nodes = screen_nodes()
+    return tuple(" ".join(n.get("text", "") for n in resource(nodes, name)) for name in ("softLeft", "softRight"))
+
+
+def pop_up():
+    """Every row of the pop-up in front, walked with the arrows (it is taller than the screen)."""
+    seen = []
+    for _ in range(30):
+        now = highlighted()
+        if now in seen:
+            break
+        seen.append(now)
+        key("DPAD_DOWN")
+        time.sleep(0.3)
+    return seen
+
+
+def box(name="composeInput"):
+    """The text box's own text; the grey hint of an empty one counts as nothing."""
+    found = resource(screen_nodes(), name)
+    if not found:
+        return None  # a pop-up is still in front
+    text = found[0].get("text", "")
+    return "" if text == "Message" else text
+
+
+def box_is(wanted, name="composeInput"):
+    try:
+        wait_for(f"{wanted!r} in the text box", lambda: box(name) == wanted, seconds=8)
+    except AssertionError:
+        raise AssertionError(f"the text box holds {box(name)!r}, not {wanted!r}")
+    time.sleep(1)
+    assert box(name) == wanted, f"the text box went on to {box(name)!r}"
+
+
+def chat_list_soft_keys():
+    open_list()
+    assert labels() == ("Options", "New msg"), labels()
+    shot("keys-01-chat-list")
+    key("SOFT_LEFT")
+    time.sleep(2)
+    rows = pop_up()
+    assert ".ui.MainActivity" in resumed_activity() and "Settings" in " ".join(rows), rows
+    shot("keys-02-chat-list-options")
+    key("BACK")
+    time.sleep(1)
+    key("SOFT_RIGHT")
+    wait_for("the new message screen", lambda: ".ui.ComposeActivity" in resumed_activity())
+    print("PASS: in the chat list the left soft key is Options and the right one is New msg", flush=True)
+
+
+def open_chat():
+    """The chat of 0111 with the cursor in an empty text box."""
+    open_list()
+    dpad_to("0111")
+    wait_for("the chat", lambda: ".ui.ThreadActivity" in resumed_activity())
+    time.sleep(2)
+    for _ in range(12):
+        if resource(screen_nodes(), "composeInput")[0].get("focused") == "true":
+            break
+        key("DPAD_DOWN")
+        time.sleep(0.4)
+    if box():
+        key("SOFT_LEFT")
+        time.sleep(1.5)
+        dpad_to("Clear text")
+    box_is("")
+
+
+def menu(entry, press=True):
+    key("SOFT_LEFT")
+    time.sleep(1.5)
+    return dpad_to(entry, press)
+
+
+def the_menu_in_a_chat():
+    open_chat()
+    assert labels() == ("Menu", "Send"), labels()
+    key("SOFT_LEFT")
+    time.sleep(1.5)
+    empty = pop_up()
+    key("BACK")
+    time.sleep(1)
+    print("the chat's menu, nothing typed:", empty, flush=True)
+    for wanted in ("Attach", "Record audio", "Pin", "Archive", "Remind", "Schedule", "unread", "Delete"):
+        assert any(wanted in row for row in empty), f"{wanted!r} is not in the menu: {empty}"
+    assert "Clear text" not in empty and "Undo clear" not in empty, empty
+    shell("input", "text", "first")
+    key("DPAD_CENTER")
+    shell("input", "text", "second")
+    box_is("first\nsecond")
+    shot("keys-03-chat-typed")
+    key("SOFT_LEFT")
+    time.sleep(1.5)
+    shot("keys-04-chat-menu")
+    typed = pop_up()
+    print("the chat's menu, with text:", typed, flush=True)
+    assert typed.count("Clear text") == 1 and set(empty) <= set(typed), (empty, typed)
+    dpad_to("Clear text")
+    shot("keys-05-cleared")
+    box_is("")
+    menu("Undo clear", press=False)
+    shot("keys-06-undo")
+    key("DPAD_CENTER")
+    box_is("first\nsecond")
+    menu("Clear text")
+    box_is("")
+    shell("input", "text", "x")
+    key("DEL")
+    box_is("")
+    key("SOFT_LEFT")
+    time.sleep(1.5)
+    after = pop_up()
+    assert "Undo clear" not in after and "Clear text" not in after, after
+    dpad_to("Attach")
+    time.sleep(1)
+    assert "Camera" in " ".join(pop_up()), "Attach did not open the list of things to attach: " + on_screen()
+    key("BACK")
+    time.sleep(1)
+    for _ in range(3):  # to the messages: the same key, the same name
+        if resource(screen_nodes(), "composeInput")[0].get("focused") != "true":
+            break
+        key("DPAD_UP")
+        time.sleep(0.6)
+    assert labels()[0] == "Menu", labels()
+    shot("keys-07-on-a-message")
+    key("SOFT_LEFT")
+    time.sleep(1.5)
+    assert set(pop_up()) == set(after), "the menu is another one while a message is highlighted"
+    key("BACK")
+    print("PASS: the left soft key in a chat is Menu, with Attach and all options; Clear text empties the box and "
+          "can be undone", flush=True)
+
+
+def hold_center(picture):
+    """The OK key held for four seconds, repeats and all, then let go.
+
+    No keyboard of this emulator has an OK key to hold, and 'input keyevent --longpress' lets go at once.
+    Android's own monkey plays a list of key events at their recorded times.
+    """
+    lines = ["type= raw events", "count= 1", "speed= 1.0", "start data >>"]
+    lines += [f"DispatchKey(1000,{1000 + after},0,23,{turn},0,0,0)" for turn, after in enumerate((0, 500, 1000, 2000, 3000))]
+    lines += ["DispatchKey(1000,5000,1,23,0,0,0,0)"]
+    local = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "hold.txt")
+    with open(local, "w", encoding="ascii") as out:
+        out.write("\n".join(lines) + "\n")
+    adb("push", local, "/data/local/tmp/hold.txt")
+    player = subprocess.Popen(("adb", "shell", "monkey", "-p", PACKAGE, "-v", "-v", "-f", "/data/local/tmp/hold.txt", "1"),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(3.5)
+    shot(picture)
+    said = player.communicate(timeout=30)[0]
+    print("held OK:", " / ".join(said.split("\n"))[-600:], flush=True)
+    assert player.returncode == 0, said
+
+
+def staged(name="attachmentRow"):
+    return bool(resource(screen_nodes(), name))
+
+
+def a_voice_note_and_nothing_else(before, picture):
+    assert not staged(), "something is attached already"
+    hold_center(picture)
+    wait_for("the voice note to be attached", staged, seconds=10)
+    assert box() == before, f"holding OK changed the text from {before!r} to {box()!r}"
+
+
+def short_and_long_ok():
+    open_chat()
+    key("DPAD_CENTER")
+    box_is("\n")
+    shell("input", "text", "one")
+    for _ in range(3):  # quick presses, each its own line
+        key("DPAD_CENTER")
+    shell("input", "text", "two")
+    box_is("\none\n\n\ntwo")
+    key("DPAD_LEFT")  # in the middle of the text
+    key("DPAD_CENTER")
+    box_is("\none\n\n\ntw\no")
+    assert not staged(), "a short OK attached something"
+    print("PASS: without a keyboard a short OK makes one new line where the cursor is", flush=True)
+    a_voice_note_and_nothing_else("\none\n\n\ntw\no", "keys-08-holding-ok")
+    shot("keys-09-voice-note")
+    print("PASS: holding OK attached a voice note and left the text alone", flush=True)
+    menu("Discard draft")
+    box_is("")
+    assert not staged(), "the voice note is still there"
+
+
+def pasting_from_the_menu():
+    """Copy a message, then paste it from the chat's menu into the middle of what is being written."""
+    open_chat()
+    message = resource(screen_nodes(), "body")[-1]
+    copied = message["text"]
+    left, top, right, bottom = (int(v) for v in message["bounds"].replace("][", ",").strip("[]").split(","))
+    x, y = str((left + right) // 2), str((top + bottom) // 2)
+    shell("input", "swipe", x, y, x, y, "1200")  # a long touch: the message's own menu
+    time.sleep(1.5)
+    dpad_to("Copy")
+    time.sleep(1)
+    open_chat()
+    shell("input", "text", "ab")
+    key("DPAD_LEFT")
+    menu("Paste: " + copied, press=False)
+    shot("keys-16-paste-row")
+    key("DPAD_CENTER")
+    box_is("a" + copied + "b")
+    shot("keys-17-pasted")
+    menu("Clear text")
+    box_is("")
+    print("PASS: Paste in the chat's menu shows the copied text and puts it where the cursor is", flush=True)
+
+
+def a_new_message():
+    key("HOME")
+    start("-f", "0x18000000", "-a", "android.intent.action.SENDTO", "-d", "smsto:2025550107?body=start", "-p", PACKAGE)
+    wait_for("the composer", lambda: "start" in on_screen())
+    tap(resource(screen_nodes(), "bodyInput")[0])
+    time.sleep(1)
+    assert labels() == ("Menu", "Send"), labels()
+    key("MOVE_END")
+    key("DPAD_CENTER")
+    shell("input", "text", "more")
+    box_is("start\nmore", "bodyInput")
+    key("SOFT_LEFT")
+    time.sleep(1.5)
+    shot("keys-10-new-message-menu")
+    dpad_to("Clear text")
+    box_is("", "bodyInput")
+    menu("Undo clear")
+    box_is("start\nmore", "bodyInput")
+    menu("Clear text")
+    box_is("", "bodyInput")
+    shell("am", "force-stop", PACKAGE)
+    print("PASS: the new message screen has the same Menu, Clear text and OK", flush=True)
+
+
+KEYBOARD = "com.shomer.keyboard/io.github.sspanak.tt9.ime.TraditionalT9"
+
+
+def ok_with_the_shomer_keyboard():
+    """The ROM's own T9 keyboard: a short OK is the keyboard's, a held one is not."""
+    # As released if this image takes it, else the copy without the ARM voice code.
+    for apk in (os.environ["SHOMER_KEYBOARD_RELEASED"], os.environ["SHOMER_KEYBOARD_APK"]):
+        done = subprocess.run(("adb", "install", "-r", apk), text=True, capture_output=True, timeout=90)
+        print("installing", os.path.basename(apk), ":", (done.stdout + done.stderr).strip()[-300:], flush=True)
+        if done.returncode == 0:
+            break
+    assert done.returncode == 0, "the keyboard could not be installed"
+    try:
+        # Android lists a keyboard only a moment after its install; before that it is "unknown" and stays off
+        wait_for("Android to list the keyboard", lambda: KEYBOARD in shell("ime", "list", "-a", "-s").split())
+        shell("ime", "enable", KEYBOARD)
+        shell("ime", "set", KEYBOARD)
+        wait_for("the keyboard to be the one in use",
+                 lambda: shell("settings", "get", "secure", "default_input_method").strip() == KEYBOARD)
+        open_chat()
+        # the first word waits for the keyboard's dictionary to load
+        for _ in range(12):
+            shell("input", "keyevent", "KEYCODE_4", "KEYCODE_3")
+            time.sleep(5)
+            word = box()
+            print("the keyboard wrote", repr(word), flush=True)
+            if re.fullmatch(r"[A-Za-z]{2}", word):
+                break
+            shot("keys-11-keyboard-starting")
+            menu("Clear text") if word else None
+        assert re.fullmatch(r"[A-Za-z]{2}", word), "the keyboard wrote no word: " + repr(word)
+        shot("keys-12-keyboard-word")
+        key("DPAD_CENTER")
+        time.sleep(2)
+        taken = box()
+        shot("keys-13-keyboard-word-taken")
+        assert taken.rstrip(" ") == word, f"OK on the word {word!r} left {taken!r}"
+        key("DPAD_CENTER")
+        box_is(taken + "\n")
+        print("PASS: with the Shomer keyboard OK takes the word, and the next OK is one new line", flush=True)
+        shell("input", "keyevent", "KEYCODE_4", "KEYCODE_3")
+        time.sleep(2)
+        typing = box()
+        assert len(typing) == len(taken) + 3, repr(typing)
+        a_voice_note_and_nothing_else(typing, "keys-14-keyboard-holding-ok")
+        shot("keys-15-keyboard-after-hold")
+        # had the hold taken the word, this OK would now be a new line
+        key("DPAD_CENTER")
+        time.sleep(2)
+        assert box().rstrip(" ") == typing, f"after the hold OK gave {box()!r}, not the word of {typing!r}"
+        print("PASS: with the Shomer keyboard holding OK records, takes no word and adds no line", flush=True)
+        shell("input", "keyevent", "KEYCODE_4", "KEYCODE_3")
+        time.sleep(2)
+        menu("Clear text")
+        box_is("")
+        shell("input", "keyevent", "KEYCODE_4")
+        time.sleep(2)
+        assert len(box()) == 1, "the cleared word came back: " + repr(box())
+        print("PASS: the keyboard forgets its half-typed word on Clear text", flush=True)
+        menu("Discard draft")
+        box_is("")
+    finally:
+        adb("uninstall", "com.shomer.keyboard")
 
 
 def screen_nodes():

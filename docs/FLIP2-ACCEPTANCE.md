@@ -18,6 +18,8 @@ of an address book. This checklist is not evidence that device checks ran.
   successful one. Confirm no other bubble disappears and a successful group
   recipient isn't sent a second copy. Verify optional Android delivery
   receipts instead of treating the sending callback as a delivery receipt.
+- **OK in the text box:** a short press takes the T9 word being typed, and with no
+  word in progress starts a new line. A long press records and does neither.
 - **Voice notes:** tap vs. hold OK with soft keys on and off. Try Back, Home,
   lid close, loss of window focus, denied mic permission, holding past the
   cap, and a fresh hold after interruption. Only a valid recording should be

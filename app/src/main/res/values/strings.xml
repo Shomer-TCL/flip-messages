@@ -25,6 +25,11 @@
     <string name="softkey_open">Open</string>
     <string name="softkey_compose">Compose</string>
     <string name="softkey_attach">Attach</string>
+    <string name="softkey_menu">Menu</string>
+    <string name="clear_text">Clear text</string>
+    <string name="clear_text_undo">Undo clear</string>
+    <string name="clear_text_done">Text cleared. To get it back: Menu, Undo clear.</string>
+    <string name="paste_glimpse">Paste: %1$s</string>
     <string name="softkey_send">Send</string>
     <string name="softkey_select">Select</string>
 
@@ -843,7 +848,7 @@
     <string name="nothing_to_copy">No text to copy</string>
     <string name="key_guide_title">Key guide</string>
     <string name="key_guide_summary">Keys in a chat and in the reader</string>
-    <string name="keys_help">Keys in a chat\nUp/Down: next message (hold = faster)\nLeft/Right or 2/8: one screen up/down\n1: top  7: bottom\nOK on a long message: open reader\n\nIn the reader\nUp/Down: line (hold = faster)\nLeft/Right or 4/6: page\n1: top  7: bottom\nOK or Back: close\nSoft key or Menu: links and numbers\n\nVoice notes\nOK: play / pause\nLeft soft key: earpiece on/off\nRight soft key: options\nLeft/Right: 5 s back/forward\nBack: close</string>
+    <string name="keys_help">Chat list\nLeft soft key: options\nRight soft key: new message\n\nWriting a message\nLeft soft key: menu (attach, clear text, paste and more)\nRight soft key: send\nOK: takes the word, or starts a new line\nHold OK: record a voice note\n\nKeys in a chat\nUp/Down: next message (hold = faster)\nLeft/Right or 2/8: one screen up/down\n1: top  7: bottom\nOK on a long message: open reader\n\nIn the reader\nUp/Down: line (hold = faster)\nLeft/Right or 4/6: page\n1: top  7: bottom\nOK or Back: close\nSoft key or Menu: links and numbers\n\nVoice notes\nOK: play / pause\nLeft soft key: earpiece on/off\nRight soft key: options\nLeft/Right: 5 s back/forward\nBack: close</string>
     <string name="attachments_n">Attachments (%1$d)</string>
     <string name="media_permission_why">To show your photos, videos and audio here, Messages needs access to media on the phone.</string>
     <string name="media_permission_denied">No media access. Allow it in the phone\'s Settings > Apps > Messages > Permissions.</string>

@@ -118,6 +118,7 @@ class ComposeActivity : BaseActivity() {
     private var discardForward = false
     private val supportedExternalActions = setOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE, Intent.ACTION_SENDTO, Intent.ACTION_VIEW)
     private val newDraftState by lazy { getSharedPreferences("new_message_draft", MODE_PRIVATE) }
+    private var clearText: ClearText? = null
     /** HOLD OK/center in the message box: record a voice note; release attaches it. */
     private val holdToRecord = HoldToRecord(
         this,
@@ -202,7 +203,8 @@ class ComposeActivity : BaseActivity() {
         binding.btnComposeAttach.setOnClickListener {
             AttachOrPaste.open(this, binding.bodyInput,
                 onAttach = { pickAttachment() },
-                onRecord = { recordAudioAttachment() })
+                onRecord = { recordAudioAttachment() },
+                clear = clearText?.entry().orEmpty())
         }
         binding.attachChip.setOnClickListener { manageAttachments() }
 
@@ -228,11 +230,12 @@ class ComposeActivity : BaseActivity() {
             }
         }
         binding.bodyInput.setOnFocusChangeListener { _, focused -> if (!focused) holdToRecord.cancel() }
-        // OK reaches hold-to-record before the keyboard can type a new line
+        // hold-to-record sees OK first; a short OK goes on to the keyboard
         binding.bodyInput.preImeKeyHandler = { e ->
             !admissionHeld && holdToRecord.claimPreIme(e) && (dispatchKeyEvent(e) || true)
         }
 
+        clearText = ClearText(this, binding.bodyInput) { !submitting }
         softkeys = Softkeys(this, binding.softkeyBar).also { updateComposeSoftkeys(it) }
         if (softkeys?.shouldShow() == true) {
             // softkeys carry Attach + Send — hide only those; the schedule
@@ -1560,11 +1563,11 @@ class ComposeActivity : BaseActivity() {
             )
             return
         }
-        val attachLabel = if (clipboardText().isNullOrBlank())
-            getString(R.string.softkey_attach) else getString(R.string.softkey_options)
+        val attachLabel = getString(R.string.softkey_menu)
         val attachAction = { AttachOrPaste.open(this, binding.bodyInput,
             onAttach = { pickAttachment() },
             onRecord = { recordAudioAttachment() },
+            clear = clearText?.entry().orEmpty(),
             extra = if (!hasUnsent()) emptyList() else listOf(
                 getString(R.string.draft_save_exit) to {
                     if (forwardToken != null && !privateStandaloneEditor) {
@@ -1601,10 +1604,6 @@ class ComposeActivity : BaseActivity() {
     override fun onGreenKey() {
         if (!::binding.isInitialized || admissionHeld || pickMode) return
         if (GreenKeyPolicy.inChat(binding.bodyInput.hasFocus(), null) == GreenKeyPolicy.Action.Send) start()
-    }
-
-    override fun onClipboardChanged() {
-        runOnUiThread { updateComposeSoftkeys() }
     }
 
     private fun goBack() {

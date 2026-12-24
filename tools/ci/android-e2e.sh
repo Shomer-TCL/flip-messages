@@ -61,6 +61,20 @@ for setting in window_animation_scale transition_animation_scale animator_durati
   adb shell settings put global "$setting" 0
 done
 
+# The ROM's own keyboard, to see what OK does with it. Its voice part is ARM code only, which this
+# x86 image refuses to install; typing needs none of it, so here it goes without, signed with a throwaway key.
+kbd="$RUNNER_TEMP/kbd"; mkdir -p "$kbd"
+curl -fsSL --retry 3 -o "$kbd/released.apk" \
+  https://github.com/Shomer-TCL/releases/releases/download/com.shomer.keyboard-0.1.2/shomer-keyboard-0.1.2.apk
+echo "0b96b0fca420648ade17e0683ab42fd0ebbf16aa6f58d1f7c863178b2cc30c4b  $kbd/released.apk" | sha256sum -c
+tools=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)
+cp "$kbd/released.apk" "$kbd/stripped.apk"
+zip -q -d "$kbd/stripped.apk" 'lib/*' 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/MANIFEST.MF' || [[ $? == 12 ]]
+"$tools/zipalign" -f -p 4 "$kbd/stripped.apk" "$kbd/keyboard.apk"
+keytool -genkeypair -keystore "$kbd/throwaway.jks" -storepass throwaway -alias test -dname CN=test -keyalg RSA -validity 2 2>/dev/null
+"$tools/apksigner" sign --ks "$kbd/throwaway.jks" --ks-pass pass:throwaway "$kbd/keyboard.apk"
+export SHOMER_KEYBOARD_APK="$kbd/keyboard.apk" SHOMER_KEYBOARD_RELEASED="$kbd/released.apk"
+
 shopt -s nullglob
 apks=(app/build/outputs/apk/debug/*.apk)
 (( ${#apks[@]} == 1 ))
@@ -73,4 +87,5 @@ adb shell am instrument -w -e class com.shomer.messages.util.VerificationCodesTe
 grep -q '^OK (2 tests)' "$RUNNER_TEMP/codes.txt"
 echo "PASS: code texts are told from other texts on Android 11 itself"
 adb uninstall com.shomer.messages.debug.test
+python3 -c 'import os; assert os.path.getsize(os.environ["SHOMER_KEYBOARD_APK"]) > 1000000'
 python3 tools/ci/android_smoke.py

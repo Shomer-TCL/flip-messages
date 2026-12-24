@@ -6,7 +6,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.w3c.dom.Element
 
-/** OK in the message box must reach hold-to-record before the keyboard turns it into a new line. */
+/** OK in the message box reaches hold-to-record before the keyboard; a short press then goes on to the keyboard. */
 class OkHoldPreImeWiringTest {
     private fun main(path: String): File =
         listOf(File("src/main/$path"), File("app/src/main/$path")).first { it.isFile }
@@ -37,11 +37,15 @@ class OkHoldPreImeWiringTest {
         assertTrue(compose.contains("!admissionHeld && holdToRecord.claimPreIme(e) && (dispatchKeyEvent(e) || true)"))
     }
 
-    @Test fun onlyTheCenterKeyIsClaimedAndAComposingWordIsAcceptedNotSent() {
+    @Test fun onlyTheCenterKeyIsClaimedAndOnlyAShortPressGoesOnToTheKeyboard() {
         val hold = main("kotlin/com/shomer/messages/ui/HoldToRecord.kt").readText()
         val claim = hold.substringAfter("fun claimPreIme(event: KeyEvent): Boolean {").substringBefore("\n    }\n")
         assertTrue(claim.contains("if (event.keyCode != KeyEvent.KEYCODE_DPAD_CENTER) return false"))
-        assertTrue(claim.contains("acceptComposingWord(focused)"))
-        assertTrue(hold.contains("if (!acceptedWord) onTap()"))
+        // nothing is taken or typed before it is known whether this is a hold
+        assertFalse(claim.contains("acceptComposingWord"))
+        assertTrue(claim.contains("replays.owns(event.deviceId, event.downTime)"))
+        val released = hold.substringAfter("when (release) {").substringBefore("return true")
+        assertTrue(released.substringAfter("Release.TAP ->").substringBefore("Release.ATTACH").contains("giveToKeyboard()"))
+        assertFalse(released.substringAfter("Release.ATTACH ->").contains("giveToKeyboard()"))
     }
 }

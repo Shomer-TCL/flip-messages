@@ -2,6 +2,7 @@ package com.shomer.messages.ui
 
 import android.Manifest
 import android.app.Activity
+import android.app.Instrumentation
 import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
@@ -23,13 +24,15 @@ import com.shomer.messages.util.Prefs
 
 /**
  * One physical hold records a voice note. Only that uncanceled release
- * attaches it; a fresh short tap still works for the optional Send shortcut.
+ * attaches it. A short press is an ordinary OK: it is held back until the key
+ * comes up (the keyboard acts on key-down, before anyone can know whether it
+ * is a hold) and is then given to the keyboard as a fresh press. What the
+ * keyboard doesn't take is a new line.
  */
 class HoldToRecord(
     private val activity: Activity,
     private val fieldProvider: () -> EditText?,
     private val onDone: (path: String, mime: String, name: String) -> Unit,
-    private val onTap: () -> Unit = {},
     private val maxBytes: () -> Long = { VoiceRecordingBudget.available(activity) }
 ) {
     private val handler = Handler(Looper.getMainLooper())
@@ -41,8 +44,7 @@ class HoldToRecord(
     private var sealedClip: VoiceCapture.Clip? = null
     private var released = false
     private var canceledBack: VoicePress.Key? = null
-    private var wordAcceptedBy: VoicePress.Key? = null
-    private var pendingWordAccept: VoicePress.Key? = null
+    private val replays = ReplayedPresses()
     private var indicator: View? = null
     private var timerText: TextView? = null
     private var dotView: View? = null
@@ -69,23 +71,52 @@ class HoldToRecord(
     private fun fieldStillOwnsGesture() = field != null && focusedField() === field
 
     /**
-     * OK in the message box, before the keyboard sees it. The keyboard would
-     * turn OK into a new line on key-down, which killed the hold. True means
-     * the caller must route the event to its own key dispatch (which calls
-     * [dispatch]) and keep it from the keyboard. A word the keyboard is still
-     * composing is accepted here instead, as its OK would. Short OK adds no
-     * new line; hold OK records a voice note.
+     * OK in the message box, before the keyboard sees it. The keyboard acts on
+     * key-down (word or new line), which killed the hold. True means the caller
+     * must route the event to its own key dispatch (which calls [dispatch]) and
+     * keep it from the keyboard. A short press comes by here a second time, as
+     * [giveToKeyboard]'s own event, and that one goes on to the keyboard.
      */
     fun claimPreIme(event: KeyEvent): Boolean {
         if (event.keyCode != KeyEvent.KEYCODE_DPAD_CENTER) return false
-        val key = event.pressKey()
-        val focused = focusedField()
-        if (!press.matches(key) && !press.isSuppressed(key) && focused == null) return false
-        if (focused != null && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
-            !press.matches(key) && acceptComposingWord(focused)) {
-            pendingWordAccept = key
+        if (replays.owns(event.deviceId, event.downTime)) {
+            replays.reached(event.downTime)
+            return false
         }
-        return true
+        val key = event.pressKey()
+        return press.matches(key) || press.isSuppressed(key) || focusedField() != null
+    }
+
+    /**
+     * The short press, given to the keyboard as a new OK press through Android's
+     * own key path. If the keyboard has a word it takes the key; if it doesn't
+     * want the key, the key arrives in [dispatch] and becomes a new line.
+     */
+    private fun giveToKeyboard() {
+        val at = SystemClock.uptimeMillis()
+        replays.add(at)
+        REPLAYER.execute {
+            try {
+                val keys = Instrumentation()
+                keys.sendKeySync(KeyEvent(at, at, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER, 0))
+                keys.sendKeySync(KeyEvent(at, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP,
+                    KeyEvent.KEYCODE_DPAD_CENTER, 0))
+            } catch (e: Exception) {
+                android.util.Log.w("HoldToRecord", "OK could not be passed on: ${e.javaClass.simpleName}")
+            }
+            // Android didn't bring the press back to the box: do the plain thing here
+            handler.post { if (!replays.wasReached(at)) plainOk() }
+        }
+    }
+
+    /** OK that no keyboard took: ends the word being typed, else a new line. */
+    private fun plainOk() {
+        val f = focusedField() ?: return
+        if (acceptComposingWord(f)) return
+        val text = f.text ?: return
+        val start = f.selectionStart.coerceAtLeast(0)
+        val end = f.selectionEnd.coerceAtLeast(0)
+        text.replace(minOf(start, end), maxOf(start, end), "\n")
     }
 
     private fun acceptComposingWord(f: EditText): Boolean {
@@ -116,6 +147,12 @@ class HoldToRecord(
             return false
         }
 
+        if (replays.owns(event.deviceId, event.downTime)) {
+            replays.reached(event.downTime)
+            if (event.action == KeyEvent.ACTION_DOWN) plainOk()
+            return true
+        }
+
         when (event.action) {
             KeyEvent.ACTION_DOWN -> {
                 if (press.matches(key) || press.isSuppressed(key)) return true
@@ -124,9 +161,6 @@ class HoldToRecord(
                 cancel()
                 field = focused
                 press.arm(key)
-                // this press only accepted the keyboard's word: no tap action
-                wordAcceptedBy = key.takeIf { pendingWordAccept == it }
-                pendingWordAccept = null
                 pendingStart = Runnable {
                     pendingStart = null
                     if (!fieldStillOwnsGesture()) {
@@ -152,9 +186,8 @@ class HoldToRecord(
                 clearPendingStart()
                 when (release) {
                     VoicePress.Release.TAP -> {
-                        val acceptedWord = wordAcceptedBy == key
                         cancel()
-                        if (!acceptedWord) onTap()
+                        giveToKeyboard()
                     }
                     VoicePress.Release.ATTACH -> releaseCapture()
                     else -> cancel()
@@ -168,7 +201,6 @@ class HoldToRecord(
     /** Stop capture and discard anything not explicitly attached. */
     fun cancel() {
         press.cancel()
-        wordAcceptedBy = null
         field = null
         clearPendingStart()
         discard()
@@ -325,4 +357,9 @@ class HoldToRecord(
 
     private fun fmt(sec: Int) = "%d:%02d".format(sec / 60, sec % 60)
 
+    private companion object {
+        /** One at a time, so that quick presses keep their order. Android forbids this on the main thread. */
+        val REPLAYER: java.util.concurrent.ExecutorService =
+            java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "ok-replay").apply { isDaemon = true } }
+    }
 }
