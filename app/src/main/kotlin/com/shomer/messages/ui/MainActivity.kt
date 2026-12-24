@@ -944,12 +944,12 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
             }
         }
         softkeys?.set(
-            getString(R.string.softkey_new_message),
-            if (binding.convoList.hasFocus()) getString(R.string.softkey_open) else null,
             getString(R.string.softkey_options),
-            onLeft = { scrollTopOnNextLoad = true; followConvoId = null; startActivity(Intent(this, ComposeActivity::class.java)) },
+            if (binding.convoList.hasFocus()) getString(R.string.softkey_open) else null,
+            getString(R.string.softkey_new_message),
+            onLeft = { optionsMenu() },
             onCenter = { (binding.convoList.focusedChild)?.performClick() },
-            onRight = { optionsMenu() },
+            onRight = { scrollTopOnNextLoad = true; followConvoId = null; startActivity(Intent(this, ComposeActivity::class.java)) },
             onMenu = { optionsMenu() }
         )
     }

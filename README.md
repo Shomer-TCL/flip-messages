@@ -10,7 +10,9 @@ picture messages, fully usable with the D-pad and softkeys. It is a modified ver
 ## What this version adds to NovaLox
 
 - Auto-reply and quick replies
-- Hold OK to record a voice message, with an on-screen indicator
+- Hold OK in the text box to record a voice message, with an on-screen indicator; a short OK
+  takes the keyboard's word or starts a new line
+- Left soft key in a chat: one Menu with everything, "Clear text" (with undo) included
 - "Remind me": snooze a text so it comes back at a set time
 - Forward a whole message from its menu
 - Import of the phone's existing messages that runs in the background, can be re-run

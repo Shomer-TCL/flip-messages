@@ -7,6 +7,10 @@ on:
         description: Quick round, only the end of the walk (not enough for a release)
         type: boolean
         default: false
+      only_the_keys:
+        description: Quick round, only the soft keys and OK (not enough for a release)
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
   push:
@@ -25,6 +29,7 @@ jobs:
     env:
       ANDROID_SERIAL: emulator-5554
       ONLY_THE_LAST_PARTS: ${{ inputs.only_the_last_parts || false }}
+      ONLY_THE_KEYS: ${{ inputs.only_the_keys || false }}
     steps:
       - name: Put Android SDK command-line tools on PATH
         # ubuntu-24.04 runner images no longer put sdkmanager/avdmanager on PATH.

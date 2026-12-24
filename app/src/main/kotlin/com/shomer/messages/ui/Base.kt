@@ -690,30 +690,36 @@ abstract class BaseActivity : AppCompatActivity() {
     /** One green (Call) key press on this screen. It does nothing unless a screen says so. */
     protected open fun onGreenKey() {}
 
-    /** Screens that show clipboard-dependent labels override this. */
-    open fun onClipboardChanged() {}
-
     private val clipListener =
         android.content.ClipboardManager.OnPrimaryClipChangedListener {
             com.shomer.messages.util.ClipboardGuard.onClipChanged(clipboardText())
-            onClipboardChanged()
         }
 }
 
-/** When the clipboard holds text and a compose box is in play, "Attach"
- *  becomes an Options menu offering Attach and Paste (with a short preview of
- *  what would be pasted). With an empty clipboard it goes straight to attach. */
+/** The small pop-up of the + button and of the new-message screen's Menu key:
+ *  Attach, Clear text (when there is text), Record, and Paste with a short
+ *  preview of what would be pasted. */
 object AttachOrPaste {
+    fun paste(target: android.widget.EditText, clip: String) {
+        com.shomer.messages.util.ClipboardGuard.markPasted(clip)
+        val start = target.selectionStart.coerceAtLeast(0)
+        val end = target.selectionEnd.coerceAtLeast(0)
+        target.text.replace(minOf(start, end), maxOf(start, end), clip)
+        target.requestFocus()
+    }
+
     fun open(
         activity: BaseActivity,
         target: android.widget.EditText,
         onAttach: () -> Unit,
         onRecord: (() -> Unit)? = null,
         /** shown first (drafts: Save draft and exit / Discard draft) */
-        extra: List<Pair<String, () -> Unit>> = emptyList()
+        extra: List<Pair<String, () -> Unit>> = emptyList(),
+        /** Clear text / Undo clear, when there is something to do */
+        clear: List<Pair<String, () -> Unit>> = emptyList()
     ) {
         val clip = activity.clipboardText()
-        if (clip.isNullOrBlank() && onRecord == null && extra.isEmpty()) { onAttach(); return }
+        if (clip.isNullOrBlank() && onRecord == null && extra.isEmpty() && clear.isEmpty()) { onAttach(); return }
         val dp = { v: Int -> (v * activity.resources.displayMetrics.density).toInt() }
         // balanced, centered, no scrolling — even padding, full-
         // width pill on the focused row, text centered in it; BACK cancels
@@ -743,16 +749,11 @@ object AttachOrPaste {
             }
         for ((l, a) in extra) column.addView(row(l, a))
         column.addView(row(activity.getString(R.string.softkey_attach)) { onAttach() })
+        for ((l, a) in clear) column.addView(row(l, a))
         if (onRecord != null) {
             column.addView(row(activity.getString(R.string.attach_menu_record)) { onRecord() })
         }
-        if (!clip.isNullOrBlank()) column.addView(row(activity.getString(R.string.paste)) {
-            com.shomer.messages.util.ClipboardGuard.markPasted(clip)
-            val start = target.selectionStart.coerceAtLeast(0)
-            val end = target.selectionEnd.coerceAtLeast(0)
-            target.text.replace(minOf(start, end), maxOf(start, end), clip)
-            target.requestFocus()
-        })
+        if (!clip.isNullOrBlank()) column.addView(row(activity.getString(R.string.paste)) { paste(target, clip) })
         // "▼ Will paste:" in the accent, pointing down at the preview box:
         // the box below is what Paste inserts. Fixed size, not focusable, so the
         // pop-up opens at its final size and focus moves never re-lay it out.
@@ -794,8 +795,14 @@ object AttachOrPaste {
                 android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(dp(8), dp(4), dp(8), dp(2)) }
         })
+        // all rows together can be taller than the Flip 2's screen
+        val scroll = android.widget.ScrollView(activity).apply {
+            isVerticalScrollBarEnabled = false
+            isFocusable = false
+            addView(column)
+        }
         dialog = DsmsFrameworkAlertBuilder(activity)
-            .setView(column)
+            .setView(scroll)
             // no Cancel button: BACK closes (touch: tap outside)
             // a stray MENU event must never dismiss this menu (Sonim XP3plus)
             .setOnKeyListener { _, keyCode, _ -> keyCode == KeyEvent.KEYCODE_MENU }
