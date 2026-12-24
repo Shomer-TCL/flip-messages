@@ -504,8 +504,12 @@ def ok_with_the_shomer_keyboard():
             break
     assert done.returncode == 0, "the keyboard could not be installed"
     try:
+        # Android lists a keyboard only a moment after its install; before that it is "unknown" and stays off
+        wait_for("Android to list the keyboard", lambda: KEYBOARD in shell("ime", "list", "-a", "-s").split())
         shell("ime", "enable", KEYBOARD)
         shell("ime", "set", KEYBOARD)
+        wait_for("the keyboard to be the one in use",
+                 lambda: shell("settings", "get", "secure", "default_input_method").strip() == KEYBOARD)
         open_chat()
         # the first word waits for the keyboard's dictionary to load
         for _ in range(12):
