@@ -70,7 +70,8 @@ echo "0b96b0fca420648ade17e0683ab42fd0ebbf16aa6f58d1f7c863178b2cc30c4b  $kbd/rel
 tools=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)
 zip -q -d "$kbd/released.apk" 'lib/*' 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/MANIFEST.MF' || [[ $? == 12 ]]
 "$tools/zipalign" -f -p 4 "$kbd/released.apk" "$kbd/keyboard.apk"
-"$tools/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android "$kbd/keyboard.apk"
+keytool -genkeypair -keystore "$kbd/throwaway.jks" -storepass throwaway -alias test -dname CN=test -keyalg RSA -validity 2 2>/dev/null
+"$tools/apksigner" sign --ks "$kbd/throwaway.jks" --ks-pass pass:throwaway "$kbd/keyboard.apk"
 export SHOMER_KEYBOARD_APK="$kbd/keyboard.apk"
 
 shopt -s nullglob
