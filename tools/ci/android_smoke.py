@@ -119,6 +119,10 @@ def last_parts():
     filter_screen("ChatFilterListActivity")
     add_number("2025550111")
     writing_to_an_unlisted_number()
+    each_on_its_own()
+
+
+def each_on_its_own():
     failed = []
     for part in (the_chats_own_menu, a_settings_file, clearing_the_data):
         try:
@@ -150,9 +154,7 @@ def main():
     time.sleep(3)
     whitelist_password()
     whitelist_and_blacklist()
-    the_chats_own_menu()
-    a_settings_file()
-    clearing_the_data()
+    each_on_its_own()
 
 
 def resumed_activity():
@@ -830,29 +832,48 @@ def save_settings_file():
     print("the settings file:", on_screen(), flush=True)
 
 
+def key_devices():
+    """The emulator's keyboards that have an Enter key (it is an OK key for Messages)."""
+    found, device = [], None
+    for line in shell("getevent", "-pl").splitlines():
+        if "add device" in line:
+            device = line.split(":")[-1].strip()
+        elif device and re.search(r"\bKEY_ENTER\b", line) and device not in found:
+            found.append(device)
+    return found
+
+
 def hold_ok(chat):
-    """OK held for over a second. 'input keyevent --longpress' lets go at once, which Android takes as a short press."""
-    adb("emu", "event", "send", "EV_KEY:KEY_ENTER:1")
-    time.sleep(1.5)
-    adb("emu", "event", "send", "EV_KEY:KEY_ENTER:0")
-    time.sleep(2)
-    if "Notifications" in on_screen():
-        print("the chat's menu opened by holding the OK / Enter key", flush=True)
-        return
-    # The emulator's own keyboard did not do it: hold a finger on the chat, which runs the same code in the app.
+    """OK held for a second and a half, on a chat of the list; says how it was done.
+
+    Not with 'input keyevent --longpress': it sends down, repeat and up at once, and a row counts the time itself.
+    """
+    def chat_menu():
+        return ".ui.MainActivity" in resumed_activity() and "Pin" in on_screen().split(" | ")
+
+    for device in key_devices():
+        open_list()
+        dpad_to(chat, press=False)
+        shell(f"sendevent {device} 1 28 1; sendevent {device} 0 0 0; sleep 1.5; "
+              f"sendevent {device} 1 28 0; sendevent {device} 0 0 0")
+        time.sleep(2)
+        if chat_menu():
+            print("PASS: the chat's menu opened by HOLDING THE OK / ENTER KEY on", device, flush=True)
+            return
+        print("holding Enter on", device, "gave", resumed_activity(), on_screen()[:200], flush=True)
+    # Fallback only: a finger held on the chat. It does not prove the key.
     open_list()
     x1, y1, x2, y2 = map(int, re.findall(r"\d+", next(
         n.get("bounds") for n in screen_nodes() if chat in (n.get("text") or ""))))
     x, y = str((x1 + x2) // 2), str((y1 + y2) // 2)
     shell("input", "swipe", x, y, x, y, "1500")
     time.sleep(2)
-    print("the chat's menu opened by holding the chat on the screen, not by a key", flush=True)
+    print("FALLBACK: the chat's menu opened by a finger held on it, not by the key", flush=True)
+    assert chat_menu(), "no way of holding opened the chat's menu: " + on_screen()
 
 
 def chat_menu_entry(chat, entry):
     """Holds OK on a chat, Notifications, the entry."""
-    open_list()
-    dpad_to(chat, press=False)
     hold_ok(chat)
     dpad_to("Notifications")
     dpad_to(entry)
@@ -892,14 +913,22 @@ def a_settings_file():
     listed = whitelisted()
     assert listed, "nothing on the whitelist to lose"
     # Without Android's file picker, as on a phone that has none, Messages lists its own saved files.
-    shell("pm", "disable-user", "--user", "0", "com.android.documentsui")
+    pickers = {"com.android.documentsui"}
+    for action in ("OPEN_DOCUMENT", "GET_CONTENT"):
+        pickers |= set(re.findall(r"^\s*([\w.]+)/", shell("cmd", "package", "query-activities", "--brief", "-a",
+            "android.intent.action." + action, "-c", "android.intent.category.OPENABLE", "-t", "*/*"), re.M))
+    pickers.discard(PACKAGE)
+    print("file pickers switched off for this:", sorted(pickers), flush=True)
+    for picker in pickers:
+        shell("pm", "disable-user", "--user", "0", picker)
     app_settings("Backup & restore", "Restore settings", "nova-settings", "Restore")
     time.sleep(3)
     shot("password-13-settings-file-restored")
     print("after restoring the settings file:", on_screen(), flush=True)
     assert '"chat_filter_mode">whitelist' in list_file(), "a settings file turned the whitelist off"
     assert whitelisted() == listed, f"a settings file changed the whitelist: {listed} -> {whitelisted()}"
-    shell("pm", "enable", "com.android.documentsui")
+    for picker in pickers:
+        shell("pm", "enable", picker)
     print("PASS: a settings file that says 'off' does not turn the whitelist off", flush=True)
 
 
