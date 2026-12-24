@@ -1,11 +1,13 @@
 """Black-box Android 11 smoke on the ephemeral CI device, not a handset."""
 import os
+import re
 import subprocess
 import time
 import xml.etree.ElementTree as ET
 
 PACKAGE = "com.shomer.messages.debug"
 DUMP_PATH = "/data/local/tmp/shomer-e2e.xml"
+SHOTS = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "shots")
 assert os.environ.get("ANDROID_SERIAL") == "emulator-5554"
 
 
@@ -117,8 +119,16 @@ def last_parts():
     filter_screen("ChatFilterListActivity")
     add_number("2025550111")
     writing_to_an_unlisted_number()
-    other_ways_to_the_lists()
-    clearing_the_data()
+    failed = []
+    for part in (the_chats_own_menu, a_settings_file, clearing_the_data):
+        try:
+            part()
+        except Exception as problem:  # go on, so that one round tells about all of them
+            failed.append(part.__name__)
+            print("Error:", part.__name__, repr(problem)[:1500], flush=True)
+            if os.path.exists(os.path.join(SHOTS, "failed.png")):
+                os.replace(os.path.join(SHOTS, "failed.png"), os.path.join(SHOTS, f"failed-{part.__name__}.png"))
+    assert not failed, failed
 
 
 def main():
@@ -140,7 +150,8 @@ def main():
     time.sleep(3)
     whitelist_password()
     whitelist_and_blacklist()
-    other_ways_to_the_lists()
+    the_chats_own_menu()
+    a_settings_file()
     clearing_the_data()
 
 
@@ -282,9 +293,8 @@ def back_after_notifications():
 
 
 def shot(name):
-    folder = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "shots")
-    os.makedirs(folder, exist_ok=True)
-    with open(os.path.join(folder, name + ".png"), "wb") as out:
+    os.makedirs(SHOTS, exist_ok=True)
+    with open(os.path.join(SHOTS, name + ".png"), "wb") as out:
         subprocess.run(("adb", "exec-out", "screencap", "-p"), stdout=out, timeout=25, check=True)
 
 
@@ -820,12 +830,30 @@ def save_settings_file():
     print("the settings file:", on_screen(), flush=True)
 
 
+def hold_ok(chat):
+    """OK held for over a second. 'input keyevent --longpress' lets go at once, which Android takes as a short press."""
+    adb("emu", "event", "send", "EV_KEY:KEY_ENTER:1")
+    time.sleep(1.5)
+    adb("emu", "event", "send", "EV_KEY:KEY_ENTER:0")
+    time.sleep(2)
+    if "Notifications" in on_screen():
+        print("the chat's menu opened by holding the OK / Enter key", flush=True)
+        return
+    # The emulator's own keyboard did not do it: hold a finger on the chat, which runs the same code in the app.
+    open_list()
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", next(
+        n.get("bounds") for n in screen_nodes() if chat in (n.get("text") or ""))))
+    x, y = str((x1 + x2) // 2), str((y1 + y2) // 2)
+    shell("input", "swipe", x, y, x, y, "1500")
+    time.sleep(2)
+    print("the chat's menu opened by holding the chat on the screen, not by a key", flush=True)
+
+
 def chat_menu_entry(chat, entry):
     """Holds OK on a chat, Notifications, the entry."""
     open_list()
     dpad_to(chat, press=False)
-    shell("input", "keyevent", "--longpress", "KEYCODE_DPAD_CENTER")
-    time.sleep(2)
+    hold_ok(chat)
     dpad_to("Notifications")
     dpad_to(entry)
 
@@ -834,8 +862,8 @@ def list_file():
     return shell("cat", f"/data/data/{PACKAGE}/shared_prefs/{PACKAGE}_preferences.xml")
 
 
-def other_ways_to_the_lists():
-    """The chat's own menu and a settings file: neither gets around the password."""
+def the_chats_own_menu():
+    """A chat's own menu does not get around the password."""
     before = list_file()
     assert '"chat_filter_mode">whitelist' in before, before[:3000]
     chat_menu_entry("0111", "Remove from whitelist")
@@ -855,6 +883,14 @@ def other_ways_to_the_lists():
     assert "2025550111" not in list_file().split("chat_whitelist")[1].split("</set>")[0], "not removed with the password"
     print("PASS: a chat's own menu changes the whitelist only with the password", flush=True)
 
+
+def whitelisted():
+    return sorted(re.findall(r"<string>(.*?)</string>", list_file().split('"chat_whitelist"')[1].split("</set>")[0]))
+
+
+def a_settings_file():
+    listed = whitelisted()
+    assert listed, "nothing on the whitelist to lose"
     # Without Android's file picker, as on a phone that has none, Messages lists its own saved files.
     shell("pm", "disable-user", "--user", "0", "com.android.documentsui")
     app_settings("Backup & restore", "Restore settings", "nova-settings", "Restore")
@@ -862,6 +898,7 @@ def other_ways_to_the_lists():
     shot("password-13-settings-file-restored")
     print("after restoring the settings file:", on_screen(), flush=True)
     assert '"chat_filter_mode">whitelist' in list_file(), "a settings file turned the whitelist off"
+    assert whitelisted() == listed, f"a settings file changed the whitelist: {listed} -> {whitelisted()}"
     shell("pm", "enable", "com.android.documentsui")
     print("PASS: a settings file that says 'off' does not turn the whitelist off", flush=True)
 
