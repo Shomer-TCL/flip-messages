@@ -231,8 +231,8 @@ def the_keys():
     shell("pm", "grant", PACKAGE, "android.permission.RECORD_AUDIO")
     soft_key_bar("always")  # Messages takes this emulator for a touch phone, which has no soft keys
     try:
-        each_on_its_own(chat_list_soft_keys, the_menu_in_a_chat, short_and_long_ok, a_new_message,
-                        ok_with_the_shomer_keyboard)
+        each_on_its_own(chat_list_soft_keys, the_menu_in_a_chat, short_and_long_ok, pasting_from_the_menu,
+                        a_new_message, ok_with_the_shomer_keyboard)
     finally:
         soft_key_bar(None)
         hide_soft_keyboard()
@@ -441,6 +441,30 @@ def short_and_long_ok():
     menu("Discard draft")
     box_is("")
     assert not staged(), "the voice note is still there"
+
+
+def pasting_from_the_menu():
+    """Copy a message, then paste it from the chat's menu into the middle of what is being written."""
+    open_chat()
+    message = resource(screen_nodes(), "body")[-1]
+    copied = message["text"]
+    left, top, right, bottom = (int(v) for v in message["bounds"].replace("][", ",").strip("[]").split(","))
+    x, y = str((left + right) // 2), str((top + bottom) // 2)
+    shell("input", "swipe", x, y, x, y, "1200")  # a long touch: the message's own menu
+    time.sleep(1.5)
+    dpad_to("Copy")
+    time.sleep(1)
+    open_chat()
+    shell("input", "text", "ab")
+    key("DPAD_LEFT")
+    menu("Paste: " + copied, press=False)
+    shot("keys-16-paste-row")
+    key("DPAD_CENTER")
+    box_is("a" + copied + "b")
+    shot("keys-17-pasted")
+    menu("Clear text")
+    box_is("")
+    print("PASS: Paste in the chat's menu shows the copied text and puts it where the cursor is", flush=True)
 
 
 def a_new_message():
