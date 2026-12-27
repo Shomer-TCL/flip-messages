@@ -111,6 +111,9 @@ object VerificationCodes {
     private val clauseBreak = Regex("[.!?;\\r\\n|]")
     private val alternative = Regex("[ \\t]*(?:,|or|and|and/or|&)[ \\t]+", RegexOption.IGNORE_CASE)
     private val handlePrefix = Regex("\\[otp-handle:")
+    // A malformed or overlong origin-bound token still indicates a
+    // verification flow. Suppress replies without exposing a display token.
+    private val webBoundPrefix = Regex("^@$DOMAIN[ \\t]+#")
     private fun normalized(message: String) =
         hiddenMarks.replace(message, "").replace('\u00a0', ' ').replace('\u202f', ' ')
     private val clearSuffix = Regex(
@@ -224,7 +227,7 @@ object VerificationCodes {
         val raw = normalized(message)
         val linkMasked = links.replace(raw, " ~ ")
         if (handlePrefix.containsMatchIn(linkMasked) ||
-            webBound.matches(linkMasked.trimEnd().substringAfterLast('\n').trim())) return true
+            webBoundPrefix.containsMatchIn(linkMasked.trimEnd().substringAfterLast('\n').trim())) return true
         val text = phones.replace(linkMasked, " ~ ")
         return clear.containsMatchIn(text) && candidates.findAll(text).map { it.value }.distinct().take(2).count() == 2
     }

@@ -84,14 +84,16 @@ class ComposeScheduleAndNotesAdmissionTest {
         val repo = source("data/Repo.kt")
         val schedule = repo.substringAfter("private suspend fun scheduleMessageInternal(")
             .substringBefore("suspend fun cancelScheduled(")
-        val room = schedule.indexOf("val committed = db.withTransaction")
+        val policy = schedule.indexOf("val committed = chatFilterMutex.withLock")
+        val room = schedule.indexOf("db.withTransaction", policy)
+        assertTrue(policy >= 0 && policy < room)
         val arm = schedule.indexOf("evidence?.started = true")
         val insert = schedule.indexOf("db.messages().insert(msg)")
         val alarm = schedule.indexOf("setAlarm(inserted, sendAt)")
         val receipt = schedule.indexOf("evidence?.acceptedId = committed")
         assertTrue(room >= 0 && room < arm && arm < insert && insert < alarm && alarm < receipt)
         assertTrue(schedule.contains("armedId?.let { runCatching { cancelAlarm(it) } }"))
-        assertTrue(schedule.indexOf("if (sendAt <= System.currentTimeMillis())") in 0 until arm)
+        assertTrue(schedule.indexOf("if (sendAt <= System.currentTimeMillis() || !allowOutgoingOrExplain(current, addresses, line))") in 0 until arm)
     }
 
     @Test fun actualComposeNotesUsesAllOrNothingRowAndNeverConsumesJournalOriginals() {
