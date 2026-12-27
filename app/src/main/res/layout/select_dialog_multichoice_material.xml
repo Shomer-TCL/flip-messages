@@ -18,4 +18,5 @@
     android:paddingTop="4dp"
     android:paddingBottom="4dp"
     android:drawableStart="?android:attr/listChoiceIndicatorMultiple"
+    android:drawableTint="@color/dialog_item_mark"
     android:drawablePadding="10dp" />

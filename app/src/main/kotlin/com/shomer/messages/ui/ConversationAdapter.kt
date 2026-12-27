@@ -211,7 +211,7 @@ class ConversationAdapter(
         holder.b.convoSnippet.text =
             if (draft) android.text.SpannableStringBuilder().apply {
                 val p = ctx.getString(R.string.draft_prefix)
-                append(p, android.text.style.ForegroundColorSpan(ThemeUtils.accentColor(ctx)),
+                append(p, android.text.style.ForegroundColorSpan(ThemeUtils.accentLettering(ctx)),
                     android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, p.length, 0)
                 append(" ").append(c.draft.take(80))

@@ -57,9 +57,9 @@ object ChatFilterPassword {
 
         val column = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(4), dp(16), 0)
+            setPadding(dp(16), 0, dp(16), 0)
         }
-        val note = TextView(activity).apply { textSize = 13f }
+        val note = TextView(activity).apply { textSize = 12f }
         val input = EditText(activity).apply {
             setSingleLine(true)
             filters = arrayOf(InputFilter.LengthFilter(ChatFilterLock.MAX_LENGTH))
@@ -68,7 +68,11 @@ object ChatFilterPassword {
             isSaveEnabled = false
             if (android.os.Build.VERSION.SDK_INT >= 26) importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         }
-        val keys = Dialogs.compactRow(activity, "") {}
+        // Low enough for the note, the box and this row to fit the small screen together.
+        input.setPadding(input.paddingLeft, dp(3), input.paddingRight, dp(8))
+        input.minimumHeight = 0
+        input.minHeight = 0
+        val keys = Dialogs.compactRow(activity, "") {}.apply { minHeight = dp(28) }
         column.addView(note)
         column.addView(input)
         column.addView(keys)

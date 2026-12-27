@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- the round mark of a pop-up row: on the filled row it takes the lettering colour,
+     or the chosen row would lose its mark while it is focused -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_focused="true" android:color="@color/on_accent" />
+    <item android:state_selected="true" android:color="@color/on_accent" />
+    <item android:state_pressed="true" android:color="@color/on_accent" />
+    <item android:state_checked="true" android:color="?attr/colorPrimary" />
+    <item android:color="?attr/dsmsText" />
+</selector>

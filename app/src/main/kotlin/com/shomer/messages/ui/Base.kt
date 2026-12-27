@@ -273,7 +273,17 @@ object ThemeUtils {
      *  so the ring and shade hug the actual button instead of floating around it. */
     fun applyButtonFocus(vararg views: android.view.View) {
         for (v in views) {
-            val inner = focusForeground(v.context, radiusDp = 20)
+            // a ring in the lettering colour: the button is filled with the accent itself, so an
+            // accent ring could not be seen there and an accent tint only dimmed its words
+            val ring = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(v.context, 3), attrColor(v.context, R.attr.dsmsText, R.color.text_primary))
+                cornerRadius = dp(v.context, 20).toFloat()
+            }
+            val inner = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), ring)
+                addState(intArrayOf(), GradientDrawable().apply { setColor(Color.TRANSPARENT) })
+            }
             v.foreground = android.graphics.drawable.InsetDrawable(inner, 0, dp(v.context, 6), 0, dp(v.context, 6))
             // stop the button's own ripple from ALSO darkening on focus — keep press only
             (v as? com.google.android.material.button.MaterialButton)?.rippleColor =
@@ -362,6 +372,10 @@ object ThemeUtils {
             tv.type <= android.util.TypedValue.TYPE_LAST_COLOR_INT) tv.data
         else ContextCompat.getColor(context, fallbackRes)
     }
+
+    /** The accent as lettering on a focused card: a little lighter in the dark looks, to stay readable. */
+    fun accentLettering(context: Context): Int =
+        accentColor(context).let { if (isNight(context)) mix(it, Color.WHITE, 0.25f) else it }
 
     /** Page behind the cards: a faint accent-tinted grey so white cards show. */
     fun pageColor(context: Context): Int =

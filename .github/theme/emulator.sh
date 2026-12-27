@@ -21,6 +21,13 @@ for ((try=0; try<120; try++)); do
   [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]] && break
   sleep 2
 done
+# The flip phone has real keys, so no bar of on-screen buttons over the bottom of the apps.
+adb root; sleep 3; timeout 60s adb wait-for-device
+adb shell 'setprop qemu.hw.mainkeys 1; setprop sys.boot_completed 0; stop; start'
+for ((try=0; try<120; try++)); do
+  [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]] && break
+  sleep 2
+done
 # Android's own system process can die and start over right after its first boot: wait for a steady one.
 steady=0; was=''
 for ((try=0; try<60 && steady<6; try++)); do
@@ -29,7 +36,6 @@ for ((try=0; try<60 && steady<6; try++)); do
   was=$now; sleep 5
 done
 (( steady == 6 ))
-adb root; sleep 3; timeout 60s adb wait-for-device
 adb shell input keyevent KEYCODE_WAKEUP
 adb shell wm dismiss-keyguard
 adb shell wm size 240x320

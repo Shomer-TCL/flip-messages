@@ -119,6 +119,16 @@ class MessageAdapter(
         return VH(b)
     }
 
+    /** Time and status line under a bubble: readable on whatever is behind the chat. */
+    private fun metaColor(status: Int?): Int {
+        val light = androidx.core.graphics.ColorUtils.calculateLuminance(backdropColor()) > 0.5
+        return when (status) {
+            MsgStatus.FAILED, MsgStatus.CANCELED, MsgStatus.SEND_INTERRUPTED ->
+                if (light) 0xFFB3261E.toInt() else 0xFFFF7B72.toInt()
+            else -> if (light) 0xFF565E6B.toInt() else 0xFF9AA4B2.toInt()
+        }
+    }
+
     override fun getItemCount(): Int = rows.size
 
     override fun onBindViewHolder(holder: VH, position: Int, payloads: MutableList<Any>) {
@@ -134,10 +144,7 @@ class MessageAdapter(
             val status = if (m.isMine) groupAwareStatus(ctx, m) else ""
             holder.b.metaLine.text = if (status.isNotBlank()) "$time \u00B7 $status" else time
             holder.b.metaLine.setTextColor(
-                when (m.status) {
-                    MsgStatus.FAILED, MsgStatus.CANCELED, MsgStatus.SEND_INTERRUPTED -> Color.RED
-                    else -> Color.GRAY
-                }
+                metaColor(m.status)
             )
             holder.b.iconScheduled.visibility =
                 if (MsgStatus.isPendingSchedule(m.status)) View.VISIBLE else View.GONE
@@ -188,7 +195,7 @@ class MessageAdapter(
             holder.b.body.text = m.body
             holder.b.body.textSize = prefs.msgTextSp - 3f
             holder.b.body.setTypeface(null, Typeface.ITALIC)
-            holder.b.body.setTextColor(Color.GRAY)
+            holder.b.body.setTextColor(metaColor(null))
             holder.itemView.setOnClickListener(null)
             holder.itemView.setOnLongClickListener(null)
             return
@@ -594,10 +601,7 @@ class MessageAdapter(
         val status = if (m.isMine) groupAwareStatus(ctx, m) else ""
         holder.b.metaLine.text = if (status.isNotBlank()) "$time \u00B7 $status" else time
         holder.b.metaLine.setTextColor(
-            when (m.status) {
-                MsgStatus.FAILED, MsgStatus.CANCELED, MsgStatus.SEND_INTERRUPTED -> Color.RED
-                else -> Color.GRAY
-            }
+            metaColor(m.status)
         )
         // outgoing details sit with the outgoing side — the accent-bar
         // exception was a leftover from when both directions were left-aligned
@@ -610,11 +614,24 @@ class MessageAdapter(
             val bd = backdropColor()
             val lightBd = androidx.core.graphics.ColorUtils.calculateLuminance(bd) > 0.5
             val c = if (lightBd) 0xFF2E2E36.toInt() else Color.WHITE
-            // focused rows get SHADING only — outlines are reserved for
-            // selection, so the two states read differently at a glance
+            // the shade that keeps the bubble's own edge visible: a lighter row round a grey
+            // bubble, a darker one round a white bubble (no bubble edge to keep: the darker one)
+            val solidBd = androidx.core.graphics.ColorUtils.setAlphaComponent(bd, 255)
+            val bubble = androidx.core.graphics.ColorUtils.compositeColors(effectiveFill, solidBd)
+            val shade = (if (lightBd) listOf(withAlpha(c, 24), withAlpha(Color.WHITE, 150))
+                else listOf(withAlpha(c, 40), withAlpha(c, 14))).maxByOrNull {
+                androidx.core.graphics.ColorUtils.calculateContrast(
+                    bubble, androidx.core.graphics.ColorUtils.compositeColors(it, solidBd))
+                    .let { r -> if (bubble == solidBd) 1.0 else r }
+            }!!
             val focused = GradientDrawable().apply {
                 cornerRadius = dp(10).toFloat()
-                setColor(withAlpha(c, 40))
+                setColor(shade)
+                // a thin ring round the whole row; the thick one round the bubble means selected
+                val accent = ThemeUtils.accentColor(ctx)
+                val seen = androidx.core.graphics.ColorUtils.calculateContrast(
+                    accent, solidBd) >= 3.0
+                setStroke(ThemeUtils.dp(ctx, 2), if (seen) accent else c)
             }
             holder.b.root.background = android.graphics.drawable.StateListDrawable().apply {
                 addState(intArrayOf(android.R.attr.state_focused), focused)

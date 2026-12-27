@@ -24,9 +24,20 @@
    ]
   },
   {
-   "name": "04-chat-bubble-focused",
+   "name": "04-chat-focus-1",
    "keys": [
-    "DPAD_UP",
+    "DPAD_UP"
+   ]
+  },
+  {
+   "name": "04-chat-focus-2",
+   "keys": [
+    "DPAD_UP"
+   ]
+  },
+  {
+   "name": "04-chat-focus-3",
+   "keys": [
     "DPAD_UP"
    ]
   },
@@ -79,7 +90,6 @@
     "DPAD_DOWN",
     "DPAD_DOWN",
     "DPAD_DOWN",
-    "DPAD_DOWN",
     "DPAD_CENTER",
     "sleep 2"
    ]
@@ -102,9 +112,29 @@
    "name": "13-list-pop-up",
    "keys": [
     "BACK",
+    "sleep 1",
+    "DPAD_DOWN",
     "DPAD_DOWN",
     "DPAD_CENTER",
     "sleep 1",
+    "DPAD_DOWN"
+   ]
+  },
+  {
+   "name": "13b-softkey-capture",
+   "start": "am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.settings.SettingsActivity ",
+   "keys": [
+    "sleep 2",
+    "DPAD_DOWN",
+    "DPAD_DOWN",
+    "DPAD_DOWN",
+    "DPAD_DOWN",
+    "DPAD_DOWN",
+    "DPAD_CENTER",
+    "sleep 2",
+    "DPAD_DOWN",
+    "DPAD_CENTER",
+    "sleep 2",
     "DPAD_DOWN"
    ]
   },

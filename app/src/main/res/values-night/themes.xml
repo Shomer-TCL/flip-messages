@@ -17,6 +17,7 @@
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:textColorLink">@color/accent_teal</item>
+        <item name="android:textColorHint">#B6C3D3</item>
         <item name="alertDialogTheme">@style/DSMS.AlertDialog</item>
         <item name="android:alertDialogTheme">@style/DSMS.AlertDialog</item>
         <item name="preferenceTheme">@style/DSMS.PreferenceTheme</item>
