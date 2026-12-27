@@ -1,0 +1,66 @@
+name: Messages key
+
+# Manual only: one look at what the phone's Messages key opens from Phone and Contacts. Nothing is released.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pictures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ANDROID_SERIAL: emulator-5554
+    steps:
+      - name: Put Android SDK command-line tools on PATH
+        run: |
+          for d in "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator"; do
+            printf '%s\n' "$d" >> "$GITHUB_PATH"
+          done
+          mkdir -p "$HOME/.android/avd"
+          printf 'ANDROID_AVD_HOME=%s\n' "$HOME/.android/avd" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: messages
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Shomer-TCL/DumberKit-Phone
+          ref: main
+          path: phone
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Shomer-TCL/DumberKit-Contacts
+          ref: main
+          path: contacts
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build as for a release, signed with a throwaway key
+        run: |
+          sdkmanager 'platforms;android-34' 'platforms;android-36' 'platform-tools' 'build-tools;35.0.0'
+          keytool -genkeypair -keystore "$RUNNER_TEMP/throwaway.jks" -storepass android -keypass android -alias test \
+            -keyalg RSA -keysize 2048 -validity 2 -dname CN=test
+          build() { # directory task apks
+            (cd "$1" && bash ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g "$2")
+            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f 4 "$1"/$3 "$RUNNER_TEMP/$1-aligned.apk"
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign --ks "$RUNNER_TEMP/throwaway.jks" --ks-pass pass:android \
+              --out "$RUNNER_TEMP/$1.apk" "$RUNNER_TEMP/$1-aligned.apk"
+          }
+          build messages :app:assembleRelease 'app/build/outputs/apk/release/*.apk'
+          build phone :app:assembleFossRelease 'app/build/outputs/apk/foss/release/*.apk'
+          build contacts :app:assembleFossRelease 'app/build/outputs/apk/foss/release/*.apk'
+      - name: Press the key everywhere on Android 11
+        run: bash messages/.github/message-key/run.sh "$RUNNER_TEMP/messages.apk" "$RUNNER_TEMP/phone.apk" "$RUNNER_TEMP/contacts.apk" "$RUNNER_TEMP/key"
+      - name: Keep the pictures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: message-key
+          path: ${{ runner.temp }}/key
+          if-no-files-found: ignore

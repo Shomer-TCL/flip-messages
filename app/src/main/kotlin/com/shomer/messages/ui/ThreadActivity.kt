@@ -51,6 +51,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     companion object {
         const val EXTRA_CONVO_ID = "convo_id"
         const val EXTRA_FROM_ALERT = "from_alert"
+        /** Opened to write to this number: land in the text box even when messages are waiting to be read. */
+        const val EXTRA_AT_BOX = "at_box"
         /** Pause between forwarded messages (and between chats). */
         const val FORWARD_GAP_MS = 1000L
         private const val REQ_CHAT_BG = 207
@@ -98,6 +100,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private var submitting = false
     private var stagingJob: kotlinx.coroutines.Job? = null
     private var draftGeneration: Long? = null
+    /** The draft as this screen last wrote it, see [takeNewerDraft]. */
+    private var writtenDraft: com.shomer.messages.util.Prefs.StoredDraft? = null
     private var clearText: ClearText? = null
     private val holdToRecord = HoldToRecord(
         this,
@@ -345,11 +349,35 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 target > 0 -> loadAround(target, explicit = true)
                 // unread waiting: land on the first one (top of the screen),
                 // loading the page around it even in a very long thread
-                firstUnread > 0 && !hadShared -> loadAround(firstUnread)
+                firstUnread > 0 && !hadShared && !intent.getBooleanExtra(EXTRA_AT_BOX, false) -> loadAround(firstUnread)
                 else -> loadLatest(focusBottom = true)
             }
             scheduleMarkRead()
         }
+    }
+
+    override fun onRestart() {
+        super.onRestart()
+        takeNewerDraft()
+    }
+
+    /**
+     * The same chat can also be open over Phone or Contacts. What was written or sent there since this screen was
+     * left is the draft now; without this, the older text here would be saved over it on the way out.
+     */
+    private fun takeNewerDraft() {
+        val written = writtenDraft ?: return
+        if (submitting || stagingJob?.isActive == true) return
+        val now = prefs.storedDraft(convoId)
+        if (now == written) return
+        draftGeneration = now.generation
+        writtenDraft = now
+        replySelection = null
+        binding.composeInput.setText(now.text)
+        binding.composeInput.setSelection(now.start, now.end)
+        pendingAttachments.clear()
+        pendingAttachments.addAll(DraftPrompt.decode(now.attachments))
+        updateAttachmentChip()
     }
 
     override fun onStart() {
@@ -900,6 +928,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         val threadId = convoId
         if (!prefs.saveDraftSnapshot(threadId, generation, text, DraftPrompt.encode(pendingAttachments.toList()),
                 input.selectionStart, input.selectionEnd)) return
+        writtenDraft = prefs.storedDraft(threadId)
         repo.scope.launch { repo.refreshDraftPreview(threadId) }
     }
 

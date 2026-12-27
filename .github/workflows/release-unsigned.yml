@@ -8,10 +8,10 @@ on:
     inputs:
       tag:
         description: Tag the release will get when it is published
-        default: 'v0.1.6'
+        default: 'v0.1.7'
       title:
         description: Release title
-        default: '0.1.6'
+        default: '0.1.7'
 
 permissions:
   contents: write

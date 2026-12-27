@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# run.sh <messages.apk> <phone.apk> <contacts.apk> <outdir>: a throwaway Android 11 phone of the flip phone's size with
+# the three apps and made-up people; message_key.py then presses the Messages key everywhere and keeps pictures.
+set -euo pipefail
+trap 'echo "run.sh: line $LINENO failed: $BASH_COMMAND" >&2' ERR
+out=$4 here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$out"
+image='system-images;android-30;default;x86_64'
+sdkmanager 'emulator' "$image" >/dev/null
+echo no | avdmanager create avd --name key --package "$image" --device pixel_2 --force
+sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost "$AGENT_TOOLSDIRECTORY/CodeQL"
+sudo chgrp "$(id -gn)" /dev/kvm; sudo chmod g+rw /dev/kvm
+emulator -avd key -port 5554 -accel on -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -memory 2048 \
+  -no-snapshot -wipe-data >"$out/emulator.log" 2>&1 &
+emulator_pid=$!
+trap 'timeout 20 adb logcat -d -b crash > "$out/crash.log" || true; timeout 20 adb logcat -d > "$out/logcat.log" || true; kill $emulator_pid 2>/dev/null || true' EXIT
+booted() { for ((try=0; try<120; try++)); do [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]] && return; sleep 2; done; return 1; }
+timeout 180s adb wait-for-device; booted
+adb root; sleep 3; timeout 60s adb wait-for-device
+# real keys, so no bar of on-screen buttons
+adb shell 'setprop qemu.hw.mainkeys 1; setprop sys.boot_completed 0; stop; start'; booted
+steady=0; was=''
+for ((try=0; try<60 && steady<6; try++)); do
+  now=$(adb shell pidof system_server | tr -d '\r' || true)
+  if [[ -n $now && $now == "$was" ]]; then steady=$((steady+1)); else steady=0; fi
+  was=$now; sleep 5
+done
+adb shell input keyevent KEYCODE_WAKEUP; adb shell wm dismiss-keyguard
+adb shell wm size 240x320; adb shell wm density 120
+for setting in window_animation_scale transition_animation_scale animator_duration_scale; do adb shell settings put global "$setting" 0; done
+adb shell settings put secure show_ime_with_hard_keyboard 0
+for apk in "$1" "$2" "$3"; do adb install -g "$apk"; done
+adb shell cmd role add-role-holder android.app.role.DIALER com.shomer.phone
+adb shell cmd role add-role-holder android.app.role.SMS com.shomer.messages
+# on the phone only Shomer Messages answers the key
+for app in com.android.dialer com.android.contacts com.android.messaging com.android.email; do adb shell pm disable-user --user 0 "$app" || true; done
+for ime in $(adb shell ime list -s | tr -d '\r'); do adb shell ime disable "$ime"; done
+raw=content://com.android.contacts/raw_contacts data=content://com.android.contacts/data
+row() { adb shell "content insert --uri $data --bind raw_contact_id:i:$1 --bind mimetype:s:vnd.android.cursor.item/$2 $3"; }
+person() { # name number [second number]
+  adb shell "content insert --uri $raw --bind account_type:n: --bind account_name:n:"
+  id=$(adb shell "content query --uri $raw --projection _id" | grep -o '_id=[0-9]*' | cut -d= -f2 | sort -n | tail -1)
+  row "$id" name "--bind data1:s:$1"; row "$id" phone_v2 "--bind data1:s:$2 --bind data2:i:2"
+  [[ -z ${3:-} ]] || row "$id" phone_v2 "--bind data1:s:$3 --bind data2:i:3"
+}
+person Aaron 2025550101 2025550109; person Berel 2025550102; person Chaim 2025550103; person Dovid 2025550104
+adb shell "content update --uri $raw --bind starred:i:1 --where _id=2"
+adb shell "content insert --uri content://com.android.contacts/groups --bind title:s:Family --bind account_type:n: --bind account_name:n:"
+group=$(adb shell "content query --uri content://com.android.contacts/groups --projection _id:title" | grep Family | grep -o '_id=[0-9]*' | cut -d= -f2 | tail -1)
+row 2 group_membership "--bind data1:i:$group"; row 4 group_membership "--bind data1:i:$group"
+now=$(adb shell date +%s)
+call() { adb shell "content insert --uri content://call_log/calls --bind number:s:$1 --bind presentation:i:1 --bind type:i:$2 --bind date:l:$(( (now - $3 * 60) * 1000 )) --bind duration:i:20 --bind new:i:0 --bind is_read:i:1"; }
+call 2025550102 1 5; call 2025550199 2 40; call 2025550104 2 60
+adb shell am start -W -n com.shomer.messages/.ui.MainActivity; sleep 6
+for text in One Two Three Four Five Six Seven Eight; do adb emu sms send 2025550102 "$text unread"; sleep 1; done
+sleep 3
+python3 "$here/message_key.py" "$out"

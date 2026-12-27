@@ -39,6 +39,12 @@
         android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
 
+    <!-- Only Messages may ask Phone and Contacts which number is on screen when the Messages key is pressed. -->
+    <permission
+        android:name="com.shomer.messages.permission.MESSAGE_KEY"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.shomer.messages.permission.MESSAGE_KEY" />
+
     <uses-feature
         android:name="android.hardware.touchscreen"
         android:required="false" />
@@ -135,9 +141,18 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.APP_MESSAGING" />
             </intent-filter>
-            <!-- The Flip's Messages key: the stock framework sends its own key code (MESSENGER) to the removed
-                 com.android.mms only. Mapped to ENVELOPE in the ROM's keylayout, Android opens the APP_EMAIL app,
-                 from anywhere: that is this screen. -->
+        </activity>
+
+        <!-- The Flip's Messages key: the stock framework sends its own key code (MESSENGER) to the removed
+             com.android.mms only. Mapped to ENVELOPE in the ROM's keylayout, Android opens the APP_EMAIL app,
+             from anywhere: that is this one. It asks Phone and Contacts for a number first. -->
+        <activity
+            android:name=".ui.MessageKeyActivity"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="com.shomer.messages.key">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.DEFAULT" />

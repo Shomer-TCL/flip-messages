@@ -607,7 +607,8 @@ class ComposeActivity : BaseActivity() {
         lifecycleScope.launch {
             val convo = repo.getOrCreateConversation(listOf(number))
             startActivity(Intent(this@ComposeActivity, ThreadActivity::class.java)
-                .putExtra(ThreadActivity.EXTRA_CONVO_ID, convo.id))
+                .putExtra(ThreadActivity.EXTRA_CONVO_ID, convo.id)
+                .putExtra(ThreadActivity.EXTRA_AT_BOX, true))
             finish()
             overridePendingTransition(0, 0)
         }
