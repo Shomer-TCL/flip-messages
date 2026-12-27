@@ -830,6 +830,17 @@ private fun groupAwareStatus(
     else parts.joinToString("  \u00b7  ")
 }
 
+/** The sent bubble in the light looks: enough of the accent to stand out from the chat page, less of
+ *  it for deep accents, so the dark text on it always stays readable. */
+private fun sentTint(accent: Int, base: Int): Int {
+    var alpha = 110
+    while (true) {
+        val fill = androidx.core.graphics.ColorUtils.compositeColors(withAlpha(accent, alpha), base)
+        if (alpha <= 56 || androidx.core.graphics.ColorUtils.calculateLuminance(fill) >= 0.5) return fill
+        alpha -= 6
+    }
+}
+
 private fun bubbleFillColor(
     ctx: android.content.Context, isMine: Boolean, accent: Int,
     senderKey: String? = null
@@ -862,8 +873,7 @@ private fun bubbleFillColor(
     }
     // ALWAYS opaque: translucent fills let a busy chat background bleed
     // through the text — composite the tint over the surface instead
-    return if (isMine) androidx.core.graphics.ColorUtils
-        .compositeColors(withAlpha(accent, 56), base)
+    return if (isMine) sentTint(accent, base)
     else androidx.core.graphics.ColorUtils.compositeColors(
         ThemeUtils.attrColor(ctx, R.attr.dsmsBubbleOther, R.color.bubble_other),
         base

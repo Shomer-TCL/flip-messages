@@ -17,6 +17,18 @@
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:textColorLink">@color/accent_teal</item>
         <item name="alertDialogTheme">@style/DSMS.AlertDialog</item>
+        <item name="preferenceTheme">@style/DSMS.PreferenceTheme</item>
+        <!-- This style replaces the one in values/ whole, so every dsms* colour the layouts ask
+             for has to be here too: without them Dark (and Follow system on a dark phone) crashed
+             on every screen. -->
+        <item name="dsmsText">@color/text_primary</item>
+        <item name="dsmsSurface">@color/dialog_surface</item>
+        <item name="dsmsDivider">@color/divider</item>
+        <item name="dsmsBubbleOther">@color/bubble_other</item>
+        <item name="dsmsPill">@color/compose_pill</item>
+        <item name="dsmsRim">@color/dialog_rim</item>
+        <item name="dsmsTextDisabled">@color/dialog_text_disabled</item>
+        <item name="dsmsFocusFill">@color/focus_fill</item>
     </style>
 
     <style name="DSMS.AlertDialog" parent="ThemeOverlay.AppCompat.Dialog.Alert">
