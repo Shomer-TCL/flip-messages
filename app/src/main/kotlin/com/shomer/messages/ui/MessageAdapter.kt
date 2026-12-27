@@ -854,7 +854,7 @@ private fun bubbleFillColor(
     val pal = ThemeUtils.palette(ctx)
     if (night) {
         if (pal != null) return if (isMine) pal.bubbleMine else pal.bubbleOther
-        return if (isMine) 0xFF1B998B.toInt() else 0xFF12325A.toInt()
+        return if (isMine) 0xFF12766B.toInt() else 0xFF12325A.toInt()
     }
     // Paper (light full theme): tints sit on its warm surface, not white
     val base = pal?.surface ?: Color.WHITE
@@ -873,7 +873,7 @@ private fun bubbleFillColor(
     }
     // ALWAYS opaque: translucent fills let a busy chat background bleed
     // through the text — composite the tint over the surface instead
-    return if (isMine) sentTint(accent, base)
+    return if (isMine) sentTint(if (accent == ThemeUtils.accentColor(ctx)) ThemeUtils.tintColor(ctx) else accent, base)
     else androidx.core.graphics.ColorUtils.compositeColors(
         ThemeUtils.attrColor(ctx, R.attr.dsmsBubbleOther, R.color.bubble_other),
         base

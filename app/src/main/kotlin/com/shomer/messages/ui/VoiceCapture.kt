@@ -44,7 +44,10 @@ internal class VoiceCapture(
     private val mime = when (format) { "amr" -> "audio/amr"; "3gp" -> "audio/3gpp"; else -> "audio/mp4" }
     private val stamp = SimpleDateFormat("MMdd-HHmmss", Locale.US).format(Date())
 
-    fun start() { worker.execute { open() } }
+    fun start() {
+        takes.incrementAndGet()
+        worker.execute { open() }
+    }
 
     fun seal() {
         intent.requestSeal()
@@ -164,10 +167,15 @@ internal class VoiceCapture(
             if (!intent.discarded()) onFinished(this, clip, seconds,
                 if (clip != null) null else if (completion == VoiceCaptureIntent.Completion.INTERRUPTED || silenced) Failure.INTERRUPTED else failure ?: Failure.SHORT)
             else delete(clip)
+            takes.decrementAndGet()
         }
     }
 
     companion object {
+        private val takes = java.util.concurrent.atomic.AtomicInteger()
+        /** From the start of a take until its clip was handed over. */
+        val live: Boolean get() = takes.get() > 0
+
         private const val MAX_DURATION_MS = 180_000L
         // Serial across both entry points, so the microphone cannot be opened by a new
         // take while a canceled take is still unwinding its native startup or cleanup.

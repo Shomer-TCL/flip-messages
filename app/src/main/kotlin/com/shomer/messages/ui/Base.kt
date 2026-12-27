@@ -305,6 +305,24 @@ object ThemeUtils {
     fun cardColor(context: Context): Int =
         palette(context)?.surface ?: ContextCompat.getColor(context, R.color.dialog_surface)
 
+    /** The theme to draw with. Follow system is Shomer Dark on a dark phone and the light look
+     *  on a light one; every other choice is itself. */
+    fun look(context: Context): String = Prefs.get(context).theme.let {
+        if (it != "system") it else if (isNight(context)) "shomer" else "light"
+    }
+
+    /** Dark or light, as the theme choice and the phone's setting ask for it right now. */
+    fun wantsNight(context: Context): Boolean = when (nightModeFor(Prefs.get(context).theme)) {
+        AppCompatDelegate.MODE_NIGHT_YES -> true
+        AppCompatDelegate.MODE_NIGHT_NO -> false
+        else -> isNight(context.applicationContext ?: context)
+    }
+
+    /** For large washes of the accent (sent bubble, header bar). In the light look Shomer blue is
+     *  a deeper blue for lettering and rings; the washes keep the brighter one. */
+    fun tintColor(context: Context): Int =
+        if (Prefs.get(context).accent == "shomer") Color.rgb(0x3D, 0x8B, 0xFF) else accentColor(context)
+
     /** "Black (AMOLED)" theme: dark mode with a pure black page. */
     fun isBlack(context: Context): Boolean =
         Prefs.get(context).theme == "black" && isNight(context)
@@ -317,7 +335,7 @@ object ThemeUtils {
 
     fun palette(context: Context): Palette? {
         fun c(h: String) = Color.parseColor(h)
-        return when (Prefs.get(context).theme) {
+        return when (look(context)) {
         "shomer" -> Palette(c("#0B0E13"), c("#161B22"), c("#F2F4F7"), c("#1E2A3C"), c("#24426E"))
         "graphite" -> Palette(c("#191F27"), c("#252D38"), c("#F0F3F7"), c("#303B48"), c("#3C4B5D"))
         "dusk" -> Palette(c("#24212C"), c("#302C3B"), c("#F4EFF7"), c("#3D354A"), c("#50445F"))
@@ -326,12 +344,13 @@ object ThemeUtils {
         }
     }
 
-    /** ThemeFull_* overlay for the theme pref, 0 for Light/Dark/System. */
+    /** ThemeFull_* overlay for the theme pref, 0 for Light. */
     fun fullThemeStyle(theme: String): Int = when (theme) {
         "shomer" -> R.style.ThemeFull_Shomer
         "graphite" -> R.style.ThemeFull_Graphite
         "dusk" -> R.style.ThemeFull_Dusk
         "linen" -> R.style.ThemeFull_Linen
+        "dark" -> R.style.ThemeFull_Dark
         else -> 0
     }
 
@@ -353,7 +372,7 @@ object ThemeUtils {
      *  mode both ends are darkened (night accents are light) so the white
      *  title stays readable. */
     fun headerColors(context: Context): IntArray {
-        val a = accentColor(context)
+        val a = tintColor(context)
         return if (isNight(context))
             intArrayOf(mix(a, Color.BLACK, 0.62f), mix(a, Color.BLACK, 0.40f))
         else intArrayOf(mix(a, Color.BLACK, 0.40f), mix(a, Color.BLACK, 0.08f))
@@ -542,7 +561,40 @@ abstract class BaseActivity : AppCompatActivity() {
             // (the old floor of 120 silently cancelled every reduction there)
             config.densityDpi = (config.densityDpi * p.appZoom).toInt().coerceAtLeast(60)
         }
+        val night = ThemeUtils.wantsNight(newBase)
+        val nightBits = if (night) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+        config.uiMode = (config.uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or nightBits
         super.attachBaseContext(newBase.createConfigurationContext(config))
+        // Android shares resources between screens. One that was open while the phone went dark or
+        // light may have left them on the other look: put them right before anything is drawn.
+        if (ThemeUtils.isNight(this) != night) {
+            val exact = Configuration(resources.configuration)
+            exact.uiMode = (exact.uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or nightBits
+            @Suppress("DEPRECATION")
+            resources.updateConfiguration(exact, resources.displayMetrics)
+        }
+    }
+
+    /** False for a screen that looks the same in every theme. */
+    protected open val followsTheme: Boolean get() = true
+    private var builtNight = false
+    private var rebuilding = false
+
+    /** The phone went dark or light, or another theme was picked: draw this screen anew. It waits
+     *  while a pop-up is open over the screen or a voice note is being recorded, so that neither
+     *  the typing in a pop-up nor the recording is lost; the screen's own text is saved by it. */
+    fun rebuildIfThemeChanged() {
+        if (rebuilding || !followsTheme || isFinishing || isDestroyed || builtThemeGeneration == -1) return
+        if (builtThemeGeneration == ThemeUtils.themeGeneration && builtNight == ThemeUtils.wantsNight(this)) return
+        if (VoiceCapture.live) { window.decorView.postDelayed({ rebuildIfThemeChanged() }, 500); return }
+        if (!hasWindowFocus()) return
+        rebuilding = true
+        recreate()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        window.decorView.post { rebuildIfThemeChanged() }
     }
 
     /** Theme generation this screen was built with (see ThemeUtils). */
@@ -552,11 +604,12 @@ abstract class BaseActivity : AppCompatActivity() {
         prefs = Prefs.get(this)
         ThemeUtils.applyNightMode(this)   // no-op when attachBaseContext already did it
         builtThemeGeneration = ThemeUtils.themeGeneration
+        builtNight = ThemeUtils.wantsNight(this)
         val accent = prefs.accent
         if (accent != "system") {
             theme.applyStyle(ThemeUtils.accentOverlay(this), true)
         }
-        ThemeUtils.fullThemeStyle(prefs.theme).takeIf { it != 0 }?.let { theme.applyStyle(it, true) }
+        ThemeUtils.fullThemeStyle(ThemeUtils.look(this)).takeIf { it != 0 }?.let { theme.applyStyle(it, true) }
         // before any content, so TCL's MenuBar is never added (also below API 29)
         com.shomer.messages.util.TclMenuBar.beforeContent(this)
         super.onCreate(savedInstanceState)
@@ -625,8 +678,9 @@ abstract class BaseActivity : AppCompatActivity() {
         com.shomer.messages.util.ClipboardGuard.onActivityStarted()
         // theme or accent changed while this screen was in the background:
         // rebuild it now so it can't show a mix of old and new colors
-        if (builtThemeGeneration != -1 && builtThemeGeneration != ThemeUtils.themeGeneration) {
-            builtThemeGeneration = ThemeUtils.themeGeneration
+        if (followsTheme && !rebuilding && builtThemeGeneration != -1 && !VoiceCapture.live &&
+            (builtThemeGeneration != ThemeUtils.themeGeneration || builtNight != ThemeUtils.wantsNight(this))) {
+            rebuilding = true
             recreate()
         }
     }
@@ -644,7 +698,7 @@ abstract class BaseActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) softkeys?.cancelKeyPresses()
+        if (!hasFocus) softkeys?.cancelKeyPresses() else rebuildIfThemeChanged()
     }
 
     override fun onPause() {

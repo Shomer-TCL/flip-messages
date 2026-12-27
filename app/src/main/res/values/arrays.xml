@@ -36,11 +36,11 @@
     </string-array>
 
     <string-array name="theme_entries">
-        <item>Shomer</item><item>Follow system</item><item>Light</item><item>Dark</item>
+        <item>Follow system</item><item>Shomer Light</item><item>Shomer Dark</item><item>Dark</item>
         <item>Graphite</item><item>Dusk</item><item>Linen</item>
     </string-array>
     <string-array name="theme_values">
-        <item>shomer</item><item>system</item><item>light</item><item>dark</item>
+        <item>system</item><item>light</item><item>shomer</item><item>dark</item>
         <item>graphite</item><item>dusk</item><item>linen</item>
     </string-array>
 

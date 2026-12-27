@@ -126,7 +126,7 @@
         <!-- ==================== Activities ==================== -->
 
         <activity
-            android:name=".ui.MainActivity"
+            android:name=".ui.MainActivity" android:configChanges="uiMode"
             android:exported="true"
             android:launchMode="singleTask">
             <intent-filter>
@@ -146,12 +146,12 @@
         </activity>
 
         <activity
-            android:name=".ui.ThreadActivity"
+            android:name=".ui.ThreadActivity" android:configChanges="uiMode"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
         <activity
-            android:name=".ui.ComposeActivity"
+            android:name=".ui.ComposeActivity" android:configChanges="uiMode"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
@@ -200,25 +200,25 @@
             </intent-filter>
         </activity>
 
-        <activity android:name=".ui.MediaViewerActivity" android:exported="false" />
-        <activity android:name=".ui.SettingsSearchActivity" android:exported="false" />
-        <activity android:name=".ui.SimMessagesActivity" android:exported="false" />
-        <activity android:name=".ui.SearchActivity" android:exported="false" />
-        <activity android:name=".ui.settings.SettingsActivity" android:exported="true">
+        <activity android:name=".ui.MediaViewerActivity" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".ui.SettingsSearchActivity" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".ui.SimMessagesActivity" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".ui.SearchActivity" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".ui.settings.SettingsActivity" android:configChanges="uiMode" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.NOTIFICATION_PREFERENCES" />
             </intent-filter>
         </activity>
-        <activity android:name=".ui.settings.KeywordsActivity" android:exported="false" />
-        <activity android:name=".ui.settings.RecycleBinActivity" android:exported="false" />
-        <activity android:name=".ui.settings.HiddenConversationsActivity" android:exported="false" />
-        <activity android:name=".ui.settings.BlockedMessagesActivity" android:exported="false" />
-        <activity android:name=".ui.settings.ChatFilterActivity" android:exported="false" />
-        <activity android:name=".ui.settings.ChatFilterListActivity" android:exported="false" />
-        <activity android:name=".ui.settings.FilteredChatsActivity" android:exported="false" />
-        <activity android:name=".ui.settings.SoftkeyConfigActivity" android:exported="false" />
+        <activity android:name=".ui.settings.KeywordsActivity" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".ui.settings.RecycleBinActivity" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".ui.settings.HiddenConversationsActivity" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".ui.settings.BlockedMessagesActivity" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".ui.settings.ChatFilterActivity" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".ui.settings.ChatFilterListActivity" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".ui.settings.FilteredChatsActivity" android:configChanges="uiMode" android:exported="false" />
+        <activity android:name=".ui.settings.SoftkeyConfigActivity" android:configChanges="uiMode" android:exported="false" />
 
         <!-- ==================== Default SMS app: required components ==================== -->
 

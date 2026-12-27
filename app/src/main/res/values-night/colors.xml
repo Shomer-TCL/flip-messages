@@ -3,6 +3,9 @@
     <color name="text_primary">#E8EEF5</color>
     <color name="bubble_other">#22FFFFFF</color>
 
+    <color name="accent_shomer">#3D8BFF</color>
+    <!-- before the theme choice is read: the page of Shomer Dark -->
+    <color name="first_frame">#0B0E13</color>
     <color name="accent_blue">#64B5F6</color>
     <color name="accent_teal">#1B998B</color>
     <color name="accent_green">#81C784</color>

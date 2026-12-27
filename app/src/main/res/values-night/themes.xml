@@ -13,10 +13,12 @@
         <item name="colorOnSurface">@color/text_primary</item>
         <item name="android:colorBackground">@color/window_background_app</item>
         <item name="android:statusBarColor">@color/window_background_app</item>
+        <item name="android:windowBackground">@color/first_frame</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:textColorLink">@color/accent_teal</item>
         <item name="alertDialogTheme">@style/DSMS.AlertDialog</item>
+        <item name="android:alertDialogTheme">@style/DSMS.AlertDialog</item>
         <item name="preferenceTheme">@style/DSMS.PreferenceTheme</item>
         <!-- This style replaces the one in values/ whole, so every dsms* colour the layouts ask
              for has to be here too: without them Dark (and Follow system on a dark phone) crashed
@@ -30,16 +32,6 @@
         <item name="dsmsTextDisabled">@color/dialog_text_disabled</item>
         <item name="dsmsFocusFill">@color/focus_fill</item>
     </style>
-
-    <style name="DSMS.AlertDialog" parent="ThemeOverlay.AppCompat.Dialog.Alert">
-        <item name="buttonBarPositiveButtonStyle">@style/DSMS.DialogButton</item>
-        <item name="buttonBarNegativeButtonStyle">@style/DSMS.DialogButton</item>
-        <item name="buttonBarNeutralButtonStyle">@style/DSMS.DialogButton</item>
-        <item name="android:listChoiceBackgroundIndicator">@drawable/bg_focus_row</item>
-    </style>
-
-    <style name="DSMS.DialogButton" parent="Widget.AppCompat.Button.ButtonBar.AlertDialog">
-        <item name="android:background">@drawable/bg_focus_pill</item>
-        <item name="android:textColor">?attr/colorPrimary</item>
-    </style>
+    <!-- DSMS.AlertDialog and DSMS.DialogButton are not repeated here: the ones in values/ take
+         their colours from the theme, and a shorter night copy left chosen rows invisible. -->
 </resources>

@@ -3,7 +3,9 @@
     <color name="text_primary">#DE12325A</color>
     <color name="bubble_other">#4D2A4A70</color>
 
-    <color name="accent_shomer">#3D8BFF</color>
+    <!-- lettering, rings and buttons on light pages; bubbles and header use ThemeUtils.tintColor -->
+    <color name="accent_shomer">#1F5FBF</color>
+    <color name="first_frame">#D9E6F2</color>
     <color name="accent_blue">#1565C0</color>
     <color name="accent_teal">#1B998B</color>
     <color name="accent_green">#2E7D32</color>

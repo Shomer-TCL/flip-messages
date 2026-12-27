@@ -1,0 +1,217 @@
+{
+ "setup": [],
+ "screens": [
+  {
+   "name": "01-list",
+   "start": "am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.MainActivity ",
+   "keys": [
+    "sleep 3",
+    "DPAD_DOWN"
+   ]
+  },
+  {
+   "name": "02-list-menu",
+   "keys": [
+    "SOFT_LEFT",
+    "DPAD_DOWN"
+   ]
+  },
+  {
+   "name": "03-chat",
+   "start": "am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.ThreadActivity --el convo_id 1",
+   "keys": [
+    "sleep 3"
+   ]
+  },
+  {
+   "name": "04-chat-bubble-focused",
+   "keys": [
+    "DPAD_UP",
+    "DPAD_UP"
+   ]
+  },
+  {
+   "name": "05-typing",
+   "start": "am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.ThreadActivity --el convo_id 1",
+   "keys": [
+    "sleep 2",
+    "sh:input text typed%swords",
+    "sleep 1"
+   ]
+  },
+  {
+   "name": "06-typing-after-switch",
+   "keys": [
+    "sh:if cmd uimode night | grep -q yes; then cmd uimode night no; else cmd uimode night yes; fi",
+    "sleep 4"
+   ]
+  },
+  {
+   "name": "07-switched-back-menu",
+   "keys": [
+    "sh:if cmd uimode night | grep -q yes; then cmd uimode night no; else cmd uimode night yes; fi",
+    "sleep 4",
+    "SOFT_LEFT",
+    "DPAD_DOWN"
+   ]
+  },
+  {
+   "name": "08-compose",
+   "start": "am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.ComposeActivity ",
+   "keys": [
+    "sleep 2"
+   ]
+  },
+  {
+   "name": "09-settings",
+   "start": "am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.settings.SettingsActivity ",
+   "keys": [
+    "sleep 2",
+    "DPAD_DOWN"
+   ]
+  },
+  {
+   "name": "10-appearance",
+   "start": "am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.settings.SettingsActivity ",
+   "keys": [
+    "sleep 2",
+    "DPAD_DOWN",
+    "DPAD_DOWN",
+    "DPAD_DOWN",
+    "DPAD_DOWN",
+    "DPAD_DOWN",
+    "DPAD_CENTER",
+    "sleep 2"
+   ]
+  },
+  {
+   "name": "11-theme-picker",
+   "keys": [
+    "DPAD_CENTER",
+    "sleep 1"
+   ]
+  },
+  {
+   "name": "12-theme-picker-moved",
+   "keys": [
+    "DPAD_DOWN",
+    "DPAD_DOWN"
+   ]
+  },
+  {
+   "name": "13-list-pop-up",
+   "keys": [
+    "BACK",
+    "DPAD_DOWN",
+    "DPAD_CENTER",
+    "sleep 1",
+    "DPAD_DOWN"
+   ]
+  },
+  {
+   "name": "14-password",
+   "start": "am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.settings.ChatFilterActivity ",
+   "keys": [
+    "sleep 2"
+   ]
+  },
+  {
+   "name": "15-password-typed",
+   "keys": [
+    "sh:input text 2580",
+    "sleep 1"
+   ]
+  },
+  {
+   "name": "16-password-again",
+   "keys": [
+    "DPAD_CENTER",
+    "sleep 2"
+   ]
+  },
+  {
+   "name": "17-filter",
+   "keys": [
+    "sh:input text 2580",
+    "DPAD_CENTER",
+    "sleep 3",
+    "DPAD_DOWN"
+   ]
+  },
+  {
+   "name": "18-filter-mode",
+   "keys": [
+    "DPAD_UP",
+    "DPAD_CENTER",
+    "sleep 1"
+   ]
+  },
+  {
+   "name": "19-search",
+   "start": "am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.SearchActivity ",
+   "keys": [
+    "sleep 1",
+    "sh:input text order",
+    "DPAD_CENTER",
+    "sleep 3"
+   ]
+  },
+  {
+   "name": "20-blocked",
+   "start": "am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.settings.BlockedMessagesActivity ",
+   "keys": [
+    "sleep 2"
+   ]
+  },
+  {
+   "name": "3-theme-dark",
+   "keys": [
+    "sh:am force-stop com.shomer.messages.debug",
+    "sh:sed -i 's#name=\"theme\">system<#name=\"theme\">dark<#' /data/data/com.shomer.messages.debug/shared_prefs/com.shomer.messages.debug_preferences.xml",
+    "sh:am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.ThreadActivity --el convo_id 1",
+    "sleep 3",
+    "DPAD_UP"
+   ]
+  },
+  {
+   "name": "3-theme-graphite",
+   "keys": [
+    "sh:am force-stop com.shomer.messages.debug",
+    "sh:sed -i 's#name=\"theme\">dark<#name=\"theme\">graphite<#' /data/data/com.shomer.messages.debug/shared_prefs/com.shomer.messages.debug_preferences.xml",
+    "sh:am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.ThreadActivity --el convo_id 1",
+    "sleep 3",
+    "DPAD_UP"
+   ]
+  },
+  {
+   "name": "3-theme-dusk",
+   "keys": [
+    "sh:am force-stop com.shomer.messages.debug",
+    "sh:sed -i 's#name=\"theme\">graphite<#name=\"theme\">dusk<#' /data/data/com.shomer.messages.debug/shared_prefs/com.shomer.messages.debug_preferences.xml",
+    "sh:am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.ThreadActivity --el convo_id 1",
+    "sleep 3",
+    "DPAD_UP"
+   ]
+  },
+  {
+   "name": "3-theme-linen",
+   "keys": [
+    "sh:am force-stop com.shomer.messages.debug",
+    "sh:sed -i 's#name=\"theme\">dusk<#name=\"theme\">linen<#' /data/data/com.shomer.messages.debug/shared_prefs/com.shomer.messages.debug_preferences.xml",
+    "sh:am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.ThreadActivity --el convo_id 1",
+    "sleep 3",
+    "DPAD_UP"
+   ]
+  },
+  {
+   "name": "4-follow-again",
+   "keys": [
+    "sh:am force-stop com.shomer.messages.debug",
+    "sh:sed -i 's#name=\"theme\">linen<#name=\"theme\">system<#' /data/data/com.shomer.messages.debug/shared_prefs/com.shomer.messages.debug_preferences.xml",
+    "sh:am start -W -f 0x18008000 -n com.shomer.messages.debug/com.shomer.messages.ui.ThreadActivity --el convo_id 1",
+    "sleep 3",
+    "DPAD_UP"
+   ]
+  }
+ ]
+}

@@ -672,8 +672,8 @@ class SettingsActivity : BaseActivity() {
 
         private fun themeDot(v: String): Pair<Int, Int> = when (v) {
             // (fill, ring): page colour of the theme, ring = its surface/text
-            "light" -> 0xFFF4F4F6.toInt() to 0xFF9E9E9E.toInt()
-            "dark" -> 0xFF2A2A2E.toInt() to 0xFF9E9E9E.toInt()
+            "light" -> 0xFFD9E6F2.toInt() to 0xFF1F5FBF.toInt()
+            "dark" -> 0xFF0B2545.toInt() to 0xFF9E9E9E.toInt()
             "shomer" -> 0xFF0B0E13.toInt() to 0xFF3D8BFF.toInt()
             "graphite" -> 0xFF191F27.toInt() to 0xFFB6C3D3.toInt()
             "dusk" -> 0xFF24212C.toInt() to 0xFFC5B7CE.toInt()
@@ -688,8 +688,7 @@ class SettingsActivity : BaseActivity() {
         }
 
         /** Theme picker: a dot in each theme's colours, opens on the current
-         *  one. Applies at once: AppCompat rebuilds every screen when light/
-         *  dark changes; the generation bump rebuilds the rest. */
+         *  one. Applies at once: the generation bump rebuilds every screen. */
         private fun showThemePicker() {
             val ctx = requireContext()
             val prefs = com.shomer.messages.util.Prefs.get(ctx)
@@ -730,9 +729,9 @@ class SettingsActivity : BaseActivity() {
                     prefs.sp.edit().putString("theme", v).apply()
                     val act = requireActivity()
                     com.shomer.messages.ui.ThemeUtils.bumpThemeGeneration()
-                    val before = androidx.appcompat.app.AppCompatDelegate.getDefaultNightMode()
                     com.shomer.messages.ui.ThemeUtils.applyNightModeValue(v)
-                    if (androidx.appcompat.app.AppCompatDelegate.getDefaultNightMode() == before) act.recreate()
+                    // now, or as soon as this pop-up is gone
+                    (act as com.shomer.messages.ui.BaseActivity).rebuildIfThemeChanged()
                 }
                 .setNegativeButton(android.R.string.cancel, null)
                 .show()

@@ -9,11 +9,19 @@ class Prefs(context: Context) {
     val sp: SharedPreferences = PreferenceManager.getDefaultSharedPreferences(context)
 
     init {
-        // Shomer modern look (modern-1): once, move every install to the
-        // Shomer theme and Shomer blue. The user can pick another after.
+        // Shomer blue for installs from before the Shomer look. The user can pick another after.
         if (!sp.getBoolean("shomer_modern_applied", false)) {
-            sp.edit().putString("theme", "shomer").putString("accent", "shomer")
+            sp.edit().putString("theme", "system").putString("accent", "shomer")
                 .putBoolean("shomer_modern_applied", true).apply()
+        }
+        // Once: up to 0.1.5 the app itself stored "shomer" at first start, so that value says
+        // nothing about a choice; it becomes Follow system. Any other stored theme was picked
+        // and stays, and so does Shomer Dark when it is picked from now on.
+        if (!sp.getBoolean("theme_follow_applied", false)) {
+            val stored = sp.getString("theme", null)
+            sp.edit().putBoolean("theme_follow_applied", true).apply {
+                if (stored == null || stored == "shomer") putString("theme", "system")
+            }.apply()
         }
     }
 
@@ -94,7 +102,7 @@ class Prefs(context: Context) {
     // system / light / dark
     // Canonical aliases also migrate old settings restored from a backup, without
     // losing the user's light/dark choice or changing their independent accent.
-    val theme: String get() = when (val saved = sp.getString("theme", "shomer")) {
+    val theme: String get() = when (val saved = sp.getString("theme", "system")) {
         "black", "midnight" -> "graphite"
         "forest" -> "dusk"
         "paper" -> "linen"

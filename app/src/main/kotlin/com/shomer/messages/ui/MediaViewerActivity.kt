@@ -42,6 +42,8 @@ import java.io.File
  *   several; else Back), center Play/Pause for videos, right "Save".
  */
 class MediaViewerActivity : BaseActivity() {
+    /** Always black, and it may be playing: a theme change never rebuilds it. */
+    override val followsTheme get() = false
 
     companion object {
         const val EXTRA_CONVO_ID = "convo_id"
