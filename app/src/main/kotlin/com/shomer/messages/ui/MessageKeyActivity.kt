@@ -13,8 +13,8 @@ import java.util.concurrent.TimeUnit
 
 /**
  * The phone's Messages key. Android keeps the key to itself and starts this screen, whichever app is in front, so the
- * app in front is asked first: Phone or Contacts standing on a number opens the message to it (over its own screen,
- * so Back returns there). When neither answers, the key opens the conversation list.
+ * app in front is asked first: Phone or Contacts standing on a number opens the message to it. When neither
+ * answers, the key opens the conversation list.
  *
  * Never drawn, and in a task of its own (see the manifest): Messages' own task must not come forward over the
  * screen that is being asked.

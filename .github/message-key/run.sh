@@ -52,6 +52,10 @@ now=$(adb shell date +%s)
 call() { adb shell "content insert --uri content://call_log/calls --bind number:s:$1 --bind presentation:i:1 --bind type:i:$2 --bind date:l:$(( (now - $3 * 60) * 1000 )) --bind duration:i:20 --bind new:i:0 --bind is_read:i:1"; }
 call 2025550102 1 5; call 2025550199 2 40; call 2025550104 2 60
 adb shell am start -W -n com.shomer.messages/.ui.MainActivity; sleep 6
+adb shell am force-stop com.shomer.messages; sleep 2
+prefs=/data/data/com.shomer.messages/shared_prefs/com.shomer.messages_preferences.xml
+adb shell "sed -i 's#</map>#<string name=\"softkey_mode\">always</string></map>#' $prefs; grep softkey_mode $prefs"
+adb shell am start -W -n com.shomer.messages/.ui.MainActivity; sleep 6
 for text in One Two Three Four Five Six Seven Eight; do adb emu sms send 2025550102 "$text unread"; sleep 1; done
 sleep 3
 python3 "$here/message_key.py" "$out"

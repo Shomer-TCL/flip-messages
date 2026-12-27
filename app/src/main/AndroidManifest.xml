@@ -175,9 +175,12 @@
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
-        <!-- Public share and SMS role entry. The forwarding composer stays private. -->
+        <!-- Public share and SMS role entry. The forwarding composer stays private. A task of its own, so that a
+             second message to the same number always arrives (see ExternalComposeActivity). -->
         <activity
             android:name=".ui.ExternalComposeActivity"
+            android:taskAffinity="com.shomer.messages.external"
+            android:excludeFromRecents="true"
             android:theme="@android:style/Theme.NoDisplay"
             android:exported="true"
             android:directBootAware="true"

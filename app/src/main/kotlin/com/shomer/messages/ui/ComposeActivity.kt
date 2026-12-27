@@ -2538,6 +2538,12 @@ class ExternalComposeActivity : android.app.Activity() {
             incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.take(128 * 1024)?.let {
                 next.putExtra(Intent.EXTRA_TEXT, it)
             }
+            // Alone in its own task (see the manifest): the message goes to Messages' own. Each one is marked as
+            // different, else Android takes a second message to the same number for the one that began the task
+            // and only shows what is open there.
+            if (isTaskRoot && android.os.Build.VERSION.SDK_INT >= 29) {
+                next.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).identifier = java.util.UUID.randomUUID().toString()
+            }
             startActivity(next)
             overridePendingTransition(0, 0)
         }
