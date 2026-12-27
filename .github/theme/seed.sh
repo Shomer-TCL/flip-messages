@@ -3,17 +3,28 @@
 set -euo pipefail
 pkg=$1
 now=$(($(date +%s) * 1000))
-say() { # number, 1 received / 2 sent, minutes ago, text
-  adb shell "content insert --uri content://sms --bind address:s:$1 --bind type:i:$2 --bind read:i:1 --bind seen:i:1 --bind date:l:$((now - $3 * 60000)) --bind body:s:'$4'"
-}
-for n in 2025550111 2025550122 2025550133; do
-  say $n 1 300 'Are you coming for Shabbos?'
-  say $n 2 290 'Yes, we leave at two'
-  say $n 1 280 'Good. The way is on www.example.com'
-  say $n 2 270 'Thank you, see you there'
-  say $n 1 260 'The order is ready'
-done
-adb shell content query --uri content://sms --projection address:type:body
+# Straight into the phone's message database: the provider drops what a program that isn't the
+# message app writes, without a word.
+db=/data/data/com.android.providers.telephony/databases/mmssms.db
+adb shell content query --uri content://sms >/dev/null
+sql=$(mktemp)
+n=0
+for number in 2025550111 2025550122 2025550133; do
+  n=$((n+1))
+  echo "INSERT INTO canonical_addresses(_id,address) VALUES($n,'$number');"
+  echo "INSERT INTO threads(_id,recipient_ids,date,message_count,read) VALUES($n,'$n',$now,5,1);"
+  m=0
+  for line in '1|Are you coming for Shabbos?' '2|Yes, we leave at two' '1|Good. The way is on www.example.com' '2|Thank you, see you there' '1|The order is ready'; do
+    m=$((m+1))
+    echo "INSERT INTO sms(thread_id,address,date,date_sent,read,seen,status,type,body) VALUES($n,'$number',$((now - (30 - m) * 600000)),$((now - (30 - m) * 600000)),1,1,-1,${line%%|*},'${line#*|}');"
+  done
+done >"$sql"
+adb push "$sql" /data/local/tmp/seed.sql >/dev/null
+adb shell "sqlite3 $db < /data/local/tmp/seed.sql"
+adb shell "chown radio:radio $db*; restorecon $db*"
+rows=$(adb shell content query --uri content://sms --projection address:type:body)
+echo "$rows"
+grep -q 'type=2' <<<"$rows"
 adb shell cmd role add-role-holder android.app.role.SMS "$pkg"
 adb shell dumpsys deviceidle whitelist +"$pkg" >/dev/null
 for ime in $(adb shell ime list -s | tr -d '\r'); do adb shell ime disable "$ime"; done
