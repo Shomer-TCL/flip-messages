@@ -170,6 +170,38 @@ class SettingsActivity : BaseActivity() {
             find("ar_schedules") {
                 AutoReplyUi.showManager(requireActivity() as BaseActivity)
             }
+            // Risky short-code sending must be expressly approved on-device.
+            findPreference<androidx.preference.SwitchPreferenceCompat>("ar_blocked_short_codes")
+                ?.setOnPreferenceChangeListener { pref, value ->
+                    if (value != true) return@setOnPreferenceChangeListener true
+                    DsmsAlertBuilder(requireContext())
+                        .setTitle(R.string.ar_blocked_short_codes)
+                        .setMessage(R.string.ar_short_codes_warning)
+                        .setPositiveButton(R.string.ar_short_codes_enable) { _, _ ->
+                            if (isAdded && activity?.isFinishing == false) {
+                                (pref as androidx.preference.SwitchPreferenceCompat).isChecked = true
+                            }
+                        }
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show()
+                    false
+                }
+            // Reject bad lengths instead of silently choosing a different delay or interval.
+            for (key in listOf("ar_interval_value", "ar_blocked_interval_value",
+                "ar_delay_seconds", "ar_blocked_delay_seconds")) {
+                val delay = key.endsWith("delay_seconds")
+                findPreference<androidx.preference.EditTextPreference>(key)?.apply {
+                    setOnBindEditTextListener { it.inputType = android.text.InputType.TYPE_CLASS_NUMBER }
+                    setOnPreferenceChangeListener { _, value ->
+                        val n = value.toString().trim().toIntOrNull()
+                        val valid = n != null && n in (if (delay) 0..120 else 1..10_000)
+                        if (!valid) DsmsToast.makeText(requireContext(),
+                            if (delay) R.string.ar_invalid_delay else R.string.ar_invalid_interval,
+                            Toast.LENGTH_LONG).show()
+                        valid
+                    }
+                }
+            }
             find("open_appearance") { openXml(R.xml.preferences_appearance, R.string.st_appearance) }
             find("open_keys") { openXml(R.xml.preferences_softkeys, R.string.st_keys) }
             find("open_chat_filter") { startActivity(Intent(requireContext(), ChatFilterActivity::class.java)) }

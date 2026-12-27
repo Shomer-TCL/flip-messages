@@ -84,8 +84,12 @@ adb install "${apks[0]}"
 adb install app/build/outputs/apk/androidTest/debug/*.apk
 adb shell am instrument -w -e class com.shomer.messages.util.VerificationCodesTest \
   com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/codes.txt"
-grep -q '^OK (2 tests)' "$RUNNER_TEMP/codes.txt"
-echo "PASS: code texts are told from other texts on Android 11 itself"
+grep -q '^OK (5 tests)' "$RUNNER_TEMP/codes.txt"
+echo "PASS: exact code projection and ambiguity on Android 11"
+adb shell am instrument -w -e class com.shomer.messages.data.OtpProjectionDbTest \
+  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/projection.txt"
+grep -q '^OK (1 test)' "$RUNNER_TEMP/projection.txt"
+echo "PASS: Room stores raw history but exposes only code projection"
 adb uninstall com.shomer.messages.debug.test
 python3 -c 'import os; assert os.path.getsize(os.environ["SHOMER_KEYBOARD_APK"]) > 1000000'
 python3 tools/ci/android_smoke.py

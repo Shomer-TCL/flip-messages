@@ -148,9 +148,10 @@ object Sender {
             deliveredIntents += if (wantDelivery)
                 smsCallback(context, messageId, token, dest, i, delivered = true) else null
         }
-        if (!canUseSubscription(context, subscription) || !repo.markDispatchHandoff(messageId, dest, token)) return false
-        smsManager.sendMultipartTextMessage(dest, null, parts, sentIntents, deliveredIntents)
-        return true
+        if (!canUseSubscription(context, subscription)) return false
+        return repo.dispatchHandoff(messageId, dest, token, listOf(dest), text) {
+            smsManager.sendMultipartTextMessage(dest, null, parts, sentIntents, deliveredIntents)
+        }
     }
 
     private fun smsCallback(
@@ -325,9 +326,9 @@ object Sender {
                             if (id != null) com.shomer.messages.util.BroadcastCopies.record(context, id, messageId)
                             repo.registerDispatch(messageId, target, token, 1, id, stagedFile = file)
                         },
-                        beforeHandoff = {
+                        handoff = { transmit ->
                             val claimed = canUseSubscription(context, subscription) &&
-                                repo.markDispatchHandoff(messageId, target, token)
+                                repo.dispatchHandoff(messageId, target, token, to, text, transmit)
                             if (!claimed) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
                             claimed
                         }

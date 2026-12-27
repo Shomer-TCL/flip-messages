@@ -26,6 +26,7 @@ import com.shomer.messages.util.Formatters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class SearchActivity : BaseActivity() {
@@ -37,6 +38,7 @@ class SearchActivity : BaseActivity() {
     private lateinit var repo: Repo
     private lateinit var adapter: ResultAdapter
     private var searchJob: Job? = null
+    private var debouncing = false
     private var openJob: Job? = null
     private val requests = UiRequestGate()
     private var lastSubmittedQuery: String? = null
@@ -54,6 +56,9 @@ class SearchActivity : BaseActivity() {
     private fun refreshVisibleResults() {
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
         val term = lastSubmittedQuery ?: return
+        // A pending debounce has not read the database yet. Let it retain
+        // its original deadline; a running/completed query must be refreshed.
+        if (debouncing) return
         focusedResultId()?.let(resultFocus::restore)
         run(term, keepRestore = true)
     }
@@ -164,9 +169,8 @@ class SearchActivity : BaseActivity() {
         ThemeUtils.applyFocusHighlight(binding.searchInput)
 
         binding.searchInput.doAfterTextChanged {
-            // A rejected term has no submitted query, but its limit warning
-            // still belongs to the old text and must clear on editing.
-            if (it?.toString()?.trim().orEmpty() != lastSubmittedQuery) clearResults()
+            val text = it?.toString().orEmpty()
+            if (text.trim() != lastSubmittedQuery) run(text, live = true)
         }
 
         if (savedInstanceState == null) {
@@ -186,6 +190,7 @@ class SearchActivity : BaseActivity() {
         requests.invalidate()
         searchJob?.cancel()
         openJob?.cancel()
+        debouncing = false
         lastSubmittedQuery = null
         binding.emptyLabel.visibility = View.GONE
         binding.resultList.visibility = View.INVISIBLE
@@ -195,7 +200,7 @@ class SearchActivity : BaseActivity() {
     private fun searchLimitMessage(): String =
         getString(R.string.search_query_limit, SearchScope.MAX_QUERY_CHARS, SearchScope.MAX_QUERY_TERMS)
 
-    private fun run(query: String, keepRestore: Boolean = false) {
+    private fun run(query: String, keepRestore: Boolean = false, live: Boolean = false) {
         clearResults(keepRestore)
         val fts = SearchScope.prefixQuery(query)
         if (fts == null) {
@@ -209,21 +214,54 @@ class SearchActivity : BaseActivity() {
         binding.emptyLabel.setText(R.string.messages_searching)
         binding.emptyLabel.visibility = View.VISIBLE
         val generation = requests.next()
+        debouncing = live
         searchJob = lifecycleScope.launch {
             try {
+                if (live) delay(SearchScope.LIVE_DEBOUNCE_MS)
+                if (!requests.isCurrent(generation)) return@launch
+                if (!com.shomer.messages.data.DatabaseRecovery.ready(this@SearchActivity)) {
+                    debouncing = false
+                    if (requests.isCurrent(generation)) binding.emptyLabel.setText(R.string.messages_search_retry)
+                    return@launch
+                }
+                if (!requests.isCurrent(generation)) return@launch
+                debouncing = false
                 val notesEnabled = NotesChat.enabled(this@SearchActivity)
                 val (combined, titles) = repo.db.withTransaction {
-                    val walledOff = repo.db.conversations().walledOffIds().toHashSet()
-                    val titles = repo.db.conversations().all().asSequence()
-                        .filter { it.id !in walledOff }
-                        .filter { SearchScope.includes(it.hidden, NotesChat.isNotes(it), notesEnabled, hiddenOnly) }
-                        .associate { it.id to it.displayTitle() }
-                    val body = if (fts.isBlank()) emptyList() else repo.db.messages().search(fts, hiddenOnly)
-                    val convoRows = titles.asSequence()
-                        .filter { (_, title) -> title.contains(term, ignoreCase = true) }
-                        .map { (id, _) -> id }.take(100).toList().mapNotNull { id ->
-                            repo.db.messages().newest(id)?.let { SearchRow(it.id, id, it.body, it.date, it.isMine) }
+                    val conversations = repo.db.conversations()
+                    val messages = repo.db.messages()
+                    val normal = if (fts.isBlank()) emptyList() else repo.db.messages().search(
+                        fts, hiddenOnly, notesEnabled, NotesChat.KEY)
+                    val codes = messages.searchCodes(term, hiddenOnly, notesEnabled, NotesChat.KEY)
+                    val body = (normal + codes).sortedWith(compareByDescending<SearchRow> { it.date }
+                        .thenByDescending { it.id }).take(SearchScope.BODY_RESULT_LIMIT)
+                    val titles = LinkedHashMap<Long, String>()
+                    val convoRows = ArrayList<SearchRow>()
+                    // The SQL predicate removes most irrelevant title candidates.
+                    // The exact comparison (including Unicode) is performed in
+                    // bounded pages, never on full ConversationEntity snapshots.
+                    var before = Long.MAX_VALUE
+                    val coarse = SearchScope.coarseTitleQuery(term)
+                    while (convoRows.size < SearchScope.TITLE_RESULT_LIMIT) {
+                        ensureActive()
+                        val page = conversations.searchTitlePage(before, hiddenOnly, notesEnabled,
+                            NotesChat.KEY, coarse, SearchScope.TITLE_PAGE_SIZE)
+                        if (page.isEmpty()) break
+                        val matching = page.filter { it.matches(term) }
+                        if (matching.isNotEmpty()) {
+                            val previews = messages.searchTitlePreviews(matching.map { it.id },
+                                hiddenOnly, notesEnabled, NotesChat.KEY)
+                                .take(SearchScope.TITLE_RESULT_LIMIT - convoRows.size)
+                            val wanted = previews.mapTo(HashSet()) { it.convoId }
+                            matching.filter { it.id in wanted }.forEach { titles[it.id] = it.resultTitle(term) }
+                            convoRows.addAll(previews)
                         }
+                        if (page.size < SearchScope.TITLE_PAGE_SIZE) break
+                        before = page.last().id
+                    }
+                    val missing = body.map { it.convoId }.distinct().filterNot(titles::containsKey)
+                    if (missing.isNotEmpty()) conversations.searchTitlesByIds(missing, hiddenOnly,
+                        notesEnabled, NotesChat.KEY).forEach { titles[it.id] = it.resultTitle(term) }
                     SearchScope.visibleHits(convoRows + body, titles.keys, { it.convoId }, { it.id }) to titles
                 }
                 if (!requests.isCurrent(generation) || binding.searchInput.text?.toString()?.trim() != term ||
@@ -242,6 +280,7 @@ class SearchActivity : BaseActivity() {
                 throw e
             } catch (_: Exception) {
                 if (requests.isCurrent(generation)) {
+                    debouncing = false
                     resultFocus.clear()
                     binding.emptyLabel.setText(R.string.messages_search_retry)
                     binding.emptyLabel.visibility = View.VISIBLE
@@ -260,6 +299,7 @@ class SearchActivity : BaseActivity() {
         requests.invalidate()
         searchJob?.cancel()
         openJob?.cancel()
+        debouncing = false
         binding.resultList.visibility = View.INVISIBLE
         adapter.submit(emptyList(), emptyMap(), "")
         binding.emptyLabel.visibility = View.GONE
@@ -296,16 +336,15 @@ class SearchActivity : BaseActivity() {
     }
 
     private fun open(row: SearchRow) {
-        if (openJob?.isActive == true) return
+        if (openJob?.isActive == true || !renderedSearch || lastSubmittedQuery == null ||
+            binding.searchInput.text?.toString()?.trim() != lastSubmittedQuery) return
         val generation = requests.next()
         openJob = lifecycleScope.launch {
             val allowed = try {
                 repo.db.withTransaction {
-                    val conversation = repo.db.conversations().byId(row.convoId) ?: return@withTransaction false
-                    if (!SearchScope.includes(conversation.hidden, NotesChat.isNotes(conversation),
-                            NotesChat.enabled(this@SearchActivity), hiddenOnly)) return@withTransaction false
-                    val message = repo.db.messages().visibleById(row.convoId, row.id) ?: return@withTransaction false
-                    message.body == row.body && message.date == row.date && message.isMine == row.isMine
+                    val message = repo.db.messages().searchVisibleById(row.convoId, row.id, hiddenOnly,
+                        NotesChat.enabled(this@SearchActivity), NotesChat.KEY) ?: return@withTransaction false
+                    message == row
                 }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { false }

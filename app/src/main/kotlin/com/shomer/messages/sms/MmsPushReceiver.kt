@@ -365,7 +365,7 @@ class MmsPushReceiver : BroadcastReceiver() {
                     // and its lease recoverable until ingestion has run.
                     if (repo.notePersistedIncomingMms(target,
                         manualDownload = MmsDownloadPolicy.matchesManualResult(attempt, token),
-                        expectedParts = pdu.body?.partsNum ?: 0) && removeVerifiedStub(app, exact)) {
+                        expectedParts = pdu.body?.partsNum ?: 0, newArrival = true) && removeVerifiedStub(app, exact)) {
                         clear(app, exact, token)
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {

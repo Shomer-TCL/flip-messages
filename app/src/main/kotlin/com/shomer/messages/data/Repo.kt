@@ -19,6 +19,8 @@ import com.shomer.messages.util.ElementExtractor
 import com.shomer.messages.util.MessageReactions
 import com.shomer.messages.util.PhoneUtils
 import com.shomer.messages.util.AutoReply
+import com.shomer.messages.util.ChatFilter
+import com.shomer.messages.util.MessagingPolicy
 import com.shomer.messages.util.Prefs
 import com.shomer.messages.util.ReactionParser
 import com.shomer.messages.util.ReactionSettings
@@ -223,104 +225,173 @@ class Repo private constructor(private val context: Context) {
 
     // ============================== Whitelist / blacklist of chats ==============================
 
-    /** A new chat is judged as it is made, so nothing of it can show in between. */
-    private fun withFilter(c: ConversationEntity): ConversationEntity {
-        val out = isFilteredOut(c)
-        return c.copy(filtered = out, walled = walls(out))
-    }
-
-    /** Off the whitelist shows nowhere; on the blacklist is still found under Filtered chats. */
-    private fun walls(filteredOut: Boolean) = com.shomer.messages.util.ChatFilter.walls(
-        Prefs.get(context).chatFilterMode, filteredOut)
-
-    /** For texts read straight off the SIM card, which are not in this app's own store. */
-    fun showsTextFrom(address: String, body: String): Boolean {
-        val prefs = Prefs.get(context)
-        if (prefs.chatFilterMode != com.shomer.messages.util.ChatFilter.WHITELIST) return true
-        val chat = ConversationEntity(convoKey = "", addresses = address,
-            cachedNames = ContactsHelper.lookupName(context, address).orEmpty())
-        val out = isFilteredOut(chat, prefs)
-        return !out || com.shomer.messages.util.ChatFilter.letsCodeThrough(
-            prefs.chatFilterMode, prefs.chatFilterCodes, out, body)
-    }
-
     private val chatFilterMutex = Mutex()
 
-    private fun filterKey(entry: String) = com.shomer.messages.util.ChatFilter.key(entry, PhoneUtils::normalize)
-
-    private fun isFilteredOut(
-        c: ConversationEntity, prefs: Prefs = Prefs.get(context),
-        white: Set<String>? = null, black: Set<String>? = null
-    ): Boolean {
-        val mode = prefs.chatFilterMode
-        if (mode == com.shomer.messages.util.ChatFilter.OFF || NotesChat.isNotes(c)) return false
-        val key = filterKey(c.addresses)
-        return com.shomer.messages.util.ChatFilter.filtersOut(mode,
-            onWhitelist = key in (white ?: prefs.chatWhitelist.mapTo(HashSet(), ::filterKey)),
-            onBlacklist = key in (black ?: prefs.chatBlacklist.mapTo(HashSet(), ::filterKey)),
-            contactsAllowed = prefs.chatFilterContacts,
-            hasContact = c.nameList().any { it.isNotBlank() })
+    // SharedPreferences.all is one atomic snapshot, including the lists and
+    // mode; never combine a changed mode with an older list mid-decision.
+    private fun policy(): MessagingPolicy {
+        val all = Prefs.get(context).sp.all
+        fun entries(key: String) = (all[key] as? Set<*>)?.filterIsInstance<String>()?.toSet().orEmpty()
+        return MessagingPolicy(
+            (all["chat_filter_mode"] as? String)?.takeIf { it in ChatFilter.MODES } ?: ChatFilter.OFF,
+            entries("chat_whitelist"), entries("chat_blacklist"),
+            all["chat_filter_contacts"] == true, all["chat_filter_codes"] != false,
+            PhoneUtils::normalize
+        )
     }
 
-    /** Works out again which chats the lists leave out. Nothing is deleted and no number is blocked. */
-    suspend fun applyChatFilter(): Unit = withContext(Dispatchers.IO) {
-        chatFilterMutex.withLock {
-            val prefs = Prefs.get(context)
-            val touched = LinkedHashSet<Long>()
-            com.shomer.messages.notify.NotificationHelper.changeFiltered(context) {
-                if (prefs.chatFilterMode != com.shomer.messages.util.ChatFilter.WHITELIST || !prefs.chatFilterCodes) {
+    private fun isLiveContact(address: String): Boolean {
+        if (!ContactsHelper.hasPermission(context) || address.isBlank() || '@' in address) return false
+        val want = PhoneUtils.normalize(address)
+        val uri = Uri.withAppendedPath(android.provider.ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(address))
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(android.provider.ContactsContract.PhoneLookup.NUMBER),
+                null, null, null)?.use { rows ->
+                var match = false
+                while (rows.moveToNext()) if (PhoneUtils.normalize(rows.getString(0).orEmpty()) == want) {
+                    match = true
+                    break
+                }
+                match
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    /** Must be invoked with policy/Room admission serialized. */
+    private suspend fun refreshFilterFlags(c: ConversationEntity, current: MessagingPolicy): ConversationEntity {
+        val fresh = withFilter(c, current)
+        if (fresh.filtered != c.filtered || fresh.walled != c.walled)
+            db.conversations().setFiltered(c.id, fresh.filtered, fresh.walled)
+        return fresh
+    }
+
+    /** A new chat is judged as it is made, so nothing of it can show in between. */
+    private fun withFilter(c: ConversationEntity, current: MessagingPolicy = policy()): ConversationEntity {
+        val out = !NotesChat.isNotes(c) && !current.allows(c.addressList(), isContact = ::isLiveContact)
+        return c.copy(filtered = out, walled = ChatFilter.walls(current.mode, out))
+    }
+
+    /** SIM rows retain their original identity for operations, but display only
+     * the independently allowed projection. */
+    suspend fun visibleSimText(address: String, body: String): String? {
+        val p = policy()
+        val allowed = p.incoming(listOf(address), body, isNumberBlocked(address) || matchesKeyword(body, address), ::isLiveContact)
+        return when (allowed.kind) {
+            MessagingPolicy.Kind.NORMAL -> body
+            MessagingPolicy.Kind.CODE_ONLY -> allowed.code
+            MessagingPolicy.Kind.BLOCKED -> null
+        }
+    }
+
+    /** All native settings changes use the same visibility->policy->Room lock
+     * order as shade admission. Projection changes commit as one transaction;
+     * queued sends newly denied by the policy are durably revoked. */
+    suspend fun applyChatFilter() = updateChatFilter { }
+
+    private suspend fun updateChatFilter(change: (Prefs) -> Unit): Unit = withContext(Dispatchers.IO) {
+        val touched = LinkedHashSet<Long>()
+        val canceledAlarms = LinkedHashSet<Long>()
+        com.shomer.messages.notify.NotificationHelper.changeFiltered(context) {
+            chatFilterMutex.withLock {
+                change(Prefs.get(context))
+                val current = policy()
+                // Avoid per-chat provider lookups during a full projection.
+                val contacts = if (current.allowContacts)
+                    ContactsHelper.loadAllOrNull(context).orEmpty().mapTo(HashSet()) { PhoneUtils.normalize(it.number) }
+                else emptySet()
+                db.withTransaction {
                     touched += db.messages().chatsWithPasses()
                     db.messages().clearPasses()
-                }
-                val white = prefs.chatWhitelist.mapTo(HashSet(), ::filterKey)
-                val black = prefs.chatBlacklist.mapTo(HashSet(), ::filterKey)
-                for (c in db.conversations().all()) {
-                    val out = isFilteredOut(c, prefs, white, black)
-                    val walled = walls(out)
-                    if (out != c.filtered || walled != c.walled) {
-                        db.conversations().setFiltered(c.id, out, walled)
-                        touched += c.id
+                    for (c in db.conversations().all()) {
+                        val out = !NotesChat.isNotes(c) && !current.allows(c.addressList(),
+                            isContact = { PhoneUtils.normalize(it) in contacts })
+                        val walled = ChatFilter.walls(current.mode, out)
+                        if (out != c.filtered || walled != c.walled) {
+                            db.conversations().setFiltered(c.id, out, walled)
+                            touched += c.id
+                        }
+                        if (walled) touched += c.id // withdraw even legacy raw notification previews
+                        if (walled && current.allowCodes) {
+                            var after = 0L
+                            while (true) {
+                                val page = db.messages().projectionPage(c.id, after, 100)
+                                if (page.isEmpty()) break
+                                for (m in page) {
+                                    after = m.id
+                                    if (m.isMine || m.blockedByKeyword || m.deletedAt != null ||
+                                        m.mmsIncomplete || MmsStub.isStub(m.body)) continue
+                                    val code = com.shomer.messages.util.VerificationCodes.extract(m.body)?.token.orEmpty()
+                                    if (code.isNotBlank()) {
+                                        db.messages().setFilterProjection(m.id, code)
+                                        touched += c.id
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    var after = 0L
+                    while (true) {
+                        val pending = db.messages().policyPendingPage(after, 100)
+                        if (pending.isEmpty()) break
+                        for (m in pending) {
+                            after = m.id
+                            val c = db.conversations().byId(m.convoId) ?: continue
+                            if (NotesChat.isNotes(c)) continue
+                            // Blocked automatic replies are never revived by
+                            // a policy change; final exact permit revalidates.
+                            if (!m.blockedAutoReply && outgoingAllowed(c, m.address.split("|"), m.subId, current)) continue
+                            db.messages().markPolicyRevoked(m.id)
+                            when (m.status) {
+                                MsgStatus.SCHEDULED -> if (db.messages().interruptDueSchedule(m.id, Long.MAX_VALUE) == 1)
+                                    canceledAlarms += m.id
+                                MsgStatus.RETRYING -> db.messages().cancelAutomaticRetry(m.id)
+                                MsgStatus.SENDING, MsgStatus.COMPRESSING ->
+                                    if (m.dispatchToken.isEmpty()) db.messages().finishOutgoingRecovery(
+                                        m.id, m.dispatchToken, MsgStatus.SEND_INTERRUPTED, m.recipientStatuses)
+                            }
+                            touched += m.convoId
+                        }
                     }
                 }
-                touched
             }
-            for (id in touched) refreshConversation(id, allowTrim = false)
-            if (touched.isNotEmpty()) ChangeBus.ping()
+            touched
         }
+        canceledAlarms.forEach { runCatching { cancelAlarm(it) } }
+        for (id in touched) refreshConversation(id, allowTrim = false)
+        if (touched.isNotEmpty()) ChangeBus.ping()
     }
 
     fun applyChatFilterSoon() {
         scope.launch { runCatching { applyChatFilter() } }
     }
 
-    suspend fun setChatFilterMode(mode: String) {
-        val prefs = Prefs.get(context)
+    suspend fun setChatFilterMode(mode: String) = updateChatFilter { prefs ->
+        require(mode in ChatFilter.MODES)
         if (prefs.chatFilterMode != mode) prefs.chatFilterAsked = emptySet()
         prefs.chatFilterMode = mode
-        applyChatFilter()
     }
 
+    suspend fun toggleChatFilterCodes() = updateChatFilter { it.chatFilterCodes = !it.chatFilterCodes }
+    suspend fun toggleChatFilterContacts() = updateChatFilter { it.chatFilterContacts = !it.chatFilterContacts }
+
     /** [entries]: chats, each as its members' addresses joined with "|". */
-    suspend fun changeChatList(whitelist: Boolean, entries: Collection<String>, add: Boolean) {
-        val prefs = Prefs.get(context)
+    suspend fun changeChatList(whitelist: Boolean, entries: Collection<String>, add: Boolean) = updateChatFilter { prefs ->
         var list = if (whitelist) prefs.chatWhitelist else prefs.chatBlacklist
-        for (e in entries) list = if (add) com.shomer.messages.util.ChatFilter.add(list, e, PhoneUtils::normalize)
-            else com.shomer.messages.util.ChatFilter.remove(list, e, PhoneUtils::normalize)
+        for (e in entries) list = if (add) ChatFilter.add(list, e, PhoneUtils::normalize)
+            else ChatFilter.remove(list, e, PhoneUtils::normalize)
         if (whitelist) prefs.chatWhitelist = list else prefs.chatBlacklist = list
-        applyChatFilter()
     }
 
     fun isOnChatList(whitelist: Boolean, c: ConversationEntity): Boolean {
         val prefs = Prefs.get(context)
-        val key = filterKey(c.addresses)
-        return (if (whitelist) prefs.chatWhitelist else prefs.chatBlacklist).any { filterKey(it) == key }
+        val key = ChatFilter.key(c.addresses, PhoneUtils::normalize)
+        return (if (whitelist) prefs.chatWhitelist else prefs.chatBlacklist)
+            .any { ChatFilter.key(it, PhoneUtils::normalize) == key }
     }
 
-    private suspend fun codeLetThrough(convoId: Long, body: String): Boolean {
-        val prefs = Prefs.get(context)
-        return com.shomer.messages.util.ChatFilter.letsCodeThrough(prefs.chatFilterMode, prefs.chatFilterCodes,
-            db.conversations().byId(convoId)?.filtered == true, body)
-    }
+    private fun incomingProjection(convo: ConversationEntity, body: String, blocked: Boolean,
+                                   current: MessagingPolicy = policy()): String =
+        current.incoming(convo.addressList(), body, blocked, ::isLiveContact).code
 
     suspend fun refreshAllConversationSummaries() {
         db.conversations().all().forEach { refreshConversation(it.id) }
@@ -446,12 +517,12 @@ class Repo private constructor(private val context: Context) {
      * recent window only — not a per-row scan of the whole thread.
      */
     suspend fun reactionPreviewText(m: MessageEntity): String? {
-        if (!ReactionSettings.enabled(context) || m.body.isBlank()) return null
+        if (!ReactionSettings.enabled(context) || m.body.isBlank() || m.filterCode.isNotBlank()) return null
         val parsed = ReactionParser.parse(m.body) ?: return null
         if (parsed.kind == ReactionParser.Kind.EDIT) return null
         val recent = db.messages().latest(m.convoId, 80).reversed()
         if (recent.isEmpty()) return null
-        val parts = db.parts().byMessages(recent.map { it.id }).groupBy { it.messageId }
+        val parts = db.parts().visibleByMessages(recent.map { it.id }).groupBy { it.messageId }
         val convo = db.conversations().byId(m.convoId)
         val items = recent.map { toReactionItem(it, parts[it.id].orEmpty(), convo) }
         val preview = MessageReactions.preview(m.id, items) ?: return null
@@ -463,6 +534,7 @@ class Repo private constructor(private val context: Context) {
     }
 
     private suspend fun snippetFor(m: MessageEntity): String {
+        if (m.filterCode.isNotBlank()) return m.filterCode
         if (m.mmsIncomplete) return context.getString(com.shomer.messages.R.string.mms_incomplete)
         if (MmsStub.isStub(m.body)) return context.getString(
             com.shomer.messages.R.string.snippet_mms_pending)
@@ -601,41 +673,79 @@ class Repo private constructor(private val context: Context) {
             return null
         }
 
-        // 2) our DB
-        val convo = getOrCreateConversation(listOf(address))
-        val blocked = matchesKeyword(body, address)
-        val msg = MessageEntity(
-            convoId = convo.id, address = address, body = body, date = date,
-            isMine = false, status = MsgStatus.RECEIVED, read = false,
-            subId = subId, blockedByKeyword = blocked,
-            filterPass = !blocked && codeLetThrough(convo.id, body),
-            telephonyId = telephonyId, telephonyIsMms = false,
-            providerFingerprint = telephonyId?.let { ProviderMessageIdentity.read(context, false, it)?.fingerprint },
-            inboundPduDigest = pduDigest
-        )
-        val id = db.messages().insert(msg)
+        // 2) our DB. Projection and archive state become visible together.
+        val destination = getOrCreateConversation(listOf(address))
+        val providerFingerprint = telephonyId?.let { ProviderMessageIdentity.read(context, false, it)?.fingerprint }
+        val accepted = chatFilterMutex.withLock {
+            db.withTransaction {
+                val current = policy()
+                val convo = refreshFilterFlags(db.conversations().byId(destination.id) ?: destination, current)
+                val blocked = matchesKeyword(body, address)
+                val code = incomingProjection(convo, body, blocked, current)
+                val msg = MessageEntity(
+                    convoId = convo.id, address = address, body = body, date = date,
+                    isMine = false, status = MsgStatus.RECEIVED, read = false,
+                    subId = subId, blockedByKeyword = blocked,
+                    filterPass = code.isNotBlank(), filterCode = code,
+                    telephonyId = telephonyId, telephonyIsMms = false,
+                    providerFingerprint = providerFingerprint, inboundPduDigest = pduDigest
+                )
+                val inserted = db.messages().insert(msg)
+                db.conversations().unarchiveForNewMessage(inserted)
+                msg.copy(id = inserted) to convo
+            }
+        }
         com.shomer.messages.ui.IncomingArrivals.record(context)
-        extractElements(id, body)
-        refreshConversation(convo.id)
+        extractElements(accepted.first.id, body)
+        refreshConversation(accepted.second.id)
         ChangeBus.ping()
-        return Pair(msg.copy(id = id), convo)
+        return accepted
     }
 
     // ============================== Auto-reply ==============================
 
     private val autoReplyMutex = Mutex()
 
-    /** Re-evaluate current preferences, stored source and originating line at actual send time. */
+    /** In-memory single-use grant tied to the exact live incoming message,
+     * destination, configured reply and SIM. The durable row records that it
+     * was automatic; after a crash it can never be used as a send exception. */
+    private data class AutoReplyPermit(
+        val source: MessageEntity,
+        val sourceConversation: ConversationEntity,
+        val destination: ConversationEntity,
+        val sender: String,
+        val text: String,
+        val blocked: Boolean,
+        val configuration: Map<String, *>,
+        val fresh: () -> Boolean
+    )
+    private val autoReplyPermits = HashMap<Long, AutoReplyPermit>() // chatFilterMutex owns it
+
+    private fun autoReplyConfiguration(prefs: Prefs, sender: String): Map<String, *> {
+        val keys = setOf("ar_enabled", "ar_mode", "ar_message", "ar_alt1", "ar_alt2",
+            "ar_whitelist", "ar_blacklist", "ar_frequency", "ar_interval_value", "ar_interval_unit",
+            "ar_delay_seconds", "ar_skip_groups", "ar_schedules", "ar_blocked_enabled",
+            "ar_blocked_message", "ar_blocked_frequency", "ar_blocked_interval_value",
+            "ar_blocked_interval_unit", "ar_blocked_delay_seconds", "ar_blocked_short_codes",
+            "ar_off_${AutoReply.key(sender)}", "ar_msg_${AutoReply.key(sender)}")
+        return prefs.sp.all.filterKeys { it in keys || it.startsWith("ar_off_") || it.startsWith("ar_msg_") }
+    }
+
+    private fun replyIsBlocked(convo: ConversationEntity): Boolean =
+        !policy().allows(convo.addressList(), isContact = ::isLiveContact)
+
+    /** Re-evaluate live source before insert and again at actual handoff. */
     fun maybeAutoReply(convo: ConversationEntity, msg: MessageEntity) {
         val receivedAt = android.os.SystemClock.elapsedRealtime()
         scope.launch {
             try {
                 val prefs = Prefs.get(context)
-                if (msg.blockedByKeyword || !prefs.arEnabled ||
-                    AutoReply.senderForReply(prefs, convo, msg) == null ||
-                    !Sender.canUseSubscription(context, msg.subId)
-                ) return@launch
-                val delayMs = (prefs.arDelaySeconds.toLong() * 1000L)
+                val blocked = replyIsBlocked(convo)
+                if (msg.blockedByKeyword || AutoReply.senderForReply(prefs, convo, msg, blocked) == null ||
+                    !Sender.canUseSubscription(context, msg.subId)) return@launch
+                val requestedSender = AutoReply.senderForReply(prefs, convo, msg, blocked) ?: return@launch
+                val configuration = autoReplyConfiguration(prefs, requestedSender)
+                val delayMs = (AutoReply.delaySeconds(prefs, blocked).toLong() * 1000L)
                     .coerceIn(0, AutoReplyFreshness.MAX_CONFIGURED_DELAY_MS)
                 fun isFresh() = AutoReplyFreshness.canAccept(receivedAt, android.os.SystemClock.elapsedRealtime(), delayMs)
                 if (delayMs > 0) kotlinx.coroutines.delay(delayMs)
@@ -644,17 +754,19 @@ class Repo private constructor(private val context: Context) {
                     val live = db.messages().byId(msg.id) ?: return@withLock
                     val current = db.conversations().byId(convo.id) ?: return@withLock
                     if (!sameAutoReplySource(msg, live) || live.convoId != current.id || live.deletedAt != null ||
-                        live.isMine || live.blockedByKeyword || current.hidden || current.filtered || NotesChat.isNotes(current) ||
+                        live.isMine || live.blockedByKeyword || current.hidden || NotesChat.isNotes(current) ||
                         current.isGroup != convo.isGroup || !current.matchesForwardTarget(convo) ||
-                        db.messages().newest(current.id)?.id != live.id ||
-                        !Sender.canUseSubscription(context, live.subId)
-                    ) return@withLock
-                    val sender = AutoReply.senderForReply(prefs, current, live) ?: return@withLock
-                    if (isNumberBlocked(sender) || matchesKeyword(live.body, sender)) return@withLock
-                    // Explicit group auto-reply opt-in can respond to the sender, never the whole group.
+                        db.messages().newestRaw(current.id)?.id != live.id || replyIsBlocked(current) != blocked ||
+                        !Sender.canUseSubscription(context, live.subId)) return@withLock
+                    val sender = AutoReply.senderForReply(prefs, current, live, blocked) ?: return@withLock
+                    if (sender != requestedSender || autoReplyConfiguration(prefs, sender) != configuration ||
+                        isNumberBlocked(sender) || matchesKeyword(live.body, sender)) return@withLock
                     val destination = if (current.isGroup) getOrCreateConversation(listOf(sender)) else current
-                    if (destination.isGroup || destination.hidden || destination.filtered || NotesChat.isNotes(destination)) return@withLock
-                    val action = AutoReply.decide(prefs, current, live) ?: return@withLock
+                    if (destination.isGroup || destination.hidden || NotesChat.isNotes(destination) ||
+                        (!blocked && !outgoingAllowed(destination, listOf(sender), live.subId))) return@withLock
+                    val action = AutoReply.decide(prefs, current, live, blocked) ?: return@withLock
+                    val permit = AutoReplyPermit(live, current, destination, sender, action.text,
+                        blocked, configuration, ::isFresh)
                     val evidence = ForwardWriteEvidence(
                         durableArm = { check(AutoReply.arm(prefs, action)) },
                         durableAcceptance = {
@@ -666,21 +778,24 @@ class Repo private constructor(private val context: Context) {
                     )
                     queueText(destination.id, action.text, null, requiredLine = live.subId,
                         exactRecipient = sender, explainBlocked = false, forwardTarget = destination,
-                        evidence = evidence, autoReplyFresh = ::isFresh, autoReplyAdmission = {
+                        evidence = evidence, autoReplyFresh = ::isFresh, autoReplyPermit = permit,
+                        autoReplyAdmission = {
                             val latest = db.messages().byId(live.id)
                             val source = db.conversations().byId(current.id)
                             val target = db.conversations().byId(destination.id)
                             latest != null && source != null && target != null &&
-                                sameAutoReplySource(msg, latest) && !source.hidden && !source.filtered && !NotesChat.isNotes(source) &&
+                                sameAutoReplySource(msg, latest) && !source.hidden && !NotesChat.isNotes(source) &&
                                 source.isGroup == current.isGroup && source.matchesForwardTarget(current) &&
-                                !target.isGroup && !NotesChat.isNotes(target) && target.matchesForwardTarget(destination) &&
+                                replyIsBlocked(source) == blocked &&
+                                !target.isGroup && !target.hidden && !NotesChat.isNotes(target) && target.matchesForwardTarget(destination) &&
                                 target.addressList().singleOrNull()?.let(AutoReply::key) == AutoReply.key(sender) &&
-                                AutoReply.senderForReply(prefs, source, latest) == sender &&
-                                db.messages().newest(source.id)?.id == latest.id &&
+                                AutoReply.senderForReply(prefs, source, latest, blocked) == sender &&
+                                db.messages().newestRaw(source.id)?.id == latest.id &&
                                 !db.messages().hasOutboundAfter(source.id, target.id, latest.id, latest.date) &&
                                 chooseOutgoingLine(latest.subId, explain = false) == latest.subId &&
                                 !isNumberBlocked(sender) && !matchesKeyword(latest.body, sender) &&
-                                AutoReply.decide(prefs, source, latest) == action
+                                autoReplyConfiguration(prefs, sender) == configuration &&
+                                AutoReply.decide(prefs, source, latest, blocked) == action
                         })
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -690,6 +805,29 @@ class Repo private constructor(private val context: Context) {
                     context, "auto-reply", "send failed: ${e.javaClass.simpleName}")
             }
         }
+    }
+
+    /** Does not use quota decide(): the accepted outbox already recorded that
+     * exact source. It checks live authorization and excludes only itself from
+     * the cancel-if-user-replied check. */
+    private suspend fun exactAutoReplyAllowed(m: MessageEntity, target: ConversationEntity,
+                                             permit: AutoReplyPermit): Boolean {
+        if (!permit.fresh() || m.body != permit.text || m.subId != permit.source.subId ||
+            m.blockedAutoReply != permit.blocked || target.hidden || target.isGroup ||
+            !target.matchesForwardTarget(permit.destination) ||
+            m.address.split("|").singleOrNull()?.let(AutoReply::key) != AutoReply.key(permit.sender)) return false
+        val prefs = Prefs.get(context)
+        val live = db.messages().byId(permit.source.id) ?: return false
+        val source = db.conversations().byId(live.convoId) ?: return false
+        if (!sameAutoReplySource(permit.source, live) || live.deletedAt != null || source.hidden ||
+            !source.matchesForwardTarget(permit.sourceConversation) || replyIsBlocked(source) != permit.blocked ||
+            autoReplyConfiguration(prefs, permit.sender) != permit.configuration ||
+            AutoReply.senderForReply(prefs, source, live, permit.blocked) != permit.sender ||
+            isNumberBlocked(permit.sender) || matchesKeyword(live.body, permit.sender) ||
+            db.messages().hasOutboundAfterExcept(source.id, target.id, live.id, live.date, m.id)) return false
+        val newest = db.messages().newestRaw(source.id)
+        if (newest?.id != live.id && newest?.id != m.id) return false
+        return permit.blocked || outgoingAllowed(target, listOf(permit.sender), m.subId)
     }
 
     // Read/notification/element metadata may change during the delay; the actual incoming message may not.
@@ -702,10 +840,10 @@ class Repo private constructor(private val context: Context) {
     /** True means the exact local payload is complete. A durable callback
      * intent carries the original manual/automatic decision across retries. */
     suspend fun notePersistedIncomingMms(messageUri: Uri, manualDownload: Boolean = false,
-        expectedParts: Int? = null): Boolean {
+        expectedParts: Int? = null, newArrival: Boolean = false): Boolean {
         if (messageUri.scheme != "content" || messageUri.authority != "mms") return false
         val mmsId = messageUri.lastPathSegment?.toLongOrNull()?.takeIf { it > 0 } ?: return false
-        return finishIncomingMms(mmsId, if (manualDownload) NativeMmsRead.MANUAL else NativeMmsRead.AUTOMATIC, expectedParts)
+        return finishIncomingMms(mmsId, NativeMmsRead.noticeMode(manualDownload, newArrival), expectedParts)
     }
 
     private suspend fun finishIncomingMms(mmsId: Long, callback: Int? = null, expectedParts: Int? = null): Boolean = withContext(Dispatchers.IO) {
@@ -717,7 +855,8 @@ class Repo private constructor(private val context: Context) {
         val date = source.cells["date"]?.toLongOrNull()
             ?.takeIf { it in 1L..(Long.MAX_VALUE / 1000) }?.times(1000) ?: return@withContext false
         val fingerprint = source.fingerprint
-        var notice: Triple<MessageEntity, ConversationEntity, Boolean>? = null
+        data class Notice(val msg: MessageEntity, val convo: ConversationEntity, val mode: Int)
+        var notice: Notice? = null
         val complete = mmsIngestMutex.withLock {
             val ingested = if (callback == null) null else ingestMmsLocked(mmsId, date,
                 Telephony.Mms.MESSAGE_BOX_INBOX, bulk = false, expectedFingerprint = fingerprint, expectedParts = expectedParts)
@@ -726,19 +865,32 @@ class Repo private constructor(private val context: Context) {
                     it.providerFingerprint == fingerprint } ?: return@withLock false
             if (!ownsNativeMms(source)) return@withLock false
             if (callback != null) db.messages().rememberMmsNotice(msg.id, fingerprint, callback)
-            val mode = if (msg.mmsNoticeMode != 0) msg.mmsNoticeMode else callback
             if (msg.mmsIncomplete) return@withLock false
-            if (mode != null) {
-                val convo = ingested?.second ?: db.conversations().byId(msg.convoId)
-                if (convo != null && db.messages().claimIncomingNotice(msg.id) == 1)
-                    notice = Triple(msg, convo, mode == NativeMmsRead.MANUAL)
+            if (callback != null || msg.mmsNoticeMode != 0) {
+                notice = chatFilterMutex.withLock {
+                    db.withTransaction {
+                        val live = db.messages().byId(msg.id)?.takeIf {
+                            it.providerFingerprint == fingerprint && it.convoId == msg.convoId && !it.mmsIncomplete
+                        } ?: return@withTransaction null
+                        val current = policy()
+                        val convo = refreshFilterFlags(db.conversations().byId(live.convoId) ?: return@withTransaction null, current)
+                        val code = incomingProjection(convo, live.body, live.blockedByKeyword, current)
+                        db.messages().setFilterProjection(live.id, code)
+                        val mode = live.mmsNoticeMode
+                        if (mode == 0 || db.messages().claimIncomingNotice(live.id) != 1) return@withTransaction null
+                        if (NativeMmsRead.newArrivalNotice(mode)) db.conversations().unarchiveForNewMessage(live.id)
+                        Notice(live.copy(filterPass = code.isNotBlank(), filterCode = code), convo, mode)
+                    }
+                }
             }
             true
         }
-        notice?.let { (msg, convo, manual) ->
-            if (!msg.blockedByKeyword && !manual)
+        notice?.let { (msg, convo, mode) ->
+            refreshConversation(convo.id, allowTrim = false)
+            ChangeBus.ping()
+            if (!msg.blockedByKeyword && !NativeMmsRead.manualNotice(mode))
                 com.shomer.messages.notify.NotificationHelper.notifyMessage(context, convo, msg)
-            maybeAutoReply(convo, msg)
+            if (NativeMmsRead.newArrivalNotice(mode)) maybeAutoReply(convo, msg)
         }
         complete
     }
@@ -1060,11 +1212,15 @@ class Repo private constructor(private val context: Context) {
             convoId = convo.id, address = senderAddress, body = bodyText, date = providerDateMs,
             isMine = isMine, status = status, read = isMine || readAtSnapshot,
             isMms = true, blockedByKeyword = blocked, subId = snapshot.line,
-            filterPass = !isMine && !blocked && !importing && codeLetThrough(convo.id, bodyText),
             telephonyId = mmsId, telephonyIsMms = true, providerFingerprint = snapshot.fingerprint,
             mmsIncomplete = !notDownloaded, mmsExpectedParts = expectedParts ?: -1
         )
-        val id = db.messages().insert(fixed)
+        val id = chatFilterMutex.withLock {
+            db.withTransaction {
+                refreshFilterFlags(db.conversations().byId(convo.id) ?: convo, policy())
+                db.messages().insert(fixed)
+            }
+        }
         if (!isMine) {
             com.shomer.messages.util.DiagLog.log(
                 context, "mms-ingest",
@@ -1075,7 +1231,18 @@ class Repo private constructor(private val context: Context) {
         }
 
         val complete = parts != null && saveNativeMmsParts(fixed.copy(id = id), snapshot, parts)
-        if (complete) db.messages().setMmsIncomplete(id, snapshot.fingerprint, false)
+        var code = ""
+        if (complete) chatFilterMutex.withLock {
+            db.withTransaction {
+                db.messages().setMmsIncomplete(id, snapshot.fingerprint, false)
+                if (!isMine) {
+                    val current = policy()
+                    val liveConvo = refreshFilterFlags(db.conversations().byId(convo.id) ?: convo, current)
+                    code = incomingProjection(liveConvo, bodyText, blocked, current)
+                    db.messages().setFilterProjection(id, code)
+                }
+            }
+        }
         if (!bulk && !fixed.isMine && (complete || notDownloaded))
             com.shomer.messages.ui.IncomingArrivals.record(context)
         extractElements(id, bodyText)
@@ -1086,7 +1253,8 @@ class Repo private constructor(private val context: Context) {
             refreshConversation(convo.id, allowTrim = complete || notDownloaded)
             ChangeBus.ping()
         }
-        return@withContext Pair(fixed.copy(id = id, mmsIncomplete = !notDownloaded && !complete), convo)
+        return@withContext Pair(fixed.copy(id = id, mmsIncomplete = !notDownloaded && !complete,
+            filterPass = code.isNotBlank(), filterCode = code), db.conversations().byId(convo.id) ?: convo)
     }
 
     private data class RawPart(val id: Long, val ct: String, val name: String, val text: String?)
@@ -1313,6 +1481,7 @@ class Repo private constructor(private val context: Context) {
                 db.withTransaction {
                     if (body != existing.body) {
                         db.messages().updateBody(existing.id, body)
+                        db.messages().setFilterProjection(existing.id, "")
                         if (!existing.isMine && !existing.blockedByKeyword && matchesKeyword(body, existing.address))
                             db.messages().blockByKeyword(existing.id)
                     }
@@ -1344,6 +1513,19 @@ class Repo private constructor(private val context: Context) {
         if (!changed && MmsContentPolicy.emptyContent(true, existing.body, db.parts().byMessage(existing.id).size) &&
             db.conversations().byId(existing.convoId)?.snippet == "MMS") changed = true
         if (changed) {
+            chatFilterMutex.withLock {
+                db.withTransaction {
+                    val live = db.messages().byId(existing.id) ?: return@withTransaction
+                    if (!live.isMine) {
+                        val current = policy()
+                        val c = db.conversations().byId(live.convoId) ?: return@withTransaction
+                        val fresh = refreshFilterFlags(c, current)
+                        val code = if (!live.mmsIncomplete && !MmsStub.isStub(live.body))
+                            incomingProjection(fresh, live.body, live.blockedByKeyword, current) else ""
+                        db.messages().setFilterProjection(live.id, code)
+                    }
+                }
+            }
             refreshConversation(existing.convoId, allowTrim = false)
             if (destination != existing.convoId) refreshConversation(destination, allowTrim = false)
             ChangeBus.ping()
@@ -1600,6 +1782,22 @@ class Repo private constructor(private val context: Context) {
         return all.filter { canonical(it) != own }.ifEmpty { all }
     }
 
+    private fun outgoingAllowed(convo: ConversationEntity, addresses: List<String>, line: Int,
+                                current: MessagingPolicy = policy()): Boolean {
+        if (NotesChat.isNotes(convo)) return true
+        val frozen = addresses.filter { it.isNotBlank() }
+        val sameAsCurrent = PhoneUtils.convoKey(frozen) == PhoneUtils.convoKey(sendTargets(convo, line))
+        val logical = if (sameAsCurrent) convo.addressList() else frozen
+        return current.allows(logical, frozen, ::isLiveContact)
+    }
+
+    private fun allowOutgoingOrExplain(convo: ConversationEntity, addresses: List<String>, line: Int,
+                                      explain: Boolean = true): Boolean {
+        val ok = outgoingAllowed(convo, addresses, line)
+        if (!ok && explain) explainSendBlock(com.shomer.messages.R.string.send_chat_filtered)
+        return ok
+    }
+
     private fun textUsesMms(text: String, addresses: List<String>, convo: ConversationEntity, line: Int): Boolean {
         val segments = runCatching { Sender.managerForOutgoing(context, line).divideMessage(text)?.size ?: 1 }
             .getOrDefault(1)
@@ -1696,7 +1894,7 @@ class Repo private constructor(private val context: Context) {
         requiredLine: Int? = null, exactRecipient: String? = null, explainBlocked: Boolean = true,
         forwardTarget: ConversationEntity? = null, evidence: ForwardWriteEvidence? = null,
         autoReplyFresh: (() -> Boolean)? = null, autoReplyAdmission: (suspend () -> Boolean)? = null,
-        carrierOnly: Boolean = false,
+        autoReplyPermit: AutoReplyPermit? = null, carrierOnly: Boolean = false,
     ): Long? {
         outgoingRecovery.await()
         val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return null
@@ -1710,9 +1908,11 @@ class Repo private constructor(private val context: Context) {
         if (text.isBlank()) return null
         val line = chooseOutgoingLine(requiredLine, explainBlocked) ?: return null
         val addresses = exactRecipient?.let { listOf(it) } ?: sendTargets(convo, line)
-        if (addresses.isEmpty()) return null
+        if (addresses.isEmpty() || (autoReplyPermit?.blocked != true &&
+            !allowOutgoingOrExplain(convo, addresses, line, explainBlocked))) return null
 
-        val asGroupMms = textUsesMms(text, addresses, convo, line)
+        // A blocked automatic reply is an ordinary SMS, never an MMS or group send.
+        val asGroupMms = if (autoReplyPermit?.blocked == true) false else textUsesMms(text, addresses, convo, line)
         val now = System.currentTimeMillis()
         // every GROUP send gets the per-recipient map — group-MMS included,
         // so its details list recipients and its meta line can count
@@ -1724,7 +1924,8 @@ class Repo private constructor(private val context: Context) {
         val msg = MessageEntity(
             convoId = convoId, address = addresses.joinToString("|"), body = text, date = now,
             isMine = true, status = MsgStatus.SENDING, isMms = asGroupMms, subId = line,
-            dispatchMode = convo.groupMode, recipientStatuses = initialStatuses
+            dispatchMode = convo.groupMode, recipientStatuses = initialStatuses,
+            automatedReply = autoReplyPermit != null, blockedAutoReply = autoReplyPermit?.blocked == true
         )
         suspend fun insertOutbox(): Long {
             if (autoReplyFresh?.invoke() == false) throw StaleAutoReply()
@@ -1735,11 +1936,21 @@ class Repo private constructor(private val context: Context) {
             return db.messages().insert(msg)
         }
         val id = try {
-            if (autoReplyAdmission == null) insertOutbox() else db.withTransaction {
-                if (!autoReplyAdmission()) return@withTransaction null
-                val inserted = insertOutbox()
-                if (autoReplyFresh?.invoke() == false) throw StaleAutoReply()
-                inserted
+            chatFilterMutex.withLock {
+                val accepted = db.withTransaction {
+                    val current = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return@withTransaction null
+                    if (!current.matchesForwardTarget(forwardTarget) ||
+                        (autoReplyPermit?.blocked != true && !allowOutgoingOrExplain(current, addresses, line, explainBlocked)) ||
+                        (autoReplyAdmission != null && !autoReplyAdmission())) return@withTransaction null
+                    val inserted = insertOutbox()
+                    if (autoReplyFresh?.invoke() == false) throw StaleAutoReply()
+                    if (autoReplyPermit?.blocked != true) db.conversations().unarchiveForNewMessage(inserted)
+                    inserted
+                }
+                autoReplyPermits.entries.removeAll { !it.value.fresh() }
+                if (accepted != null && autoReplyPermit != null && autoReplyPermits.size < 256)
+                    autoReplyPermits[accepted] = autoReplyPermit
+                accepted
             }
         } catch (_: StaleAutoReply) {
             return null
@@ -1779,7 +1990,7 @@ class Repo private constructor(private val context: Context) {
         if (attachments.isEmpty()) return null
         val line = chooseOutgoingLine() ?: return null
         val addresses = sendTargets(convo, line)
-        if (addresses.isEmpty()) return null
+        if (addresses.isEmpty() || !allowOutgoingOrExplain(convo, addresses, line)) return null
         val headroom = com.shomer.messages.util.VideoCompressor.targetBytes(context, line)
         val needsCompress = attachments.any { (path, mime, _) ->
             mime.startsWith("video/") &&
@@ -1842,13 +2053,19 @@ class Repo private constructor(private val context: Context) {
                     fileName = name, size = File(path).length(), width = dims.first, height = dims.second)
             }
         }
-        evidence?.started = true
-        val (id, partIds) = attachmentStorageMutex.withLock {
-            db.withTransaction {
-                val messageId = db.messages().insert(msg)
-                messageId to preparedParts.map { db.parts().insert(it.copy(messageId = messageId)) }
+        val (id, partIds) = chatFilterMutex.withLock {
+            attachmentStorageMutex.withLock {
+                db.withTransaction {
+                    val current = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return@withTransaction null
+                    if (!current.matchesForwardTarget(forwardTarget) || !allowOutgoingOrExplain(current, addresses, line)) return@withTransaction null
+                    evidence?.started = true
+                    val messageId = db.messages().insert(msg)
+                    val partIds = preparedParts.map { db.parts().insert(it.copy(messageId = messageId)) }
+                    db.conversations().unarchiveForNewMessage(messageId)
+                    messageId to partIds
+                }
             }
-        }
+        } ?: return null
         evidence?.acceptedId = id
         // The durable queue owns these files now. Opening another screen must
         // not cancel the prepared send after the draft was accepted.
@@ -1996,22 +2213,43 @@ class Repo private constructor(private val context: Context) {
         ChangeBus.ping()
     }
 
-    internal suspend fun markDispatchHandoff(messageId: Long, target: String, token: String): Boolean {
-        val claimed = db.withTransaction {
-            val m = db.messages().byId(messageId) ?: return@withTransaction false
-            if (m.deletedAt != null || m.status != MsgStatus.SENDING || m.dispatchToken != token ||
-                !Sender.canUseSubscription(context, m.subId)
-            ) return@withTransaction false
-            db.dispatches().startHandoff(messageId, target, token) == 1
+    /** The same policy lock serializes settings with the *actual* carrier
+     * call. A positive DB claim is not an open-ended transport authorization. */
+    internal suspend fun dispatchHandoff(messageId: Long, target: String, token: String,
+                                        actual: List<String>, text: String, transport: () -> Unit): Boolean =
+        chatFilterMutex.withLock {
+            val claimed = db.withTransaction {
+                val m = db.messages().byId(messageId) ?: return@withTransaction false
+                val c = db.conversations().byId(m.convoId) ?: return@withTransaction false
+                val frozen = m.address.split("|").filter(String::isNotBlank)
+                val receiverOk = if (target.isEmpty()) PhoneUtils.convoKey(actual) == PhoneUtils.convoKey(frozen)
+                    else actual.size == 1 && PhoneUtils.normalize(actual.single()) == PhoneUtils.normalize(target) &&
+                        frozen.any { PhoneUtils.normalize(it) == PhoneUtils.normalize(target) }
+                if (m.deletedAt != null || m.status != MsgStatus.SENDING || m.dispatchToken != token ||
+                    !Sender.canUseSubscription(context, m.subId) || !receiverOk || m.body != text
+                ) return@withTransaction false
+                val permit = autoReplyPermits[m.id]
+                val allowed = !m.policyRevoked && if (m.automatedReply)
+                    permit != null && exactAutoReplyAllowed(m, c, permit)
+                else outgoingAllowed(c, frozen, m.subId)
+                if (!allowed) {
+                    db.messages().markPolicyRevoked(m.id)
+                    autoReplyPermits.remove(m.id)
+                    return@withTransaction false
+                }
+                val handoff = db.dispatches().startHandoff(messageId, target, token) == 1
+                if (handoff) autoReplyPermits.remove(m.id) // single recipient, one use
+                handoff
+            }
+            if (!claimed) return@withLock false
+            scope.launch {
+                // A missing framework callback never authorizes resubmission.
+                kotlinx.coroutines.delay(120_000)
+                onDispatchResult(messageId, target, token, 0, false, confirmationTimedOut = true)
+            }
+            transport()
+            true
         }
-        if (claimed) scope.launch {
-            // Process-death recovery covers a lost timer. A live process must also stop showing
-            // Sending when Android never returns a callback. This never submits or retries.
-            kotlinx.coroutines.delay(120_000)
-            onDispatchResult(messageId, target, token, 0, false, confirmationTimedOut = true)
-        }
-        return claimed
-    }
 
     private fun dispatchStatus(row: OutgoingDispatch): Int =
         DispatchPolicy.dispatchStatus(row.sent, row.delivered, row.handoffState)
@@ -2050,17 +2288,33 @@ class Repo private constructor(private val context: Context) {
     /** Claim once before creating any provider rows or handing the send to Android. */
     internal suspend fun beginDispatch(messageId: Long, targets: List<String>, mms: Boolean): String? {
         outgoingRecovery.await()
-        return db.withTransaction {
-            val token = java.util.UUID.randomUUID().toString()
-            if (targets.isEmpty() || db.messages().claimDispatch(messageId, token) == 0) {
-                return@withTransaction null
+        var interrupted: Long? = null
+        val result = chatFilterMutex.withLock {
+            db.withTransaction {
+                val m = db.messages().byId(messageId) ?: return@withTransaction null
+                val c = db.conversations().byId(m.convoId) ?: return@withTransaction null
+                if (m.status != MsgStatus.SENDING || m.deletedAt != null || m.dispatchToken.isNotEmpty() ||
+                    targets.isEmpty()) return@withTransaction null
+                val permit = autoReplyPermits[m.id]
+                if (m.policyRevoked || (if (m.automatedReply) permit == null || !exactAutoReplyAllowed(m, c, permit)
+                    else !outgoingAllowed(c, m.address.split("|"), m.subId))) {
+                    db.messages().markPolicyRevoked(m.id)
+                    db.messages().finishOutgoingRecovery(m.id, m.dispatchToken, MsgStatus.SEND_INTERRUPTED, m.recipientStatuses)
+                    autoReplyPermits.remove(m.id)
+                    interrupted = m.convoId
+                    return@withTransaction null
+                }
+                val token = java.util.UUID.randomUUID().toString()
+                if (db.messages().claimDispatch(messageId, token) == 0) return@withTransaction null
+                for (target in targets.distinct()) {
+                    db.dispatches().put(OutgoingDispatch(messageId, target, token, mms,
+                        DispatchPolicy.pending(1), DispatchPolicy.pending(1)))
+                }
+                token
             }
-            for (target in targets.distinct()) {
-                db.dispatches().put(OutgoingDispatch(messageId, target, token, mms,
-                    DispatchPolicy.pending(1), DispatchPolicy.pending(1)))
-            }
-            token
         }
+        interrupted?.let { scope.launch { refreshAndPing(it) } }
+        return result
     }
 
     internal suspend fun registerDispatch(
@@ -2308,13 +2562,18 @@ class Repo private constructor(private val context: Context) {
         for (ids in exactVisibleIds.asSequence().filter { it > 0 }.distinct().chunked(100)) {
             for (m in db.messages().readReceiptCandidates(convoId, ids, since)) {
                 if (MmsStub.isStub(m.body)) continue
+                val c = db.conversations().byId(convoId) ?: continue
+                if (!outgoingAllowed(c, listOf(m.address), m.subId)) continue
                 try {
                     com.shomer.messages.sms.MmsReadReceipts.submit(context, m, ::isNumberBlocked) {
                         db.messages().readReceiptCandidates(convoId, listOf(m.id), since)
                             .singleOrNull()?.let { current ->
                                 current.telephonyId == m.telephonyId && current.subId == m.subId &&
                                     current.address == m.address && current.providerFingerprint == m.providerFingerprint &&
-                                    !MmsStub.isStub(current.body)
+                                    !MmsStub.isStub(current.body) &&
+                                    db.conversations().byId(convoId)?.let {
+                                        outgoingAllowed(it, listOf(current.address), current.subId)
+                                    } == true
                             } == true
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -2681,22 +2940,24 @@ class Repo private constructor(private val context: Context) {
     }
 
     suspend fun armAutomaticRetry(messageId: Long): Boolean {
-        val updated = db.withTransaction {
+        val updated = chatFilterMutex.withLock { db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction null
-            if (!m.isMine || m.deletedAt != null || m.status != MsgStatus.FAILED ||
+            val c = db.conversations().byId(m.convoId) ?: return@withTransaction null
+            if (!m.isMine || m.deletedAt != null || m.status != MsgStatus.FAILED || m.automatedReply ||
+                m.policyRevoked || !outgoingAllowed(c, m.address.split("|"), m.subId) ||
                 !Sender.canUseSubscription(context, m.subId) ||
                 db.dispatches().forMessage(m.id).any { dispatchStatus(it) == MsgStatus.SEND_UNCONFIRMED }
             ) return@withTransaction null
             db.messages().setStatus(messageId, MsgStatus.RETRYING)
             m
-        } ?: return false
+        } } ?: return false
         refreshAndPing(updated.convoId)
         return true
     }
 
     suspend fun retry(messageId: Long, automatic: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         outgoingRecovery.await()
-        val queued = db.withTransaction {
+        val queued = chatFilterMutex.withLock { db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction null
             if (!m.isMine || m.deletedAt != null ||
                 (automatic && m.status != MsgStatus.RETRYING) ||
@@ -2711,6 +2972,14 @@ class Repo private constructor(private val context: Context) {
             // Existing wire recipients win over mutable group membership. For a
             // broadcast, resend only recipients with a known failed attempt.
             val original = m.address.split("|").filter { it.isNotBlank() }.ifEmpty { sendTargets(convo, m.subId) }
+            if (m.automatedReply || (automatic && m.policyRevoked) ||
+                !allowOutgoingOrExplain(convo, original, m.subId, !automatic)) {
+                if (automatic) {
+                    db.messages().markPolicyRevoked(m.id)
+                    db.messages().cancelAutomaticRetry(m.id)
+                }
+                return@withTransaction null
+            }
             val attempts = db.dispatches().forMessage(m.id)
             val prior = parseStatuses(m.recipientStatuses)
             val states = dispatchStates(attempts, m.dispatchToken)
@@ -2737,9 +3006,10 @@ class Repo private constructor(private val context: Context) {
             ) return@withTransaction null
             // A retry retains the old exact row as a known provider copy and
             // links the new provider outbox separately. No text/time purges.
+            if (!automatic) db.messages().clearPolicyRevoked(m.id)
             db.messages().clearTelephonyId(m.id)
             Triple(m, unsuccessful, db.parts().byMessage(m.id))
-        } ?: return@withContext false
+        } } ?: return@withContext false
         val (m, targets, parts) = queued
         if (m.isMms || parts.isNotEmpty()) {
             Sender.sendMms(context, m.id, m.body, targets,
@@ -2793,7 +3063,7 @@ class Repo private constructor(private val context: Context) {
         if (text.isBlank() || sendAt <= System.currentTimeMillis()) return@withContext null
         val line = chooseOutgoingLine() ?: return@withContext null
         val addresses = sendTargets(convo, line)
-        if (addresses.isEmpty()) return@withContext null
+        if (addresses.isEmpty() || !allowOutgoingOrExplain(convo, addresses, line)) return@withContext null
         val msg = MessageEntity(
             convoId = convoId, address = addresses.joinToString("|"), body = text, date = sendAt,
             isMine = true, status = MsgStatus.SCHEDULED, scheduledAt = sendAt, subId = line,
@@ -2807,14 +3077,16 @@ class Repo private constructor(private val context: Context) {
             withContext(kotlinx.coroutines.NonCancellable) {
                 var armedId: Long? = null
                 try {
-                    val committed = db.withTransaction {
-                        if (sendAt <= System.currentTimeMillis()) return@withTransaction null
+                    val committed = chatFilterMutex.withLock { db.withTransaction {
+                        val current = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return@withTransaction null
+                        if (sendAt <= System.currentTimeMillis() || !allowOutgoingOrExplain(current, addresses, line))
+                            return@withTransaction null
                         evidence?.started = true
                         val inserted = db.messages().insert(msg)
                         armedId = inserted
                         setAlarm(inserted, sendAt)
                         inserted
-                    }
+                    } }
                     // Only after the required alarm was registered and Room committed.
                     evidence?.acceptedId = committed
                     committed
@@ -2852,7 +3124,7 @@ class Repo private constructor(private val context: Context) {
         outgoingRecovery.await()
         var blockedConvo: Long? = null
         var earlyAlarmAt: Long? = null
-        val scheduled = db.withTransaction {
+        val scheduled = chatFilterMutex.withLock { db.withTransaction {
             val m = db.messages().byId(messageId) ?: return@withTransaction null
             val at = m.scheduledAt ?: return@withTransaction null
             val now = System.currentTimeMillis()
@@ -2875,7 +3147,8 @@ class Repo private constructor(private val context: Context) {
             if (NotesChat.isNotes(convo)) return@withTransaction null
             val addresses = m.address.split("|").filter { it.isNotBlank() }
             if (addresses.isEmpty()) return@withTransaction null
-            val canSend = chooseOutgoingLine(m.subId, explain = sendNow) != null
+            val permitted = !m.policyRevoked && allowOutgoingOrExplain(convo, addresses, m.subId, sendNow)
+            val canSend = permitted && chooseOutgoingLine(m.subId, explain = sendNow) != null
             // The SIM/role checks can block: a clock move can now make this
             // broadcast early again, or put it past the late-send cutoff.
             val claimTime = System.currentTimeMillis()
@@ -2892,6 +3165,11 @@ class Repo private constructor(private val context: Context) {
                 ScheduledDelivery.Decision.SEND -> Unit
             }
             if (!canSend) {
+                if (!permitted) {
+                    db.messages().markPolicyRevoked(messageId)
+                    if (db.messages().interruptDueSchedule(messageId, Long.MAX_VALUE) == 1) blockedConvo = m.convoId
+                    return@withTransaction null
+                }
                 // Due alarms never wait to surprise-send on a different line or
                 // after role regain. An early explicit Send now can leave it armed.
                 if (at <= claimTime && db.messages().interruptDueSchedule(messageId, claimTime) == 1)
@@ -2907,8 +3185,9 @@ class Repo private constructor(private val context: Context) {
                 db.messages().setRecipientStatuses(messageId,
                     addresses.joinToString(",") { "${PhoneUtils.normalize(it)}=${MsgStatus.SENDING}" })
             }
+            db.conversations().unarchiveForNewMessage(messageId)
             Triple(m, addresses, asMms)
-        } ?: run {
+        } } ?: run {
             // The old one-shot alarm was consumed. Arm its exact still-pending row
             // outside the claim transaction, in the normal alarm-write lock order.
             earlyAlarmAt?.let { rearmPendingAlarm(messageId, it) }
@@ -2980,6 +3259,9 @@ class Repo private constructor(private val context: Context) {
                 try {
                     db.withTransaction {
                         val row = db.messages().byId(messageId) ?: return@withTransaction ScheduleAlarmRetry.UNAVAILABLE
+                        val c = db.conversations().byId(row.convoId) ?: return@withTransaction ScheduleAlarmRetry.UNAVAILABLE
+                        if (row.policyRevoked || !outgoingAllowed(c, row.address.split("|"), row.subId))
+                            return@withTransaction ScheduleAlarmRetry.UNAVAILABLE
                         val at = row.scheduledAt ?: return@withTransaction ScheduleAlarmRetry.UNAVAILABLE
                         val now = System.currentTimeMillis()
                         if (at <= now) {
@@ -3280,8 +3562,14 @@ class Repo private constructor(private val context: Context) {
             val prefs = Prefs.get(context)
             val now = System.currentTimeMillis()
             if (!force && now - prefs.contactsRefreshedAt < 60_000L) return@launch
-            if (!ContactsHelper.hasPermission(context)) return@launch
-            val contacts = ContactsHelper.loadAllOrNull(context) ?: return@launch
+            if (!ContactsHelper.hasPermission(context)) {
+                if (prefs.chatFilterContacts) applyChatFilter()
+                return@launch
+            }
+            val contacts = ContactsHelper.loadAllOrNull(context) ?: run {
+                if (prefs.chatFilterContacts) applyChatFilter()
+                return@launch
+            }
             prefs.contactsRefreshedAt = now
             val nameByKey = HashMap<String, String>()
             val photoByKey = HashMap<String, String>()
@@ -3522,11 +3810,20 @@ class Repo private constructor(private val context: Context) {
                 else -> MsgStatus.SENT
             }
             val convo = getOrCreateConversation(listOf(address))
-            val localId = db.messages().insert(MessageEntity(
-                convoId = convo.id, address = address, body = body, date = date, isMine = mine,
-                status = status, read = native.read || mine, blockedByKeyword = !mine && matchesKeyword(body, address),
-                subId = row.line, telephonyId = id, telephonyIsMms = false, providerFingerprint = row.fingerprint
-            ))
+            val localId = chatFilterMutex.withLock {
+                db.withTransaction {
+                    val current = policy()
+                    val liveConvo = refreshFilterFlags(db.conversations().byId(convo.id) ?: convo, current)
+                    val keyword = !mine && matchesKeyword(body, address)
+                    val code = if (!mine) incomingProjection(liveConvo, body, keyword, current) else ""
+                    db.messages().insert(MessageEntity(
+                        convoId = convo.id, address = address, body = body, date = date, isMine = mine,
+                        status = status, read = native.read || mine, blockedByKeyword = keyword,
+                        filterPass = code.isNotBlank(), filterCode = code,
+                        subId = row.line, telephonyId = id, telephonyIsMms = false, providerFingerprint = row.fingerprint
+                    ))
+                }
+            }
             if (liveSync) extractElements(localId, body)
             convo.id
         }

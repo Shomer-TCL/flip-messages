@@ -590,6 +590,29 @@ class Prefs(context: Context) {
     var arRotateIdx: Int
         get() = sp.getInt("ar_rotate_idx", 0)
         set(v) = sp.edit().putInt("ar_rotate_idx", v).apply()
+    // Independent opt-in blocked-chat reply channel (no migration enables it).
+    var arBlockedEnabled: Boolean
+        get() = sp.getBoolean("ar_blocked_enabled", false)
+        set(v) = sp.edit().putBoolean("ar_blocked_enabled", v).apply()
+    var arBlockedMessage: String
+        get() = sp.getString("ar_blocked_message", "") ?: ""
+        set(v) = sp.edit().putString("ar_blocked_message", v).apply()
+    var arBlockedFrequency: String
+        get() = sp.getString("ar_blocked_frequency", "once_conversation") ?: "once_conversation"
+        set(v) = sp.edit().putString("ar_blocked_frequency", v).apply()
+    var arBlockedIntervalValue: Int
+        get() = (sp.getString("ar_blocked_interval_value", "1") ?: "1").trim().toIntOrNull() ?: 1
+        set(v) = sp.edit().putString("ar_blocked_interval_value", v.toString()).apply()
+    var arBlockedIntervalUnit: String
+        get() = sp.getString("ar_blocked_interval_unit", "hours") ?: "hours"
+        set(v) = sp.edit().putString("ar_blocked_interval_unit", v).apply()
+    var arBlockedDelaySeconds: Int
+        get() = (sp.getString("ar_blocked_delay_seconds", "5") ?: "5").trim().toIntOrNull() ?: 5
+        set(v) = sp.edit().putString("ar_blocked_delay_seconds", v.toString()).apply()
+    var arBlockedShortCodes: Boolean
+        get() = sp.getBoolean("ar_blocked_short_codes", false)
+        set(v) = sp.edit().putBoolean("ar_blocked_short_codes", v).apply()
+
     // per-number bookkeeping, keyed by AutoReply.key(address)
     fun arLast(addrKey: String): Long = sp.getLong("ar_last_$addrKey", 0)
     fun setArLast(addrKey: String, t: Long) { sp.edit().putLong("ar_last_$addrKey", t).apply() }

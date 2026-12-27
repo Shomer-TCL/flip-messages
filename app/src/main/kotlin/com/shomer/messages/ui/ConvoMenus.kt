@@ -129,29 +129,6 @@ object ConvoMenus {
         }
     }
 
-    /** Writing to a chat that is not on the whitelist: neither it nor its answers would show. Asked once per chat. */
-    suspend fun askAboutUnlisted(activity: BaseActivity, repo: Repo, convoId: Long) {
-        val prefs = com.shomer.messages.util.Prefs.get(activity)
-        if (prefs.chatFilterMode != com.shomer.messages.util.ChatFilter.WHITELIST) return
-        val c = repo.db.conversations().byId(convoId)?.takeIf { it.filtered } ?: return
-        if (repo.db.messages().newest(c.id)?.isMine != true) return
-        // Read after the storage answered: two callers must not both ask.
-        val asked = prefs.chatFilterAsked
-        if (c.id.toString() in asked) return
-        if (activity.isFinishing || !activity.hasWindowFocus()) return
-        prefs.chatFilterAsked = asked + c.id.toString()
-        DsmsAlertBuilder(activity)
-            .setTitle(c.displayTitle())
-            .setMessage(R.string.cf_unlisted_ask)
-            .setPositiveButton(R.string.add) { _, _ ->
-                ChatFilterPassword.ask(activity) {
-                    activity.lifecycleScope.launch { repo.changeChatList(true, listOf(c.addresses), add = true) }
-                }
-            }
-            .setNegativeButton(R.string.cf_not_now, null)
-            .show()
-    }
-
     /** Per-conversation auto-reply override: app rules, never, or its own
      *  message for this one number. Reached from both conversation menus. */
     private fun arOverrideDialog(activity: BaseActivity, key: String) {

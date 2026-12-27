@@ -11,6 +11,19 @@ class NativeMmsReadTest {
     private fun copy(input: InputStream, size: Long, cap: Long = 10) =
         NativeMmsRead.copy(input, ByteArrayOutputStream(), size, cap)
 
+    @Test fun onlyAuthenticatedNewNoticeModesCanWakeArchive() {
+        for (manual in listOf(false, true)) {
+            val recovered = NativeMmsRead.noticeMode(manual, newArrival = false)
+            val live = NativeMmsRead.noticeMode(manual, newArrival = true)
+            assertFalse(NativeMmsRead.newArrivalNotice(recovered))
+            assertTrue(NativeMmsRead.newArrivalNotice(live))
+            assertEquals(manual, NativeMmsRead.manualNotice(recovered))
+            assertEquals(manual, NativeMmsRead.manualNotice(live))
+        }
+        assertFalse(NativeMmsRead.newArrivalNotice(0))
+        assertFalse(NativeMmsRead.newArrivalNotice(99))
+    }
+
     @Test fun requiresExactStreamBeforePublishing() {
         assertTrue(copy(bytes(1, 2), 2))
         assertFalse(copy(bytes(1), 2))

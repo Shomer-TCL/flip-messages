@@ -9,6 +9,20 @@ internal object NativeMmsRead {
     const val MAX_PARTS = 128
     const val AUTOMATIC = 1
     const val MANUAL = 2
+    // Existing values 1/2 may also come from startup reconciliation; they
+    // deliberately carry no authority to wake an archived conversation.
+    const val NEW_AUTOMATIC = 3
+    const val NEW_MANUAL = 4
+
+    fun noticeMode(manual: Boolean, newArrival: Boolean): Int = when {
+        newArrival && manual -> NEW_MANUAL
+        newArrival -> NEW_AUTOMATIC
+        manual -> MANUAL
+        else -> AUTOMATIC
+    }
+
+    fun manualNotice(mode: Int) = mode == MANUAL || mode == NEW_MANUAL
+    fun newArrivalNotice(mode: Int) = mode == NEW_AUTOMATIC || mode == NEW_MANUAL
 
     fun acceptPart(id: Long, count: Int, seen: MutableSet<Long>) =
         id > 0 && count < MAX_PARTS && seen.add(id)

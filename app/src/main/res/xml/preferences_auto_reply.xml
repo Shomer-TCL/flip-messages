@@ -2,6 +2,7 @@
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
+    <PreferenceCategory android:title="@string/ar_normal_category" app:iconSpaceReserved="false">
     <SwitchPreferenceCompat
         app:iconSpaceReserved="false"
         app:singleLineTitle="false"
@@ -64,6 +65,7 @@
         app:iconSpaceReserved="false"
         android:key="ar_interval_value"
         android:title="@string/ar_interval_value"
+        android:defaultValue="1"
         app:useSimpleSummaryProvider="true" />
 
     <ListPreference
@@ -79,9 +81,68 @@
         app:iconSpaceReserved="false"
         android:key="ar_delay_seconds"
         android:title="@string/ar_delay"
-        android:summary="@string/ar_delay_summary"
+        android:defaultValue="5"
         app:useSimpleSummaryProvider="true" />
 
+    <Preference
+        app:iconSpaceReserved="false"
+        android:key="ar_schedules"
+        android:title="@string/ar_schedules"
+        android:summary="@string/ar_schedules_summary" />
+
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="@string/ar_blocked_category" app:iconSpaceReserved="false">
+        <SwitchPreferenceCompat
+            app:iconSpaceReserved="false"
+            app:singleLineTitle="false"
+            android:key="ar_blocked_enabled"
+            android:title="@string/ar_blocked_enable"
+            android:summary="@string/ar_blocked_enable_summary"
+            android:defaultValue="false" />
+        <EditTextPreference
+            app:iconSpaceReserved="false"
+            android:key="ar_blocked_message"
+            android:title="@string/ar_blocked_message"
+            app:useSimpleSummaryProvider="true" />
+        <ListPreference
+            app:iconSpaceReserved="false"
+            android:key="ar_blocked_frequency"
+            android:title="@string/ar_frequency"
+            android:entries="@array/ar_freq_entries"
+            android:entryValues="@array/ar_freq_values"
+            android:defaultValue="once_conversation"
+            android:summary="%s" />
+        <EditTextPreference
+            app:iconSpaceReserved="false"
+            android:key="ar_blocked_interval_value"
+            android:title="@string/ar_interval_value"
+            android:defaultValue="1"
+            app:useSimpleSummaryProvider="true" />
+        <ListPreference
+            app:iconSpaceReserved="false"
+            android:key="ar_blocked_interval_unit"
+            android:title="@string/ar_interval_unit"
+            android:entries="@array/ar_unit_entries"
+            android:entryValues="@array/ar_unit_values"
+            android:defaultValue="hours"
+            android:summary="%s" />
+        <EditTextPreference
+            app:iconSpaceReserved="false"
+            android:key="ar_blocked_delay_seconds"
+            android:title="@string/ar_delay"
+            android:defaultValue="5"
+            app:useSimpleSummaryProvider="true" />
+        <SwitchPreferenceCompat
+            app:iconSpaceReserved="false"
+            app:singleLineTitle="false"
+            android:key="ar_blocked_short_codes"
+            android:title="@string/ar_blocked_short_codes"
+            android:summary="@string/ar_blocked_short_codes_summary"
+            android:defaultValue="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="@string/ar_shared_category" app:iconSpaceReserved="false">
     <SwitchPreferenceCompat
         app:iconSpaceReserved="false"
         app:singleLineTitle="false"
@@ -90,10 +151,6 @@
         android:summary="@string/ar_skip_groups_summary"
         android:defaultValue="true" />
 
-    <Preference
-        app:iconSpaceReserved="false"
-        android:key="ar_schedules"
-        android:title="@string/ar_schedules"
-        android:summary="@string/ar_schedules_summary" />
+    </PreferenceCategory>
 
 </PreferenceScreen>

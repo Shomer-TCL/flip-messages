@@ -4,7 +4,7 @@ package com.shomer.messages.util
 internal object SettingsArchivePolicy {
     class Invalid : IllegalArgumentException("Invalid settings values")
     private val booleans = setOf(
-        "ar_enabled", "ar_skip_groups", "chat_filter_codes", "chat_filter_contacts", "auto_delete_old", "auto_download_mms", "color_incoming",
+        "ar_enabled", "ar_blocked_enabled", "ar_blocked_short_codes", "ar_skip_groups", "chat_filter_codes", "chat_filter_contacts", "auto_delete_old", "auto_download_mms", "color_incoming",
         "delivery_reports", "group_member_colors", "notes_chat", "notif_persist", "request_read_reports",
         "respond_delivery", "respond_read_reports_opt_in", "save_to_sd", "send_on_left", "sent_colored",
         "show_reactions", "show_search_bar", "softkeys_focusable", "t9_contact_match", "unread_on_top",
@@ -12,7 +12,7 @@ internal object SettingsArchivePolicy {
     )
     private val strings = setOf(
         "ar_alt1", "ar_alt2", "ar_blacklist", "ar_delay_seconds", "ar_interval_value", "ar_message",
-        "ar_schedules", "ar_whitelist", "auto_delete_keep", "chat_bg_all", "dark_chat_bg", "default_tone",
+        "ar_schedules", "ar_blocked_message", "ar_blocked_interval_value", "ar_blocked_delay_seconds", "ar_whitelist", "auto_delete_keep", "chat_bg_all", "dark_chat_bg", "default_tone",
         "incoming_color", "mms_custom_ua", "mms_custom_uaprof", "quick_replies", "sent_color"
     )
     private val enums = mapOf(
@@ -21,6 +21,8 @@ internal object SettingsArchivePolicy {
             "lime", "olive", "brown", "slate"),
         "app_zoom" to setOf("0.7", "0.8", "0.9", "1.0", "1.1"),
         "ar_frequency" to setOf("every", "interval", "once_conversation"),
+        "ar_blocked_frequency" to setOf("every", "interval", "once_conversation"),
+        "ar_blocked_interval_unit" to setOf("days", "hours", "minutes", "months", "weeks"),
         "ar_interval_unit" to setOf("days", "hours", "minutes", "months", "weeks"),
         "ar_mode" to setOf("always", "blacklist", "whitelist"),
         "chat_filter_mode" to setOf("off", "whitelist", "blacklist"),
@@ -90,8 +92,9 @@ internal object SettingsArchivePolicy {
         return when (key) {
             "app_zoom" -> value.toFloatOrNull()?.let { it.isFinite() && it in 0.5f..2f } == true
             "auto_delete_keep" -> number()?.let { it in 1..100_000 } == true
-            "ar_interval_value" -> value.isBlank() || number()?.let { it in 1..10_000 } == true
+            "ar_interval_value", "ar_blocked_interval_value" -> value.isBlank() || number()?.let { it in 1..10_000 } == true
             "ar_delay_seconds" -> value.isBlank() || number()?.let { it in 0..86_400 } == true
+            "ar_blocked_delay_seconds" -> number()?.let { it in 0..120 } == true
             "sent_color", "incoming_color" -> value in setOf("", "default", "accent", "same") || color.matches(value)
             "dark_chat_bg" -> value in setOf("", "default", "same", "accent") || color.matches(value)
             "chat_bg_all" -> value in setOf("", "default", "same", "accent") || color.matches(value)

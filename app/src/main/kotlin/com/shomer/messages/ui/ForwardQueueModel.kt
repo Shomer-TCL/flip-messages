@@ -149,12 +149,12 @@ internal class ForwardQueueModel : ViewModel() {
         private suspend fun enqueue(batch: ForwardLedger.Batch, entry: ForwardLedger.Entry): ForwardResult {
             val job = entry.job
             val unavailable = ForwardResult.rejected(job, ForwardRejection.UNAVAILABLE)
-            val current = repo.db.messages().byId(job.messageId)
+            val current = repo.db.messages().visibleById(sourceId, job.messageId)
             if (current == null || current.mmsIncomplete || current.deletedAt != null || current.blockedByKeyword ||
                 current.convoId != sourceId) return unavailable
             val dest = repo.db.conversations().byId(job.chatId)
             if (dest == null || dest.hidden || dest.identity() != entry.targetHash) return unavailable
-            val parts = repo.db.parts().byMessage(current.id)
+            val parts = repo.db.parts().visibleByMessages(listOf(current.id))
             if (sourceHash(current, parts) != entry.sourceHash ||
                 (parts.isEmpty() && com.shomer.messages.data.MmsStub.isStub(current.body))) return unavailable
             val staged = try {
@@ -175,9 +175,9 @@ internal class ForwardQueueModel : ViewModel() {
             var retain = false
             try {
                 // Recheck again after a potentially slow attachment copy.
-                val fresh = repo.db.messages().byId(current.id)
+                val fresh = repo.db.messages().visibleById(sourceId, current.id)
                 if (fresh == null || fresh.deletedAt != null || fresh.blockedByKeyword ||
-                    sourceHash(fresh, repo.db.parts().byMessage(fresh.id)) != entry.sourceHash)
+                    sourceHash(fresh, repo.db.parts().visibleByMessages(listOf(fresh.id))) != entry.sourceHash)
                     return unavailable
                 val id = repo.queueForward(dest, fresh.body, staged, evidence)
                 retain = id != null

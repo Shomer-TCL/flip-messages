@@ -60,17 +60,6 @@ object AutoReplyUi {
             setSingleLine(true)
         }
 
-    /** "all"/blank = every day; "weekdays", "weekends", or digits 0-6 (Sun=0). */
-    private fun parseDays(raw: String): Set<Int>? {
-        val s = raw.trim().lowercase()
-        if (s.isEmpty() || s == "all") return null
-        if (s.startsWith("weekd")) return setOf(1, 2, 3, 4, 5)
-        if (s.startsWith("weekend")) return setOf(0, 6)
-        val days = s.split(",").mapNotNull { it.trim().toIntOrNull() }
-            .filter { it in 0..6 }.toSet()
-        return days.ifEmpty { null }
-    }
-
     private fun editDialog(activity: BaseActivity, idx: Int, onDone: () -> Unit) {
         val p = Prefs.get(activity)
         val list = AutoReply.parseSchedules(p).toMutableList()
@@ -99,25 +88,27 @@ object AutoReplyUi {
         box.addView(end)
         box.addView(days)
         box.addView(msg)
-        GreenKeyAlertBuilder(activity)
+        val dialog = GreenKeyAlertBuilder(activity)
             .setTitle(if (idx < 0) R.string.ar_sched_add else R.string.ar_sched_edit)
             .setView(box)
-            .setPositiveButton(R.string.save) { _, _ ->
-                val s = AutoReply.parseTime(start.text.toString())
-                val e = AutoReply.parseTime(end.text.toString())
-                val m = msg.text.toString().trim()
-                val d = parseDays(days.text.toString())
-                if (s == null || e == null || m.isEmpty()) {
-                    Toast.makeText(activity, R.string.ar_sched_invalid,
-                        Toast.LENGTH_LONG).show()
-                } else {
-                    val sch = AutoReply.Schedule(s, e, d, m)
-                    if (idx in list.indices) list[idx] = sch else list.add(sch)
-                    AutoReply.writeSchedules(p, list)
-                    onDone()
-                }
-            }
+            .setPositiveButton(R.string.save, null)
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .create()
+        dialog.show()
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            val s = AutoReply.parseTime(start.text.toString())
+            val e = AutoReply.parseTime(end.text.toString())
+            val m = msg.text.toString().trim()
+            val d = runCatching { com.shomer.messages.util.AutoReplyWindow.parseDays(days.text.toString()) }
+            if (s == null || e == null || m.isEmpty() || d.isFailure) {
+                Toast.makeText(activity, R.string.ar_sched_invalid, Toast.LENGTH_LONG).show()
+            } else {
+                val sch = AutoReply.Schedule(s, e, d.getOrThrow(), m)
+                if (idx in list.indices) list[idx] = sch else list.add(sch)
+                AutoReply.writeSchedules(p, list)
+                dialog.dismiss()
+                onDone()
+            }
+        }
     }
 }

@@ -184,7 +184,9 @@ object NotificationHelper {
         visibilityLock.withLock {
             withContext(NonCancellable) {
                 val touched = change()
-                for (id in touched) if (!isEligible(context, id)) withdrawThread(context, id)
+                // Even a still-eligible OTP-only chat may have had a full-text
+                // notification before this filter change. Never leave it posted.
+                for (id in touched) withdrawThread(context, id)
                 if (touched.isNotEmpty()) refreshSingleLocked(context)
             }
         }
@@ -280,8 +282,8 @@ object NotificationHelper {
         visibilityLock.withLock {
             val repo = Repo.get(context)
             val convo = repo.db.conversations().byId(snapshot.id) ?: return@withLock
-            val current = repo.db.messages().byId(msg.id) ?: return@withLock
-            if (!NotificationPrivacy.eligible(convo.hidden, convo.notifBlocked, convo.filtered && !current.filterPass)) return@withLock
+            val current = repo.db.messages().visibleById(convo.id, msg.id) ?: return@withLock
+            if (!NotificationPrivacy.eligible(convo.hidden, convo.notifBlocked, convo.filtered && !(convo.walled && current.filterCode.isNotEmpty()))) return@withLock
             if (current.read || current.deletedAt != null || current.blockedByKeyword || current.convoId != convo.id) return@withLock
             val single = Prefs.get(context).notifMode != "per_convo"
             val total = if (single) repo.db.messages().notificationUnread() else null
@@ -291,7 +293,7 @@ object NotificationHelper {
             } else {
                 // Related message text must be read under the same lock as deletion.
                 val text = try {
-                    repo.reactionPreviewText(current)
+                    if (current.filterCode.isNotEmpty()) null else repo.reactionPreviewText(current)
                 } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                   catch (_: Exception) { null }
                 postThread(context, convo, current, text,
@@ -333,7 +335,8 @@ object NotificationHelper {
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .addAction(0, context.getString(R.string.action_mark_read), markReadPi)
-            .addAction(run {
+            .apply { if (!convo.filtered) {
+            addAction(run {
                 // inline reply: RemoteInput text box in the notification shade
                 // on phones that support it; unsupported shades just show the
                 // action, which opens nothing worse than a no-op
@@ -344,7 +347,7 @@ object NotificationHelper {
                     0, context.getString(R.string.action_reply), riPi
                 ).addRemoteInput(remote).build()
             })
-            .addInvisibleAction(run {
+            addInvisibleAction(run {
                 // Android Auto: semantic reply, no UI on the phone
                 val remote = androidx.core.app.RemoteInput.Builder(ReplyReceiver.KEY_TEXT)
                     .setLabel(context.getString(R.string.action_reply)).build()
@@ -356,6 +359,7 @@ object NotificationHelper {
                     .setShowsUserInterface(false)
                     .build()
             })
+            } }
             .addInvisibleAction(
                 NotificationCompat.Action.Builder(
                     0, context.getString(R.string.action_mark_read), markReadPi

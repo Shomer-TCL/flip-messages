@@ -26,7 +26,7 @@ class AutoReplyFreshnessTest {
         val arm = queue.indexOf("evidence?.started = true")
         val insert = queue.indexOf("db.messages().insert(msg)")
         assertTrue(queue.substring(arm, insert).contains("throw StaleAutoReply()"))
-        val inTransaction = queue.substringAfter("else db.withTransaction").substringBefore("catch (_: StaleAutoReply)")
+        val inTransaction = queue.substringAfter("val accepted = db.withTransaction").substringBefore("catch (_: StaleAutoReply)")
         assertTrue(inTransaction.indexOf("val inserted = insertOutbox()") in
             0 until inTransaction.indexOf("throw StaleAutoReply()"))
         assertTrue(queue.indexOf("evidence?.acceptedId = id") > queue.indexOf("catch (_: StaleAutoReply)"))

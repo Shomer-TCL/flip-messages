@@ -218,10 +218,9 @@ object Reminders {
     suspend fun visiblePreview(context: Context, r: Reminder): Preview? {
         val repo = Repo.get(context)
         val convo = repo.db.conversations().byId(r.convoId) ?: return null
-        if (convo.hidden || convo.notifBlocked) return null
+        if (convo.hidden || convo.notifBlocked || (convo.filtered && !convo.walled)) return null
         val text = if (r.messageId > 0) {
-            val msg = repo.db.messages().byId(r.messageId) ?: return null
-            if (convo.walled && !msg.isMine && !msg.filterPass) return null
+            val msg = repo.db.messages().visibleById(r.convoId, r.messageId) ?: return null
             if (msg.convoId != r.convoId || msg.deletedAt != null || msg.blockedByKeyword) return null
             when {
                 MmsStub.isStub(msg.body) -> context.getString(R.string.snippet_mms_pending)

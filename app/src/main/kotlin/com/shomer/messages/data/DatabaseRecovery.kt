@@ -7,6 +7,8 @@ import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Retain the database, WAL, and private files even if this build cannot open them. */
 internal object PreservingOpenHelperFactory : SupportSQLiteOpenHelper.Factory {
@@ -38,22 +40,28 @@ internal object PreservingOpenHelperFactory : SupportSQLiteOpenHelper.Factory {
 }
 
 internal object DatabaseRecovery {
+    private val admission = Mutex()
     @Volatile private var open = false
     @Volatile var failed = false
         private set
 
     suspend fun ready(context: Context): Boolean = withContext(Dispatchers.IO) {
-        if (open) return@withContext true
-        try {
-            AppDb.get(context).openHelper.writableDatabase
-            open = true
-            failed = false
-            true
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            failed = true
-            false
+        admission.withLock {
+            if (open) return@withLock true
+            try {
+                AppDb.get(context).openHelper.writableDatabase
+                // Upgrade or process restart must finish the authoritative
+                // projection before an Activity can expose previous raw rows.
+                Repo.get(context).applyChatFilter()
+                open = true
+                failed = false
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                failed = true
+                false
+            }
         }
     }
 

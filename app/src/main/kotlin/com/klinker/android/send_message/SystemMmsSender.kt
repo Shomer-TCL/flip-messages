@@ -59,7 +59,7 @@ object SystemMmsSender {
         target: String,
         subscription: Int,
         onPrepared: suspend (Long?, String) -> Boolean,
-        beforeHandoff: suspend () -> Boolean
+        handoff: suspend (() -> Unit) -> Boolean
     ): Long? {
         // ---- build the send request (address handling mirrors AOSP Bugle) ----
         val req = SendReq()
@@ -232,14 +232,15 @@ object SystemMmsSender {
             context, appMessageId.toInt(), sentIntent, flags
         )
 
-        if (!beforeHandoff()) {
+        // The durable policy/dispatch gate owns the actual framework call.
+        // A thrown binder submission may already have taken ownership.
+        if (!handoff {
+                com.shomer.messages.sms.Sender.managerForOutgoing(context, subscription)
+                    .sendMultimediaMessage(context, contentUri, null, overrides, pi)
+            }) {
             sendFile.delete()
             throw IllegalStateException("MMS send no longer queued")
         }
-        // From this point a failed binder call does not prove that the system didn't
-        // take ownership. Keep its file/row for the callback or cache lifecycle.
-        com.shomer.messages.sms.Sender.managerForOutgoing(context, subscription)
-            .sendMultimediaMessage(context, contentUri, null, overrides, pi)
         return telephonyId
     }
 

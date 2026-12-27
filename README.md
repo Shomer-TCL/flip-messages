@@ -19,9 +19,15 @@ picture messages, fully usable with the D-pad and softkeys. It is a modified ver
   and shows a progress notification
 - Navy and teal default theme
 
-The device-management link of the build this came from (policy client, incoming SMS/MMS
-filters, outgoing per-recipient gates) was removed; the app behaves as if everything is
-allowed.
+The old remote device-management link was removed. The local password-protected
+Chat filter independently controls incoming visibility and outgoing SMS/MMS admission.
+Whitelist mode can optionally show only the extracted verification code from other
+chats; their original history stays stored. Blacklist mode blocks the listed chats,
+including individual blacklisted group recipients. An explicitly whitelisted group
+is its own allowed chat. The separate blocked-chat auto-reply is off by default and
+is the only automatic exception; short codes require separate opt-in.
+Archived unmuted chats return to the inbox for genuine visible new messages;
+archived muted chats remain there. Search runs as you type.
 
 ## ROM requirements
 

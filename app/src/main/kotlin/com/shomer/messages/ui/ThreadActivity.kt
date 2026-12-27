@@ -75,6 +75,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     private var convoId = -1L
     private var convo: ConversationEntity? = null
+    private var filteredAccess = false
     private var rows = ArrayList<MessageRow>()
     /** Unfiltered loaded window, including reaction fallback texts hidden in [rows]. */
     private var loadedRows = ArrayList<MessageRow>()
@@ -101,6 +102,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private var submitting = false
     private var stagingJob: kotlinx.coroutines.Job? = null
     private var draftGeneration: Long? = null
+    private var draftLoaded = false
+    private var composerPolicyBlocked: Boolean? = null
     private var clearText: ClearText? = null
     private val holdToRecord = HoldToRecord(
         this,
@@ -131,6 +134,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         if (intent.getBooleanExtra(EXTRA_AT_BOX, false)) closeOlderCopies()
         openThreads.add(this)
         if (convoId <= 0) { finish(); return }
+        filteredAccess = FilteredThreadAccess.consume(convoId, intent.getStringExtra(FilteredThreadAccess.EXTRA))
+        intent.removeExtra(FilteredThreadAccess.EXTRA)
         if (intent.getBooleanExtra(EXTRA_FROM_ALERT, false)) ChatFromAlert.opened(this)
         lifecycleScope.launch {
             repo.db.conversations().observeHidden(convoId).collect { privacy.update(it) }
@@ -141,13 +146,13 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
         // Store/recover our stable-ID window rather than RecyclerView's transient adapter index.
         binding.msgList.isSaveEnabled = false
+        binding.msgList.itemAnimator = null // no removed private preview remains during animation
         observeForwardQueue()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 // Covers status/part/deletion changes even when no caller pings ChangeBus.
-                repo.db.invalidationTrackerFlow("messages", "parts", "elements").collect {
+                repo.db.invalidationTrackerFlow("messages", "parts", "elements", "conversations").collect {
                     onDataChanged()
-                    ConvoMenus.askAboutUnlisted(this@ThreadActivity, repo, convoId)
                 }
             }
         }
@@ -296,22 +301,18 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 }
             }
         })
-        val stored = prefs.storedDraft(convoId)
-        draftGeneration = stored.generation
-        // Room's draft column is a list preview (it can contain an attachment name).
-        // The per-thread snapshot is the only source of editor text and selection.
-        if (stored.text.isNotEmpty()) binding.composeInput.setText(stored.text)
-        binding.composeInput.setSelection(stored.start, stored.end)
-        if (pendingAttachments.isEmpty()) {
-            DraftPrompt.decode(stored.attachments).forEach { pendingAttachments.add(it) }
-            if (pendingAttachments.isNotEmpty()) updateAttachmentChip()
-        }
+        // Do not materialize a private historical draft before the read
+        // projection is ready; a code-only thread is not a compose surface.
+        binding.composeBar.visibility = View.GONE
         updateSendHint()
         updateSoftkeys()
 
         lifecycleScope.launch {
+            if (!com.shomer.messages.data.DatabaseRecovery.ready(this@ThreadActivity)) { finish(); return@launch }
             convo = repo.db.conversations().byId(convoId)
             val c = convo ?: run { finish(); return@launch }
+            if (!canViewFilteredThread(c)) return@launch
+            applyComposerPolicy(c)
             binding.threadTitle.text = c.displayTitle()
             binding.threadSubtitle.text =
                 if (c.isGroup) getString(
@@ -334,7 +335,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             val shareToken = intent.getStringExtra(ThreadShareHandoff.EXTRA_TOKEN)
             val hadShared = shareToken != null
             intent.removeExtra(ThreadShareHandoff.EXTRA_TOKEN)
-            if (hadShared) applySharedContent(c, shareToken)
+            if (hadShared && !c.filtered) applySharedContent(c, shareToken)
+            else if (hadShared) DsmsToast.makeText(this@ThreadActivity, R.string.send_chat_filtered, Toast.LENGTH_LONG).show()
 
             // find the first unread BEFORE anything can mark it read,
             // so the "New messages" line and the landing spot are right.
@@ -370,6 +372,13 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     override fun onStop() {
         super.onStop()
         observingChanges = false
+        // Revalidate a resumed window against current filter settings before
+        // rendering cached rows that could now be code-only or invisible.
+        binding.msgList.visibility = View.INVISIBLE
+        if (filteredAccess && convo?.let { it.filtered && !it.walled } == true) {
+            filteredAccess = false
+            finish()
+        }
     }
 
     /** Bell-off / mute / vibrate-only badge on the thread bar. Priority:
@@ -402,9 +411,13 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         visibleConvoId = convoId
         // the mute / blocked / vibrate state can be changed from the list or
         // this thread's own menu — re-read it so the top-bar badge is current
+        binding.composeBar.visibility = View.GONE
         lifecycleScope.launch {
+            if (!com.shomer.messages.data.DatabaseRecovery.ready(this@ThreadActivity)) return@launch
             repo.db.conversations().byId(convoId)?.let {
                 convo = it
+                if (!canViewFilteredThread(it)) return@launch
+                applyComposerPolicy(it)
                 updateNotifStatusIcon(it)
             }
         }
@@ -417,9 +430,9 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         // was on top; rebind so they take effect on return without reopening
         if (::adapter.isInitialized) {
             applyChatBackground()
-            // Re-apply reaction hiding in case "Show reactions" changed in Settings.
-            if (loadedRows.isNotEmpty()) publishWindow(loadedRows, useSubmit = true)
-            else adapter.notifyDataSetChanged()
+            // Never republish cached body rows after a settings screen.
+            // The invalidation/reload path reapplies reaction settings on the live projection.
+            onDataChanged()
         }
     }
 
@@ -611,12 +624,12 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     private suspend fun currentForwardSource(row: MessageRow): MessageRow {
-        val current = repo.db.messages().byId(row.msg.id)
+        val current = repo.db.messages().visibleById(row.msg.convoId, row.msg.id)
             ?: throw com.shomer.messages.data.MissingMessageAttachment()
         if (current.mmsIncomplete || current.deletedAt != null || current.blockedByKeyword || current.convoId != row.msg.convoId ||
             current.body != row.msg.body
         ) throw com.shomer.messages.data.MissingMessageAttachment()
-        val parts = repo.db.parts().byMessage(current.id)
+        val parts = repo.db.parts().visibleByMessages(listOf(current.id))
         // If the visible row had an attachment that is no longer registered,
         // don't fall back to a body-only send or misrepresent an MMS stub.
         if (row.parts.any { expected -> parts.none { it.id == expected.id } } ||
@@ -903,6 +916,43 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         super.onSaveInstanceState(outState)
     }
 
+    private fun canViewFilteredThread(c: ConversationEntity): Boolean {
+        if (c.filtered && !c.walled && filteredAccess) privacy.update(true)
+        if (!c.filtered || c.walled || filteredAccess) return true
+        binding.msgList.visibility = View.INVISIBLE
+        binding.composeBar.visibility = View.GONE
+        DsmsToast.makeText(this, R.string.send_chat_filtered, Toast.LENGTH_SHORT).show()
+        finish()
+        return false
+    }
+
+    private fun applyComposerPolicy(c: ConversationEntity) {
+        val changed = composerPolicyBlocked != c.filtered
+        composerPolicyBlocked = c.filtered
+        if (c.filtered) {
+            if (changed && draftLoaded && !submitting) saveDraft()
+            holdToRecord.cancel()
+            composeMode = false
+            binding.composeBar.visibility = View.GONE
+            updateSoftkeys()
+            return
+        }
+        if (!draftLoaded) {
+            val stored = prefs.storedDraft(convoId)
+            draftGeneration = stored.generation
+            binding.composeInput.setText(stored.text)
+            binding.composeInput.setSelection(stored.start, stored.end)
+            if (pendingAttachments.isEmpty()) {
+                DraftPrompt.decode(stored.attachments).forEach { pendingAttachments.add(it) }
+                if (pendingAttachments.isNotEmpty()) updateAttachmentChip()
+            }
+            draftLoaded = true
+        }
+        binding.composeBar.visibility = View.VISIBLE
+        updateSendHint()
+        updateSoftkeys()
+    }
+
     private fun saveDraft() {
         val generation = draftGeneration ?: return
         val input = binding.composeInput
@@ -940,9 +990,9 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             seenT.add((if (m.telephonyIsMms) "m" else "s") + "$t:$fingerprint")
         }
         val ids = messages.map { it.id }
-        val parts = if (ids.isEmpty()) emptyList() else repo.db.parts().byMessages(ids)
+        val parts = if (ids.isEmpty()) emptyList() else repo.db.parts().visibleByMessages(ids)
         if (parts.isNotEmpty()) repo.restoreIncomingMmsCopies(parts)
-        val elements = if (ids.isEmpty()) emptyList() else repo.db.elements().byMessages(ids)
+        val elements = if (ids.isEmpty()) emptyList() else repo.db.elements().visibleByMessages(ids)
         val partsBy = parts.groupBy { it.messageId }
         val elsBy = elements.groupBy { it.messageId }
         val names = HashMap<String, String>()
@@ -1036,6 +1086,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
         binding.msgList.invalidate()
         binding.emptyLabel.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
+        if (observingChanges) binding.msgList.visibility = View.VISIBLE
     }
 
     private fun loadLatest(
@@ -1293,6 +1344,11 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         val followTail = !hasMoreNewer && request.mayFollowTail(request)
         lifecycleScope.launch {
             try {
+                repo.db.conversations().byId(convoId)?.let {
+                    convo = it
+                    if (!canViewFilteredThread(it)) return@launch
+                    applyComposerPolicy(it)
+                }
                 val window = repo.db.withTransaction {
                     val dao = repo.db.messages()
                     val requested = maxOf(PAGE, base.size)
@@ -1469,6 +1525,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     private fun enterComposeMode() {
+        if (convo?.filtered != false) {
+            if (convo?.filtered == true) DsmsToast.makeText(this, R.string.send_chat_filtered, Toast.LENGTH_SHORT).show()
+            return
+        }
         viewportNavigation++
         scroller?.cancelPendingFocus()
         val input = binding.composeInput
@@ -1554,7 +1614,6 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         } else {
             scheduleMarkRead()
             // The text just written can be stored before this screen is in front; ask then.
-            lifecycleScope.launch { ConvoMenus.askAboutUnlisted(this@ThreadActivity, repo, convoId) }
         }
     }
 
@@ -1867,6 +1926,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     private fun submitDraft(scheduleAt: Long?) {
         if (submitting || convo == null) return
+        if (convo?.filtered == true) {
+            DsmsToast.makeText(this, R.string.send_chat_filtered, Toast.LENGTH_LONG).show()
+            return
+        }
         val text = binding.composeInput.text?.toString().orEmpty()
         if (text.isBlank() && pendingAttachments.isEmpty() && stagingJob?.isActive != true) return
         val submitNavigation = viewportNavigation
@@ -2365,9 +2428,22 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             if (navigation != viewportNavigation || !hasWindowFocus()) return@launch
             if (live == null) {
                 DsmsToast.makeText(this@ThreadActivity, R.string.thread_message_unavailable, Toast.LENGTH_SHORT).show()
-            } else pressVisibleMessage(row.copy(msg = live))
+            } else {
+                val current = currentVisibleRow(row, live)
+                if (current != null && navigation == viewportNavigation && hasWindowFocus()) pressVisibleMessage(current)
+            }
         }
     }
+
+    private suspend fun currentVisibleRow(row: MessageRow, observed: MessageEntity? = null): MessageRow? =
+        repo.db.withTransaction {
+            val live = repo.db.messages().visibleById(convoId, row.msg.id) ?: return@withTransaction null
+            if (observed != null && live != observed) return@withTransaction null
+            val parts = repo.db.parts().visibleByMessages(listOf(live.id))
+            val elements = repo.db.elements().visibleByMessages(listOf(live.id))
+            row.copy(msg = live, parts = parts, elements = elements,
+                reactions = if (live.filterCode.isNotEmpty() || live.body != row.msg.body) emptyList() else row.reactions)
+        }
 
     private fun pressVisibleMessage(row: MessageRow) {
         val m = row.msg
@@ -2566,8 +2642,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 }.toMap()
             }
             if (navigation == viewportNavigation && !isFinishing && convoId == c) {
-                if (repo.db.messages().visibleById(c, row.msg.id) != null) {
-                    showAttachmentChooser(row, names)
+                val current = currentVisibleRow(row)
+                if (current != null && current.parts == row.parts && current.msg.body == row.msg.body &&
+                    current.msg.filterCode.isEmpty()) {
+                    showAttachmentChooser(current, names)
                 } else {
                     DsmsToast.makeText(this@ThreadActivity, R.string.thread_message_unavailable,
                         Toast.LENGTH_SHORT).show()
@@ -2760,6 +2838,14 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private fun holdMessage(row: MessageRow) {
         if (row.isSystemLine) return
         if (selecting) { selectionActionsDialog(); return }
+        val navigation = viewportNavigation
+        lifecycleScope.launch {
+            val current = currentVisibleRow(row) ?: return@launch
+            if (navigation == viewportNavigation && hasWindowFocus()) holdVisibleMessage(current)
+        }
+    }
+
+    private fun holdVisibleMessage(row: MessageRow) {
         val m = row.msg
         val items = ArrayList<Pair<String, () -> Unit>>()
         if (m.mmsIncomplete) items += getString(R.string.mms_retry_local) to { retryLocalMms(m.id) }
@@ -2829,7 +2915,15 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
         DsmsAlertBuilder(this)
             .setCustomTitle(Dialogs.title(this, getString(R.string.message_options)))
-            .setItems(menu.map { it.first }.toTypedArray()) { _, which -> menu[which].second() }
+            .setItems(menu.map { it.first }.toTypedArray()) { _, which ->
+                lifecycleScope.launch {
+                    val current = currentVisibleRow(row) ?: return@launch
+                    // An old menu cannot invoke a raw text/attachment/element
+                    // action after the policy changed the message projection.
+                    if (current.msg.body == row.msg.body && current.msg.filterCode == row.msg.filterCode &&
+                        current.parts == row.parts && current.elements == row.elements) menu[which].second()
+                }
+            }
             .show()
     }
 

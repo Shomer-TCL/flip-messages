@@ -146,18 +146,13 @@ class ChatFilterActivity : LockedListActivity() {
             Row.MODE -> pickMode()
             Row.WHITELIST, Row.BLACKLIST -> startActivity(Intent(this, ChatFilterListActivity::class.java)
                 .putExtra(ChatFilterListActivity.EXTRA_WHITELIST, row == Row.WHITELIST))
-            Row.CODES -> change { prefs.chatFilterCodes = !prefs.chatFilterCodes }
-            Row.CONTACTS -> change { prefs.chatFilterContacts = !prefs.chatFilterContacts }
+            Row.CODES -> edit { repo.toggleChatFilterCodes() }
+            Row.CONTACTS -> edit { repo.toggleChatFilterContacts() }
             Row.FILTERED -> startActivity(Intent(this, FilteredChatsActivity::class.java))
             Row.PASSWORD -> ChatFilterPassword.change(this) {
                 android.widget.Toast.makeText(this, R.string.cf_pw_changed, android.widget.Toast.LENGTH_SHORT).show()
             }
         }
-    }
-
-    private fun change(set: () -> Unit) {
-        set()
-        edit { repo.applyChatFilter() }
     }
 
     private fun pickMode() {
@@ -310,7 +305,9 @@ class FilteredChatsActivity : LockedListActivity() {
                 if (w == 0) {
                     openingChat = true
                     startActivity(Intent(this, ThreadActivity::class.java)
-                        .putExtra(ThreadActivity.EXTRA_CONVO_ID, c.id))
+                        .putExtra(ThreadActivity.EXTRA_CONVO_ID, c.id)
+                        .putExtra(com.shomer.messages.ui.FilteredThreadAccess.EXTRA,
+                            com.shomer.messages.ui.FilteredThreadAccess.issue(c.id)))
                 } else edit { repo.changeChatList(false, listOf(c.addresses), add = false) }
             }
             .show()

@@ -1,5 +1,7 @@
 package com.shomer.messages.util
 
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -85,4 +87,98 @@ class VerificationCodesTest {
             "Can you send me the pin code for 1234 Main street"
         )) assertFalse(text, VerificationCodes.isCode(text))
     }
+
+    @Test fun onlyTheTokenIsReturned() {
+        val cases = listOf(
+            "[otp-handle:EXAMPLE_abc123] whats up bro" to "[otp-handle:EXAMPLE_abc123]",
+            "Some unrelated prose [otp-handle:AbCdEfghijkl_MN] more text" to "[otp-handle:AbCdEfghijkl_MN]",
+            "Your verification code is 000042. Do not share it. Call us at 800-555-1234." to "000042",
+            "G-000042 is your Google verification code." to "G-000042",
+            "Google: G-000042" to "G-000042",
+            "G-000042" to "G-000042",
+            "Your login code is ab12Cd. Meeting later." to "ab12Cd",
+            "WhatsApp code: 001-234, unrelated information" to "001-234",
+            "Your one-time passcode is 012 345." to "012 345",
+            "Verification code: 0012 3456" to "0012 3456",
+            "Your login code is 0 0 1 2 3 4." to "0 0 1 2 3 4",
+            "Your login code is １２３４５６. Other text." to "１２３４５６",
+            "رمز التحقق هو ٠١٢٣٤٥" to "٠١٢٣٤٥",
+            "קוד האימות שלך הוא \u200f001234\u200e. תודה" to "001234",
+            "Your verification code expires in ten minutes.\n\n001234" to "001234",
+            "<#> 001234 is your Uber code. AbCdEfgh2JK" to "001234",
+            "Unrelated prose\n@example.test #001234" to "001234",
+            "Unrelated prose\n@example.test #12aB34 @iframe.example.test" to "12aB34",
+            "Your login code is 001234. Your login code is 001234." to "001234",
+            "Your login code is 001234. Order code 345678." to "001234",
+            "Your login code is 001234. Visit https://example.test/654321." to "001234"
+        )
+        for ((body, expected) in cases) {
+            assertEquals(body, expected, VerificationCodes.extract(body)?.token)
+            assertTrue(body, VerificationCodes.isCode(body))
+        }
+        assertEquals(VerificationCodes.Reason.OTP_HANDLE,
+            VerificationCodes.extract(cases.first().first)?.reason)
+        assertEquals(VerificationCodes.Confidence.STRUCTURED,
+            VerificationCodes.extract(cases.first().first)?.confidence)
+    }
+
+    @Test fun rejectAmbiguityAndUnrelatedContent() {
+        val ordinary = listOf(
+            "[otp-handle:EXAMPLE_abc123] then [otp-handle:DIFFERENT_456]",
+            "Your login code is 001234. Your OTP is 765432.",
+            "Verification code expires at 1234. Amount 567890.",
+            "We will never ask for your security code. Order number 001234.",
+            "The code was changed. Call me at 1234567890.",
+            "Use 123456 to pay and then log in.",
+            "Your code is 1234 Main Street",
+            "Your password is unchanged. Reference number 12345",
+            "Your activation code is \$123456",
+            "Your OTP is 000123456789",
+            "Your code is 2027-12-31",
+            "Verification code: 1234 minutes",
+            "One-time code SAVE2026 at checkout, 30% off",
+            "Google tracking ticket G-123456",
+            "https://example.test/[otp-handle:EXAMPLE_abc123]",
+            "https://example.test/G-123456",
+            "Your verification code is 123456@example.test",
+            "Your verification code is 123456.example",
+            "Google verification code G-123456@example.test",
+            "[otp-handle:EXAMPLE_abc123]@example.test",
+            "[otp-handle:abc def123456]",
+            "[otp-handle:x]",
+            "[otp-handle:" + "a".repeat(65) + "]",
+            "@example.test #123456 trailing words",
+            "@example.test #123456\nThis is a regular message.",
+            "@example.test #ONLYLETTERS",
+            "Your verification code is 123456. " + "x".repeat(4100)
+        )
+        for (body in ordinary) {
+            assertNull(body.take(100), VerificationCodes.extract(body))
+            assertFalse(body.take(100), VerificationCodes.isCode(body))
+        }
+    }
+
+
+    @Test fun ambiguityNeverAuthorizesAnAutoReply() {
+        val withheld = listOf(
+            "Your verification codes are 001234 and 654321",
+            "Your OTP is 001234 or 654321",
+            "001234 or 654321 is your login code",
+            "Your OTP is 001234. Your OTP is 765432.",
+            "Your verification code status changed from 001234 to 765432.",
+            "[otp-handle:EXAMPLE_abc123] then [otp-handle:DIFFERENT_456]",
+            "[otp-handle:abc def123456]",
+            "Unrelated prose\n@example.test #ONLYLETTERS",
+            "x".repeat(4100)
+        )
+        for (body in withheld) {
+            assertNull(body.take(100), VerificationCodes.extract(body))
+            assertTrue(body.take(100), VerificationCodes.shouldSuppressAutoReply(body))
+        }
+        assertTrue(VerificationCodes.shouldSuppressAutoReply("Your login code is 001234. Other text."))
+        assertFalse(VerificationCodes.shouldSuppressAutoReply("Hey, are you coming at 8?"))
+        assertFalse(VerificationCodes.shouldSuppressAutoReply("Coupon code 482913 for 20% off."))
+        assertFalse(VerificationCodes.shouldSuppressAutoReply("Order 482913 shipped; ref 765432."))
+    }
+
 }

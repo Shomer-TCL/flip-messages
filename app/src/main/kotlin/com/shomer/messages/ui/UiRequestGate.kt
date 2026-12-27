@@ -13,6 +13,15 @@ internal object SearchScope {
     private val ftsToken = Regex("[\\p{L}\\p{N}\\p{M}]+")
     const val MAX_QUERY_CHARS = 512
     const val MAX_QUERY_TERMS = 32
+    const val LIVE_DEBOUNCE_MS = 200L
+    const val TITLE_PAGE_SIZE = 128
+    const val TITLE_RESULT_LIMIT = 100
+    const val BODY_RESULT_LIMIT = 100
+
+    /** Only prefilter ASCII terms without the display-title member separator.
+     * SQLite cannot perform Kotlin's Unicode case-insensitive comparison. */
+    fun coarseTitleQuery(term: String): String =
+        term.takeIf { it.none { ch -> ch !in ' '..'~' || ch == ',' } }.orEmpty()
 
     /** Reject the whole query rather than silently searching a truncated phrase. */
     fun prefixQuery(query: String): String? {

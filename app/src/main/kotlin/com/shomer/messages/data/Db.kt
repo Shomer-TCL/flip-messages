@@ -50,26 +50,46 @@ private const val REVOKE_BIN_SEND = "status = CASE WHEN isMine = 0 THEN status "
     "ELSE status END, scheduledAt = CASE WHEN isMine = 1 AND status IN (6, 13, 14) " +
     "THEN NULL ELSE scheduledAt END"
 
-// Canonical eligibility for opening a message or one of its attachments in a conversation.
-//
-// With the whitelist on, a chat that is not on it is "walled": it shows nowhere in the app. Its
-// messages are kept, unread as they came, and come back when it is added or the whitelist is off.
-// The only things of a walled chat that show are a verification code that was let through and,
-// inside the chat itself, what was written from this phone.
+// Canonical visibility: an off-whitelist chat exposes ONLY an extracted
+// verification token. Raw rows remain in storage for later permitted history.
 private const val HAS_CODE = "EXISTS(SELECT 1 FROM messages p WHERE p.convoId = c.id " +
-    "AND p.filterPass = 1 AND p.deletedAt IS NULL AND p.blockedByKeyword = 0)"
-/** On the lists' good side, or holding a verification code that was let through. */
-private const val UNFILTERED_CHAT = "(c.filtered = 0 OR $HAS_CODE)"
+    "AND p.isMine = 0 AND p.filterPass = 1 AND p.filterCode != '' AND p.deletedAt IS NULL AND p.blockedByKeyword = 0)"
+private const val UNFILTERED_CHAT = "(c.filtered = 0 OR (c.walled = 1 AND $HAS_CODE))"
 private const val WALLED_CHATS = "SELECT w.id FROM conversations w WHERE w.walled = 1"
-private const val NOT_WALLED = "(isMine = 1 OR filterPass = 1 OR convoId NOT IN ($WALLED_CHATS))"
-private const val NOT_WALLED_LIST = "(m.filterPass = 1 OR m.convoId NOT IN ($WALLED_CHATS))"
+private const val CODE_PASS = "(isMine = 0 AND filterPass = 1 AND filterCode != '')"
+private const val NOT_WALLED = "($CODE_PASS OR convoId NOT IN ($WALLED_CHATS))"
+private const val NOT_WALLED_LIST = "m.convoId NOT IN ($WALLED_CHATS)"
 private const val VISIBLE_THREAD_MESSAGE = "deletedAt IS NULL AND blockedByKeyword = 0 AND $NOT_WALLED"
+private const val CODE_ONLY = "convoId IN ($WALLED_CHATS)"
+// Explicit projection prevents accidental raw content use in a user-facing DAO.
+// Transport identity remains usable for exact read/delete reconciliation, never
+// attachment or original message body presentation.
+private const val VISIBLE_MESSAGE_COLUMNS = "id, convoId, address," +
+    "CASE WHEN $CODE_ONLY THEN filterCode ELSE body END AS body,date,isMine,status,read,locked,deletedAt," +
+    "CASE WHEN $CODE_ONLY THEN 0 ELSE isMms END AS isMms,subId,scheduledAt,blockedByKeyword,recipientStatuses," +
+    "CASE WHEN $CODE_ONLY THEN '' ELSE deliveryDebug END AS deliveryDebug,elementsExtracted,telephonyId,telephonyIsMms," +
+    "dispatchToken,dispatchMode,incomingNoticeClaimed,providerFingerprint,inboundPduDigest," +
+    "CASE WHEN $CODE_ONLY THEN 0 ELSE mmsIncomplete END AS mmsIncomplete,mmsNoticeMode,mmsExpectedParts,filterPass," +
+    "CASE WHEN $CODE_ONLY THEN filterCode ELSE '' END AS filterCode,blockedAutoReply,policyRevoked,automatedReply"
 private const val VISIBLE_PARTS = "SELECT p.* FROM parts p JOIN messages m ON p.messageId = m.id " +
     "WHERE m.convoId = :convoId AND m.deletedAt IS NULL AND m.blockedByKeyword = 0 " +
-    "AND (m.isMine = 1 OR $NOT_WALLED_LIST)"
+    "AND $NOT_WALLED_LIST"
 private const val VISIBLE_MEDIA = VISIBLE_PARTS +
     " AND (p.mimeType LIKE 'image/%' OR p.mimeType LIKE 'video/%')" +
     " ORDER BY m.date DESC, p.id DESC"
+// A list entry may appear before its cached summary is refreshed. Never use
+// the unfiltered summary/draft in a code-only chat.
+private const val LATEST_CODE = "SELECT p.filterCode FROM messages p WHERE p.convoId = c.id " +
+    "AND p.isMine=0 AND p.filterPass=1 AND p.filterCode!='' AND p.deletedAt IS NULL AND p.blockedByKeyword=0 ORDER BY p.date DESC,p.id DESC LIMIT 1"
+private const val VISIBLE_CONVERSATION_COLUMNS =
+    "c.id,c.convoKey,c.addresses,c.cachedNames,c.cachedPhotoUri,c.isGroup,c.groupMode,c.customName," +
+    "CASE WHEN c.walled=1 THEN COALESCE(($LATEST_CODE),'') ELSE c.snippet END AS snippet," +
+    "CASE WHEN c.walled=1 THEN COALESCE((SELECT p.date FROM messages p WHERE p.convoId=c.id AND p.isMine=0 " +
+    "AND p.filterPass=1 AND p.filterCode!='' AND p.deletedAt IS NULL AND p.blockedByKeyword=0 ORDER BY p.date DESC,p.id DESC LIMIT 1),0) " +
+    "ELSE c.snippetDate END AS snippetDate,CASE WHEN c.walled=1 THEN 0 ELSE c.snippetIsMine END AS snippetIsMine," +
+    "CASE WHEN c.walled=1 THEN (SELECT COUNT(*) FROM messages p WHERE p.convoId=c.id AND p.isMine=0 AND p.filterPass=1 " +
+    "AND p.filterCode!='' AND p.deletedAt IS NULL AND p.blockedByKeyword=0 AND p.read=0) ELSE c.unreadCount END AS unreadCount,c.pinned,c.archived,c.muted,c.notifBlocked,c.hidden," +
+    "CASE WHEN c.walled=1 THEN '' ELSE c.draft END AS draft,c.customTone,c.vibrateMode,c.filtered,c.walled"
 private const val RETENTION_HISTORY = "deletedAt IS NULL AND locked = 0 AND mmsIncomplete = 0 AND ((isMine = 0 AND read = 1) OR (isMine = 1 AND status IN (" +
     MsgStatus.SENT + ", " + MsgStatus.DELIVERED + ", " + MsgStatus.READ_BY_RECIPIENT + ")))"
 
@@ -125,13 +145,14 @@ data class ConversationEntity(
 ) {
     fun addressList(): List<String> = addresses.split("|").filter { it.isNotBlank() }
     fun nameList(): List<String> = cachedNames.split("|")
-    fun displayTitle(): String {
-        if (customName.isNotBlank()) return customName
-        val addrs = addressList()
-        val names = nameList()
-        val parts = addrs.mapIndexed { i, a -> names.getOrNull(i)?.takeIf { it.isNotBlank() } ?: a }
-        return parts.joinToString(", ")
-    }
+    fun displayTitle(): String = displayConversationTitle(customName, addresses, cachedNames)
+}
+private fun displayConversationTitle(customName: String, addresses: String, cachedNames: String): String {
+    if (customName.isNotBlank()) return customName
+    val addrs = addresses.split("|").filter { it.isNotBlank() }
+    val names = cachedNames.split("|")
+    return addrs.mapIndexed { i, a -> names.getOrNull(i)?.takeIf { it.isNotBlank() } ?: a }
+        .joinToString(", ")
 }
 
 @Entity(
@@ -140,7 +161,8 @@ data class ConversationEntity(
         Index(value = ["convoId", "date"]),
         Index(value = ["deletedAt"]),
         Index(value = ["status"]),
-        Index(value = ["telephonyId", "telephonyIsMms"])
+        Index(value = ["telephonyId", "telephonyIsMms"]),
+        Index(value = ["filterPass", "convoId"])
     ]
 )
 data class MessageEntity(
@@ -178,7 +200,12 @@ data class MessageEntity(
     @ColumnInfo(defaultValue = "0") val mmsNoticeMode: Int = 0,
     @ColumnInfo(defaultValue = "-1") val mmsExpectedParts: Int = -1,
     // a verification code let through from a chat that is not on the whitelist
-    @ColumnInfo(defaultValue = "0") val filterPass: Boolean = false
+    @ColumnInfo(defaultValue = "0") val filterPass: Boolean = false,
+    // The extracted token is independent of the private original body.
+    @ColumnInfo(defaultValue = "''") val filterCode: String = "",
+    @ColumnInfo(defaultValue = "0") val blockedAutoReply: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val policyRevoked: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val automatedReply: Boolean = false
 )
 
 @Entity(
@@ -284,6 +311,21 @@ data class SearchRow(
     val id: Long, val convoId: Long, val body: String, val date: Long, val isMine: Boolean
 )
 
+/** Only the small metadata used for name/number search; never draft or snippet content. */
+data class SearchTitle(
+    val id: Long, val addresses: String, val cachedNames: String, val customName: String
+) {
+    fun displayTitle(): String = displayConversationTitle(customName, addresses, cachedNames)
+    fun matches(term: String): Boolean = displayTitle().contains(term, ignoreCase = true) ||
+        addresses.split("|").any { it.contains(term, ignoreCase = true) }
+    fun resultTitle(term: String): String {
+        val title = displayTitle()
+        if (title.contains(term, ignoreCase = true)) return title
+        val matchingAddress = addresses.split("|").firstOrNull { it.contains(term, ignoreCase = true) }
+        return if (matchingAddress == null) title else "$title ($matchingAddress)"
+    }
+}
+
 @Dao
 interface ConversationDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
@@ -306,18 +348,18 @@ interface ConversationDao {
 
     // Visible = not hidden/archived and has at least one live message or a draft
     @Query(
-        """SELECT c.* FROM conversations c WHERE c.hidden = 0 AND c.archived = 0 AND $UNFILTERED_CHAT AND
+        """SELECT $VISIBLE_CONVERSATION_COLUMNS FROM conversations c WHERE c.hidden = 0 AND c.archived = 0 AND $UNFILTERED_CHAT AND
            (c.draft != '' OR EXISTS(SELECT 1 FROM messages m WHERE m.convoId = c.id AND m.deletedAt IS NULL AND m.blockedByKeyword = 0))"""
     )
     suspend fun visible(): List<ConversationEntity>
 
     @Query(
-        """SELECT c.* FROM conversations c WHERE c.hidden = 0 AND c.archived = 1 AND $UNFILTERED_CHAT AND
+        """SELECT $VISIBLE_CONVERSATION_COLUMNS FROM conversations c WHERE c.hidden = 0 AND c.archived = 1 AND $UNFILTERED_CHAT AND
            EXISTS(SELECT 1 FROM messages m WHERE m.convoId = c.id AND m.deletedAt IS NULL AND m.blockedByKeyword = 0)"""
     )
     suspend fun archivedList(): List<ConversationEntity>
 
-    @Query("SELECT c.* FROM conversations c WHERE c.hidden = 1 AND (c.walled = 0 OR $HAS_CODE)")
+    @Query("SELECT $VISIBLE_CONVERSATION_COLUMNS FROM conversations c WHERE c.hidden = 1 AND (c.walled = 0 OR $HAS_CODE)")
     suspend fun hiddenList(): List<ConversationEntity>
 
     @Query("""SELECT c.* FROM conversations c WHERE c.filtered = 1 AND c.walled = 0 AND c.hidden = 0 AND
@@ -335,6 +377,31 @@ interface ConversationDao {
     @Query("SELECT * FROM conversations")
     suspend fun all(): List<ConversationEntity>
 
+    // SQLite lower() is ASCII-only. A coarse predicate is used solely when
+    // safe; non-ASCII candidates always get the exact Kotlin comparison.
+    // Page compact metadata, rather than materializing every draft/preview.
+    @Query("""
+        SELECT c.id, c.addresses, c.cachedNames, c.customName FROM conversations c
+        WHERE c.id < :before AND c.hidden = :hidden
+          AND (:notesEnabled OR c.convoKey != :notesKey) AND $UNFILTERED_CHAT
+          AND (:coarse = '' OR instr(lower(c.customName), lower(:coarse)) > 0
+            OR instr(lower(c.cachedNames), lower(:coarse)) > 0
+            OR instr(lower(c.addresses), lower(:coarse)) > 0
+            OR c.customName GLOB '*[^ -~]*' OR c.cachedNames GLOB '*[^ -~]*'
+            OR c.addresses GLOB '*[^ -~]*')
+        ORDER BY c.id DESC LIMIT :limit
+    """)
+    suspend fun searchTitlePage(before: Long, hidden: Boolean, notesEnabled: Boolean,
+        notesKey: String, coarse: String, limit: Int): List<SearchTitle>
+
+    @Query("""
+        SELECT c.id, c.addresses, c.cachedNames, c.customName FROM conversations c
+        WHERE c.id IN (:ids) AND c.hidden = :hidden
+          AND (:notesEnabled OR c.convoKey != :notesKey) AND $UNFILTERED_CHAT
+    """)
+    suspend fun searchTitlesByIds(ids: List<Long>, hidden: Boolean, notesEnabled: Boolean,
+        notesKey: String): List<SearchTitle>
+
     @Query("UPDATE conversations SET snippet = :snippet, snippetDate = :date, snippetIsMine = :mine, unreadCount = :unread WHERE id = :id")
     suspend fun updateSummary(id: Long, snippet: String, date: Long, mine: Boolean, unread: Int)
 
@@ -346,6 +413,18 @@ interface ConversationDao {
 
     @Query("UPDATE conversations SET archived = :v WHERE id = :id")
     suspend fun setArchived(id: Long, v: Boolean)
+
+    /** Called only by the transaction admitting a genuinely new visible message.
+     * Re-check the exact row and the current conversation flags, not a cached
+     * conversation or an unrelated historical OTP pass. */
+    @Query("""UPDATE conversations SET archived = 0
+        WHERE archived = 1 AND muted = 0 AND hidden = 0
+        AND EXISTS(SELECT 1 FROM messages m WHERE m.id = :messageId
+            AND m.convoId = conversations.id AND m.deletedAt IS NULL
+            AND m.scheduledAt IS NULL AND m.blockedByKeyword = 0 AND m.mmsIncomplete = 0
+            AND (conversations.filtered = 0 OR (conversations.walled = 1
+                AND m.isMine = 0 AND m.filterPass = 1 AND m.filterCode != '')))""")
+    suspend fun unarchiveForNewMessage(messageId: Long): Int
 
     @Query("UPDATE conversations SET customName = :name WHERE id = :id")
     suspend fun setCustomName(id: Long, name: String)
@@ -408,14 +487,14 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE id = :id")
     suspend fun byId(id: Long): MessageEntity?
 
-    @Query("SELECT * FROM messages WHERE convoId = :convoId AND id = :id AND " + VISIBLE_THREAD_MESSAGE)
+    @Query("SELECT $VISIBLE_MESSAGE_COLUMNS FROM messages WHERE convoId = :convoId AND id = :id AND " + VISIBLE_THREAD_MESSAGE)
     suspend fun visibleById(convoId: Long, id: Long): MessageEntity?
 
-    @Query("SELECT * FROM messages WHERE convoId = :convoId AND id IN (:ids) AND " + VISIBLE_THREAD_MESSAGE)
+    @Query("SELECT $VISIBLE_MESSAGE_COLUMNS FROM messages WHERE convoId = :convoId AND id IN (:ids) AND " + VISIBLE_THREAD_MESSAGE)
     suspend fun visibleByIds(convoId: Long, ids: List<Long>): List<MessageEntity>
 
     @Query(
-        "SELECT * FROM messages WHERE convoId = :convoId AND " + VISIBLE_THREAD_MESSAGE +
+        "SELECT $VISIBLE_MESSAGE_COLUMNS FROM messages WHERE convoId = :convoId AND " + VISIBLE_THREAD_MESSAGE +
             " AND (date > :fromDate OR (date = :fromDate AND id >= :fromId))" +
             " AND (date < :toDate OR (date = :toDate AND id <= :toId))" +
             " ORDER BY date ASC, id ASC LIMIT :limit"
@@ -425,16 +504,16 @@ interface MessageDao {
     ): List<MessageEntity>
 
     // Newest page: DESC then reversed by caller
-    @Query("SELECT * FROM messages WHERE convoId = :convoId AND " + VISIBLE_THREAD_MESSAGE +
+    @Query("SELECT $VISIBLE_MESSAGE_COLUMNS FROM messages WHERE convoId = :convoId AND " + VISIBLE_THREAD_MESSAGE +
         " ORDER BY date DESC, id DESC LIMIT :limit")
     suspend fun latest(convoId: Long, limit: Int): List<MessageEntity>
 
-    @Query("SELECT * FROM messages WHERE convoId = :convoId AND " + VISIBLE_THREAD_MESSAGE +
+    @Query("SELECT $VISIBLE_MESSAGE_COLUMNS FROM messages WHERE convoId = :convoId AND " + VISIBLE_THREAD_MESSAGE +
         " AND (date < :beforeDate OR (date = :beforeDate AND id < :beforeId))" +
         " ORDER BY date DESC, id DESC LIMIT :limit")
     suspend fun olderThan(convoId: Long, beforeDate: Long, beforeId: Long, limit: Int): List<MessageEntity>
 
-    @Query("SELECT * FROM messages WHERE convoId = :convoId AND " + VISIBLE_THREAD_MESSAGE +
+    @Query("SELECT $VISIBLE_MESSAGE_COLUMNS FROM messages WHERE convoId = :convoId AND " + VISIBLE_THREAD_MESSAGE +
         " AND (date > :afterDate OR (date = :afterDate AND id > :afterId))" +
         " ORDER BY date ASC, id ASC LIMIT :limit")
     suspend fun newerThan(convoId: Long, afterDate: Long, afterId: Long, limit: Int): List<MessageEntity>
@@ -452,18 +531,34 @@ interface MessageDao {
     @Query("SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND read = 0 AND " + VISIBLE_THREAD_MESSAGE)
     suspend fun unreadCount(convoId: Long): Int
 
-    @Query("SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND blockedByKeyword = 0 AND read = 0 AND filterPass = 1")
+    @Query("SELECT COUNT(*) FROM messages WHERE convoId = :convoId AND deletedAt IS NULL AND blockedByKeyword = 0 AND read = 0 AND $CODE_PASS")
     suspend fun unreadPassCount(convoId: Long): Int
 
-    @Query("SELECT * FROM messages WHERE convoId = :convoId AND filterPass = 1 AND " + VISIBLE_THREAD_MESSAGE +
+    @Query("SELECT $VISIBLE_MESSAGE_COLUMNS FROM messages WHERE convoId = :convoId AND $CODE_PASS AND " + VISIBLE_THREAD_MESSAGE +
         " ORDER BY date DESC, id DESC LIMIT 1")
     suspend fun newestPass(convoId: Long): MessageEntity?
 
-    @Query("SELECT DISTINCT convoId FROM messages WHERE filterPass = 1")
+    @Query("SELECT DISTINCT convoId FROM messages WHERE filterPass=1 OR filterCode!=''")
     suspend fun chatsWithPasses(): List<Long>
 
-    @Query("UPDATE messages SET filterPass = 0 WHERE filterPass = 1")
+    @Query("UPDATE messages SET filterPass=0,filterCode='' WHERE filterPass=1 OR filterCode!=''")
     suspend fun clearPasses()
+
+    @Query("UPDATE messages SET filterPass = CASE WHEN :code != '' THEN 1 ELSE 0 END, filterCode = :code WHERE id=:id AND isMine=0")
+    suspend fun setFilterProjection(id: Long, code: String)
+
+    @Query("SELECT * FROM messages WHERE convoId=:convoId AND id>:afterId AND isMine=0 AND deletedAt IS NULL AND blockedByKeyword=0 ORDER BY id LIMIT :limit")
+    suspend fun projectionPage(convoId: Long, afterId: Long, limit: Int): List<MessageEntity>
+
+    @Query("UPDATE messages SET policyRevoked=1 WHERE id=:id AND isMine=1")
+    suspend fun markPolicyRevoked(id: Long): Int
+
+    @Query("UPDATE messages SET policyRevoked=0 WHERE id=:id AND isMine=1 AND blockedAutoReply=0")
+    suspend fun clearPolicyRevoked(id: Long): Int
+
+    @Query("SELECT * FROM messages WHERE id>:afterId AND isMine=1 AND deletedAt IS NULL AND status IN (1,6,8,9) AND policyRevoked=0 ORDER BY id LIMIT :limit")
+    suspend fun policyPendingPage(afterId: Long, limit: Int): List<MessageEntity>
+
 
     @Query("SELECT COUNT(*) FROM messages WHERE deletedAt IS NULL AND blockedByKeyword = 0 AND read = 0")
     suspend fun totalUnread(): Int
@@ -475,7 +570,7 @@ interface MessageDao {
         SELECT COUNT(DISTINCT m.convoId) AS conversations, COUNT(*) AS total
         FROM messages m JOIN conversations c ON c.id = m.convoId
         WHERE m.read = 0 AND m.deletedAt IS NULL AND m.blockedByKeyword = 0
-        AND c.hidden = 0 AND c.notifBlocked = 0 AND (c.filtered = 0 OR m.filterPass = 1)
+        AND c.hidden = 0 AND c.notifBlocked = 0 AND (c.filtered = 0 OR (c.walled=1 AND m.isMine=0 AND m.filterPass=1 AND m.filterCode!=''))
     """)
     suspend fun notificationUnread(): NotificationUnread
 
@@ -483,7 +578,7 @@ interface MessageDao {
         UPDATE messages SET read = 1
         WHERE read = 0 AND deletedAt IS NULL AND blockedByKeyword = 0
         AND convoId IN (SELECT id FROM conversations WHERE hidden = 0 AND notifBlocked = 0
-            AND (filtered = 0 OR messages.filterPass = 1))
+            AND (filtered = 0 OR (walled=1 AND messages.isMine=0 AND messages.filterPass=1 AND messages.filterCode!='')))
     """)
     suspend fun markNotificationUnreadRead()
 
@@ -496,13 +591,13 @@ interface MessageDao {
         AND telephonyId IS NOT NULL AND providerFingerprint IS NOT NULL
         AND $NOT_WALLED AND (:convoId IS NULL OR convoId = :convoId)
         AND (:shade = 0 OR convoId IN (SELECT id FROM conversations WHERE hidden = 0 AND notifBlocked = 0
-            AND (filtered = 0 OR messages.filterPass = 1)))""")
+            AND (filtered = 0 OR (walled=1 AND messages.isMine=0 AND messages.filterPass=1 AND messages.filterCode!=''))))""")
     suspend fun nativeReadTargets(convoId: Long?, shade: Boolean): List<NativeReadTarget>
 
     @Query("""SELECT id, convoId, telephonyId, telephonyIsMms, providerFingerprint FROM messages
         WHERE convoId = :convoId AND id IN (:ids) AND read = 0 AND isMine = 0
         AND deletedAt IS NULL AND blockedByKeyword = 0
-        AND telephonyId IS NOT NULL AND providerFingerprint IS NOT NULL""")
+        AND telephonyId IS NOT NULL AND providerFingerprint IS NOT NULL AND $NOT_WALLED""")
     suspend fun exactNativeReadTargets(convoId: Long, ids: List<Long>): List<NativeReadTarget>
 
     @Query("""UPDATE messages SET read = 1
@@ -534,10 +629,39 @@ interface MessageDao {
     suspend fun firstUnreadId(convoId: Long): Long?
 
     @Query(
-        """SELECT * FROM messages WHERE convoId = :convoId AND $VISIBLE_THREAD_MESSAGE
+        """SELECT $VISIBLE_MESSAGE_COLUMNS FROM messages WHERE convoId = :convoId AND $VISIBLE_THREAD_MESSAGE
            ORDER BY date DESC, id DESC LIMIT 1"""
     )
     suspend fun newest(convoId: Long): MessageEntity?
+
+    @Query("SELECT * FROM messages WHERE convoId=:convoId AND deletedAt IS NULL AND blockedByKeyword=0 ORDER BY date DESC,id DESC LIMIT 1")
+    suspend fun newestRaw(convoId: Long): MessageEntity?
+
+    /** The newest search-visible preview of each matched title, fetched in one batched query. */
+    @Query("""
+        SELECT m.id AS id, m.convoId AS convoId, CASE WHEN c.walled = 1 THEN m.filterCode ELSE m.body END AS body, m.date AS date, m.isMine AS isMine
+        FROM conversations c JOIN messages m ON m.id = (
+            SELECT sm.id FROM messages sm WHERE sm.convoId = c.id
+            AND sm.deletedAt IS NULL AND sm.blockedByKeyword = 0
+            AND ((c.walled = 0 AND c.filtered = 0) OR (c.walled = 1 AND sm.filterPass = 1 AND sm.filterCode != ''))
+            ORDER BY sm.date DESC, sm.id DESC LIMIT 1)
+        WHERE c.id IN (:ids) AND c.hidden = :hidden
+          AND (:notesEnabled OR c.convoKey != :notesKey)
+        ORDER BY m.date DESC, m.id DESC
+    """)
+    suspend fun searchTitlePreviews(ids: List<Long>, hidden: Boolean, notesEnabled: Boolean,
+        notesKey: String): List<SearchRow>
+
+    /** Recheck the exact message under the same search scope before leaving the results. */
+    @Query("""
+        SELECT m.id AS id, m.convoId AS convoId, CASE WHEN c.walled = 1 THEN m.filterCode ELSE m.body END AS body, m.date AS date, m.isMine AS isMine
+        FROM messages m JOIN conversations c ON c.id = m.convoId
+        WHERE m.convoId = :convoId AND m.id = :id AND m.deletedAt IS NULL
+          AND m.blockedByKeyword = 0 AND c.hidden = :hidden
+          AND (:notesEnabled OR c.convoKey != :notesKey) AND ((c.walled = 0 AND c.filtered = 0) OR (c.walled = 1 AND m.filterPass = 1 AND m.filterCode != ''))
+    """)
+    suspend fun searchVisibleById(convoId: Long, id: Long, hidden: Boolean, notesEnabled: Boolean,
+        notesKey: String): SearchRow?
 
     // A local outbox row can be inserted after the source even when wall time moved back.
     @Query("""SELECT EXISTS(SELECT 1 FROM messages
@@ -545,6 +669,11 @@ interface MessageDao {
         AND deletedAt IS NULL AND scheduledAt IS NULL AND status NOT IN (5, 10, 12)
         AND (date > :sourceDate OR (id > :sourceId AND (date = :sourceDate OR telephonyId IS NULL))))""")
     suspend fun hasOutboundAfter(sourceConvoId: Long, destinationConvoId: Long, sourceId: Long, sourceDate: Long): Boolean
+
+    @Query("""SELECT EXISTS(SELECT 1 FROM messages WHERE convoId IN (:sourceConvoId,:destinationConvoId) AND isMine=1
+        AND id != :exceptId AND deletedAt IS NULL AND scheduledAt IS NULL AND status NOT IN (5,10,12)
+        AND (date>:sourceDate OR (id>:sourceId AND (date=:sourceDate OR telephonyId IS NULL))))""")
+    suspend fun hasOutboundAfterExcept(sourceConvoId: Long, destinationConvoId: Long, sourceId: Long, sourceDate: Long, exceptId: Long): Boolean
 
     @Query("UPDATE messages SET read = 1 WHERE convoId = :convoId AND read = 0")
     suspend fun markThreadRead(convoId: Long)
@@ -588,7 +717,7 @@ interface MessageDao {
     suspend fun setDeliveryDebug(id: Long, v: String)
 
     @Query("""SELECT COUNT(*) FROM parts JOIN messages ON parts.messageId = messages.id
-        WHERE messages.convoId = :convoId AND $NOT_WALLED AND (parts.mimeType LIKE 'image/%'
+        WHERE messages.convoId = :convoId AND messages.convoId NOT IN ($WALLED_CHATS) AND messages.deletedAt IS NULL AND messages.blockedByKeyword=0 AND (parts.mimeType LIKE 'image/%'
         OR parts.mimeType LIKE 'video/%' OR parts.mimeType LIKE 'audio/%')""")
     suspend fun mediaCountForConvo(convoId: Long): Int
 
@@ -725,8 +854,13 @@ interface MessageDao {
         WHERE id = :id AND providerFingerprint = :fingerprint AND deletedAt IS NULL""")
     suspend fun setMmsIncomplete(id: Long, fingerprint: String, incomplete: Boolean)
 
-    @Query("""UPDATE messages SET mmsNoticeMode = :mode
-        WHERE id = :id AND providerFingerprint = :fingerprint AND deletedAt IS NULL AND mmsNoticeMode = 0""")
+    // A real callback may promote an unclaimed legacy/recovery notice, but
+    // neither replay nor a late callback may revive an already claimed arrival.
+    @Query("""UPDATE messages SET mmsNoticeMode = CASE
+        WHEN mmsNoticeMode = 2 AND :mode = 3 THEN 4 ELSE :mode END
+        WHERE id = :id AND providerFingerprint = :fingerprint AND deletedAt IS NULL
+        AND incomingNoticeClaimed = 0
+        AND (mmsNoticeMode = 0 OR (mmsNoticeMode IN (1,2) AND :mode IN (3,4)))""")
     suspend fun rememberMmsNotice(id: Long, fingerprint: String, mode: Int)
 
     @Query("""UPDATE messages SET mmsExpectedParts = :count, mmsIncomplete = 1
@@ -850,10 +984,18 @@ interface MessageDao {
         """SELECT m.id AS id, m.convoId AS convoId, m.body AS body, m.date AS date, m.isMine AS isMine
            FROM messages m JOIN messages_fts f ON m.id = f.rowid JOIN conversations c ON c.id = m.convoId
            WHERE messages_fts MATCH :query AND m.deletedAt IS NULL AND m.blockedByKeyword = 0 AND c.hidden = :hidden
-           AND (c.walled = 0 OR m.filterPass = 1)
-           ORDER BY m.date DESC LIMIT 100"""
+           AND c.walled=0 AND c.filtered=0 AND (:notesEnabled OR c.convoKey!=:notesKey)
+           ORDER BY m.date DESC,m.id DESC LIMIT 100"""
     )
-    suspend fun search(query: String, hidden: Boolean = false): List<SearchRow>
+    suspend fun search(query: String, hidden: Boolean = false, notesEnabled: Boolean = true, notesKey: String = NotesChat.KEY): List<SearchRow>
+
+    @Query("""SELECT m.id AS id,m.convoId AS convoId,m.filterCode AS body,m.date AS date,m.isMine AS isMine
+        FROM messages m JOIN conversations c ON m.convoId=c.id
+        WHERE c.walled=1 AND c.hidden=:hidden AND m.isMine=0 AND m.filterPass=1 AND m.filterCode!=''
+        AND m.deletedAt IS NULL AND m.blockedByKeyword=0 AND (:notesEnabled OR c.convoKey!=:notesKey)
+        AND :term!='' AND instr(lower(m.filterCode),lower(:term))>0
+        ORDER BY m.date DESC,m.id DESC LIMIT 100""")
+    suspend fun searchCodes(term: String, hidden: Boolean = false, notesEnabled: Boolean = true, notesKey: String = NotesChat.KEY): List<SearchRow>
 
     @Query("SELECT COUNT(*) FROM messages")
     suspend fun count(): Int
@@ -889,6 +1031,10 @@ interface PartDao {
 
     @Query("SELECT * FROM parts WHERE messageId IN (:ids)")
     suspend fun byMessages(ids: List<Long>): List<PartEntity>
+
+    @Query("""SELECT p.* FROM parts p JOIN messages m ON m.id=p.messageId WHERE m.id IN (:ids)
+        AND m.deletedAt IS NULL AND m.blockedByKeyword=0 AND $NOT_WALLED_LIST""")
+    suspend fun visibleByMessages(ids: List<Long>): List<PartEntity>
 
     @Query("UPDATE parts SET width = :w, height = :h WHERE id = :id")
     suspend fun setDims(id: Long, w: Int, h: Int)
@@ -944,6 +1090,10 @@ interface ElementDao {
 
     @Query("SELECT * FROM elements WHERE messageId IN (:ids)")
     suspend fun byMessages(ids: List<Long>): List<ElementEntity>
+
+    @Query("""SELECT e.* FROM elements e JOIN messages m ON m.id=e.messageId WHERE m.id IN (:ids)
+        AND m.deletedAt IS NULL AND m.blockedByKeyword=0 AND $NOT_WALLED_LIST""")
+    suspend fun visibleByMessages(ids: List<Long>): List<ElementEntity>
 
     @Query("DELETE FROM elements WHERE messageId = :messageId")
     suspend fun deleteByMessage(messageId: Long)
@@ -1103,7 +1253,7 @@ val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
         ConversationEntity::class, MessageEntity::class, PartEntity::class,
         ElementEntity::class, KeywordEntity::class, ContactNameEntity::class, MessageFts::class, OutgoingDispatch::class
     ],
-    version = 13,
+    version = 14,
     exportSchema = true
 )
 abstract class AppDb : RoomDatabase() {
@@ -1140,10 +1290,28 @@ abstract class AppDb : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_13_14 = object : androidx.room.migration.Migration(13, 14) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                val fields = db.query("PRAGMA table_info(messages)").use { c ->
+                    val name = c.getColumnIndexOrThrow("name")
+                    buildSet { while (c.moveToNext()) add(c.getString(name)) }
+                }
+                if ("filterCode" !in fields) db.execSQL("ALTER TABLE messages ADD COLUMN filterCode TEXT NOT NULL DEFAULT ''")
+                if ("blockedAutoReply" !in fields) db.execSQL("ALTER TABLE messages ADD COLUMN blockedAutoReply INTEGER NOT NULL DEFAULT 0")
+                if ("policyRevoked" !in fields) db.execSQL("ALTER TABLE messages ADD COLUMN policyRevoked INTEGER NOT NULL DEFAULT 0")
+                if ("automatedReply" !in fields) db.execSQL("ALTER TABLE messages ADD COLUMN automatedReply INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_filterPass_convoId ON messages(filterPass,convoId)")
+                // Boolean-only legacy passes never authorize raw text. Repo reclassifies
+                // after loading preferences; any interrupted upgrade fails closed.
+                db.execSQL("UPDATE messages SET filterPass=0,filterCode='' WHERE filterPass=1 OR filterCode!=''")
+                db.execSQL("UPDATE conversations SET snippet='' WHERE walled=1")
+            }
+        }
+
         @Volatile private var instance: AppDb? = null
         fun get(context: Context): AppDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, AppDb::class.java, "dsms.db")
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14)
                 .openHelperFactory(PreservingOpenHelperFactory)
                 .build().also { instance = it }
         }

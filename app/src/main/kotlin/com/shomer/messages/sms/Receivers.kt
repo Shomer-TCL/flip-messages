@@ -82,7 +82,7 @@ class MmsReceiver : MmsReceivedReceiver() {
 
     override fun onMessageReceived(context: Context, messageUri: Uri) {
         val repo = Repo.get(context)
-        repo.scope.launch { repo.notePersistedIncomingMms(messageUri) }
+        repo.scope.launch { repo.notePersistedIncomingMms(messageUri, newArrival = true) }
     }
 
     override fun onError(context: Context, error: String) {

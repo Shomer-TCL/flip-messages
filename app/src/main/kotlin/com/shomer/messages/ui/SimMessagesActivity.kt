@@ -14,6 +14,7 @@ import kotlinx.coroutines.withContext
 /** SIM storage only. Never deletes the app database or the phone SMS inbox. */
 class SimMessagesActivity : BaseActivity() {
     private var rows = emptyList<SimRecord>()
+    private var visibleBodies = emptyMap<SimRecord, String>()
     private var target: SimTarget? = null
     private val reader by lazy { SimMessageReader(this) }
     private lateinit var list: ListView
@@ -59,7 +60,7 @@ class SimMessagesActivity : BaseActivity() {
         if (busy) return
         val previous = target
         val focused = rows.getOrNull(list.selectedItemPosition)
-        rows = emptyList(); list.adapter = null; target = null
+        rows = emptyList(); visibleBodies = emptyMap(); list.adapter = null; target = null
         try {
             reader.gate()?.let { status.text = failure(it); return }
             val sims = reader.active()
@@ -100,17 +101,19 @@ class SimMessagesActivity : BaseActivity() {
     }
     private fun reload(chosen: SimTarget? = target, previousFocus: SimRecord? = null) {
         if (chosen == null) return
-        busy = true; rows = emptyList(); list.adapter = null; status.text = "Reading SIM ${chosen.slot + 1}…"
+        busy = true; rows = emptyList(); visibleBodies = emptyMap(); list.adapter = null; status.text = "Reading SIM ${chosen.slot + 1}…"
         lifecycleScope.launch {
             try {
                 when (val result = withContext(Dispatchers.IO) { reader.read(chosen) }) {
                     is SimReadResult.Failure -> status.text = failure(result.code)
                     is SimReadResult.Records -> {
                         // a text from a number off the whitelist does not show here either
-                        rows = withContext(Dispatchers.IO) {
+                        val projected = withContext(Dispatchers.IO) {
                             val repo = com.shomer.messages.data.Repo.get(this@SimMessagesActivity)
-                            result.rows.filter { repo.showsTextFrom(it.address, it.body) }
+                            result.rows.mapNotNull { row -> repo.visibleSimText(row.address, row.body)?.let { row to it } }
                         }
+                        rows = projected.map { it.first }
+                        visibleBodies = projected.toMap()
                         status.text = if (rows.isEmpty()) "No messages stored on SIM ${chosen.slot + 1}."
                             else "${rows.size} messages on SIM ${chosen.slot + 1}" +
                                 if (rows.any { !deletable(it) }) " • some records read-only" else ""
@@ -118,7 +121,7 @@ class SimMessagesActivity : BaseActivity() {
                             override fun getView(pos: Int, old: View?, parent: android.view.ViewGroup): View {
                                 val v = super.getView(pos, old, parent)
                                 v.findViewById<TextView>(android.R.id.text1).apply { text = rows[pos].address.ifBlank { "Unknown sender" }; textSize = 16f }
-                                v.findViewById<TextView>(android.R.id.text2).apply { text = rows[pos].body; textSize = 13f; maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }
+                                v.findViewById<TextView>(android.R.id.text2).apply { text = visibleBodies[rows[pos]].orEmpty(); textSize = 13f; maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }
                                 Dpad.paintRow(v)
                                 return v
                             }
@@ -134,8 +137,21 @@ class SimMessagesActivity : BaseActivity() {
         (row.index ?: 0) > 0 && rows.count { it.index == row.index } == 1
 
     private fun read(row: SimRecord) {
+        lifecycleScope.launch {
+            val body = withContext(Dispatchers.IO) {
+                com.shomer.messages.data.Repo.get(this@SimMessagesActivity).visibleSimText(row.address, row.body)
+            }
+            if (body == null || row !in rows || !hasWindowFocus() || isFinishing) {
+                if (!busy && row in rows) reload()
+                return@launch
+            }
+            readVisible(row, body)
+        }
+    }
+
+    private fun readVisible(row: SimRecord, body: String) {
         val dialog = DsmsAlertBuilder(this).setTitle(row.address.ifBlank { "SIM message" })
-            .setView(Dialogs.scrollableMessageText(this, row.body))
+            .setView(Dialogs.scrollableMessageText(this, body))
             .setPositiveButton(android.R.string.ok, null)
         if (deletable(row)) dialog.setNeutralButton("Delete from SIM") { _, _ ->
             DsmsAlertBuilder(this).destructive().setTitle("Delete from SIM ${row.target.slot + 1}?")
