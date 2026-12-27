@@ -252,7 +252,16 @@ object ThemeUtils {
     }
 
     fun applyFocusHighlight(vararg views: android.view.View) {
-        for (v in views) v.foreground = focusForeground(v.context)
+        for (v in views) {
+            v.foreground = focusForeground(v.context)
+            // the tint lies over the words too, so a focused box gets a stronger hint
+            (v as? android.widget.EditText)?.let { box ->
+                val hint = box.hintTextColors?.defaultColor ?: return@let
+                val strong = androidx.core.graphics.ColorUtils.blendARGB(hint, box.currentTextColor, 0.6f)
+                box.setHintTextColor(android.content.res.ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf()), intArrayOf(strong, hint)))
+            }
+        }
     }
 
     /** Circular highlight for round icon buttons. The platform ripple's own
