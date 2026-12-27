@@ -914,12 +914,16 @@ def clear_cards():
     wait_for("no notification left", lambda: not message_cards())
 
 
-def receive(number, text, heard, clear=True):
+def receive(number, text, heard, clear=True, projected=None):
     if clear:
         clear_cards()
     adb("emu", "sms", "send", number, text)
     if heard:
-        wait_for("the notification of " + text, lambda: text in message_cards())
+        expected = text if projected is None else projected
+        wait_for("the notification of " + expected, lambda: expected in message_cards())
+        if projected is not None:
+            cards = message_cards()
+            assert text not in cards and "Your verification code is" not in cards, "raw filtered notification: " + cards[:1500]
     else:
         wait_for("the text in the store of " + text, lambda: text in shell(
             "content", "query", "--uri", "content://sms", "--projection", "body"), seconds=30)
@@ -1027,7 +1031,7 @@ def whitelist_and_blacklist():
     receive("2025550111", "Listed one says hello", heard=True)
     receive("2025550122", "Unlisted one says hello", heard=False)
     receive("2025550144", "A stranger wants to sell you something", heard=False)
-    receive("72645", "Your verification code is 481920", heard=True)
+    receive("72645", "Your verification code is 481920", heard=True, projected="481920")
     # Two chats unread, one of them the code's: one card with the count, and a filtered text does not add to it.
     adb("emu", "sms", "send", "2025550111", "Listed one again")
     wait_for("the card with the count", lambda: "2 new messages" in message_cards())
@@ -1050,7 +1054,10 @@ def whitelist_and_blacklist():
     search("0122", "filter-10c-search-number")
     search("stranger", "filter-10d-search-text")
     search("Big sale", "filter-10e-search-code-sender")
-    print("PASS: search finds the listed chat and nothing of the unlisted ones", flush=True)
+    search("481920", "filter-10e-search-code-only", wants="481920")
+    assert "Your verification code is" not in on_screen(), on_screen()
+    search("verification", "filter-10e-search-code-prose")
+    print("PASS: search finds the listed chat and the exact admitted code, but no filtered message prose", flush=True)
 
     filter_screen()
     shot("filter-10f-settings")
@@ -1072,8 +1079,9 @@ def whitelist_and_blacklist():
     wait_for("the chat with the code", lambda: ".ui.ThreadActivity" in resumed_activity() and "481920" in on_screen())
     shot("filter-10g-code-chat")
     assert_nothing_unlisted(on_screen())
+    assert "Your verification code is" not in on_screen(), on_screen()
     key("BACK")
-    print("PASS: the chat of the code's sender shows the code and not its other text", flush=True)
+    print("PASS: the chat of the code's sender shows only the code and not its other text", flush=True)
 
     filter_screen("ChatFilterListActivity")
     add_number("72645")
@@ -1083,7 +1091,8 @@ def whitelist_and_blacklist():
     assert "stranger" in shown and "Big sale" in shown, "the added chats did not come back: " + shown
     assert "0122" not in shown, shown
     dpad_to("Big sale")
-    wait_for("the whole chat of the added sender", lambda: "Big sale" in on_screen() and "481920" in on_screen())
+    wait_for("the whole chat of the added sender", lambda: "Big sale" in on_screen() and
+             "Your verification code is 481920" in on_screen())
     shot("filter-10i-whole-chat")
     key("BACK")
     print("PASS: after adding the numbers both chats show again, with every text that came in meanwhile", flush=True)
@@ -1150,21 +1159,25 @@ def writing_to_an_unlisted_number():
     # This emulator counts as a touch phone without soft keys, so Messages shows a Send button
     # instead of its soft-key bar; on the Flip 2 the right soft key sends.
     tap(wait_for("the Send button", lambda: [n for n in screen_nodes() if n.get("text") == "Send"])[0])
-    wait_for("the question about the whitelist", lambda: "not on your whitelist" in on_screen())
-    shot("filter-14-writing-question")
-    dpad_to("Add")
-    note(ASKS)
-    shot("filter-14b-writing-password")
-    key("BACK")
-    time.sleep(1)
+    # A send is now denied, not silently queued behind a whitelist-add prompt.
+    # Wait for the admission attempt to settle back into an editable draft.
+    time.sleep(4)
+    wait_for("the original blocked draft to remain editable", lambda:
+        ".ui.ComposeActivity" in resumed_activity() and any(
+            n.get("text") == "Writing-first" and n.get("enabled") == "true"
+            for n in resource(snapshot(), "bodyInput")), seconds=60)
+    shot("filter-14-writing-blocked-draft")
+    assert "Writing-first" not in shell("content", "query", "--uri", "content://sms",
+                                          "--projection", "body"), "blocked draft entered the SMS provider"
     shown = list_texts()
     assert "0155" not in shown and "Writing-first" not in shown, shown
     filter_screen("ChatFilterListActivity")
     add_number("2025550155")
-    shown = list_texts()
-    shot("filter-15-written-chat-added")
-    assert "Writing-first" in shown, shown
-    print("PASS: writing to an unlisted number asks once, stays out of the list, and shows when the number is added")
+    # Authorization changed, but the rejected draft must not spontaneously send.
+    time.sleep(4)
+    assert "Writing-first" not in shell("content", "query", "--uri", "content://sms",
+                                          "--projection", "body"), "adding the number replayed the draft"
+    print("PASS: sending to an unlisted number preserves the editable draft, never queues SMS, and is not replayed by adding the number")
 
 
 def app_settings(*rows):
