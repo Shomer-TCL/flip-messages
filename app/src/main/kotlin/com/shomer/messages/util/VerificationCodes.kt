@@ -153,7 +153,7 @@ object VerificationCodes {
     )
     private val clauseBreak = Regex("[.!?;\\r\\n|]")
     private val alternative = Regex("[ \\t]*(?:,|or|and|and/or|&)[ \\t]+", RegexOption.IGNORE_CASE)
-    private val handlePrefix = Regex("\\[otp-handle:")
+    private val handlePrefix = Regex("\\[otp-handle:", RegexOption.IGNORE_CASE)
     // A malformed or overlong origin-bound token still indicates a
     // verification flow. Suppress replies without exposing a display token.
     private val webBoundPrefix = Regex("^@$DOMAIN[ \\t]+#")

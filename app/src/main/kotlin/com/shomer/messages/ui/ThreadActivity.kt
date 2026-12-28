@@ -3216,6 +3216,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 refreshConvoState()
             }
         }
+        if (!isNotes && !c.hidden) items += ConvoMenus.hideEntry(this, repo, c, onHidden = { finish() })
         if (!isNotes) items += getString(R.string.block_and_menu) to { blockAndMenu(c) }
         if (c.isGroup) {
             items += getString(R.string.participants_title, c.addressList().size) to {
@@ -3304,11 +3305,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             .show()
     }
 
-    /** Mute / block / archive / hide, grouped. */
+    /** Notification and blocking controls shared with the inbox. */
     private fun blockAndMenu(c: ConversationEntity) {
         ConvoMenus.notifications(this, repo, c,
-            onChanged = { refreshConvoState() },
-            onHidden = { finish() })
+            onChanged = { refreshConvoState() })
     }
 
     /** Sound, background, style and colors for this look. */

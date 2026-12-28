@@ -24,6 +24,13 @@ class AutoReplyLedgerTest {
             once = false, interval = 600_000L))
     }
 
+    @Test fun wallClockRollbackDoesNotOpenEitherChannelOrUncertainAttempt() {
+        assertFalse(ok(current = listOf(AutoReplyLedger.Entry(last = now + 60_000))))
+        assertFalse(ok(others = listOf(AutoReplyLedger.Entry(last = now + 60_000))))
+        assertFalse(ok(others = listOf(AutoReplyLedger.Entry(pending =
+            AutoReplyDispatchGate.Fence(other, now + 60_000)))))
+    }
+
     @Test fun replayOrCrashFenceCannotChangeChannelsToBypassAReply() {
         val old = AutoReplyLedger.Entry(source = token)
         assertFalse(ok(current = listOf(old)))

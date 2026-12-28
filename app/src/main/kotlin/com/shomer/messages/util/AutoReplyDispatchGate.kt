@@ -29,11 +29,11 @@ internal object AutoReplyDispatchGate {
     fun permitted(old: Fence?, token: String, now: Long, cooldown: Long): Boolean {
         if (old == null) return true
         if (old.token == token) return false
-        // Wall-clock correction must not turn an uncertain old attempt into
-        // permanent once-per-conversation quota consumption.
-        return old.armedAt > now || now - old.armedAt >= cooldown
+        // A backward wall-clock correction must not defeat the shared
+        // anti-loop floor. Resume after the clock reaches the fenced window.
+        return old.armedAt <= now && now - old.armedAt >= cooldown
     }
 
     fun withinCooldown(previous: Long, now: Long, cooldown: Long): Boolean =
-        previous > 0 && previous <= now && now - previous < cooldown
+        previous > 0 && (previous > now || now - previous < cooldown)
 }

@@ -7,9 +7,9 @@ import com.shomer.messages.data.Repo
 import kotlinx.coroutines.launch
 
 /**
- * The Notifications submenu, shared by BOTH conversation menus (list
- * long-press and in-thread options). One body means the menu-parity
- * invariant (INVARIANTS #10) is structural here, not a rule to remember.
+ * Conversation actions shared by BOTH conversation menus (list long-press
+ * and in-thread options). One body means the menu-parity invariant
+ * (INVARIANTS #10) is structural here, not a rule to remember.
  *
  * The Customize submenus deliberately stay in their activities: they look
  * alike but their guts (background targets, style/color dialogs) are
@@ -18,7 +18,8 @@ import kotlinx.coroutines.launch
  *
  * [onChanged] runs (in the launch scope) after every state change —
  * MainActivity pings the ChangeBus, ThreadActivity refreshes its convo
- * state. [onHidden] runs after Hide is confirmed (the thread finishes).
+ * state. Hide is a top-level conversation action beside Archive, not a
+ * notification setting.
  */
 object ConvoMenus {
 
@@ -26,8 +27,7 @@ object ConvoMenus {
         activity: BaseActivity,
         repo: Repo,
         c: ConversationEntity,
-        onChanged: suspend () -> Unit,
-        onHidden: () -> Unit = {}
+        onChanged: suspend () -> Unit
     ) {
         val items = ArrayList<Pair<String, () -> Unit>>()
         items += (if (c.muted) activity.getString(R.string.unmute)
@@ -43,19 +43,6 @@ object ConvoMenus {
         if (!com.shomer.messages.data.NotesChat.isNotes(c)) items += listItem(activity, repo, c, onChanged)
         items += activity.getString(R.string.sound_and_vibration) to {
             SoundDialog.show(activity, c.id)
-        }
-        items += activity.getString(R.string.hide_conversation) to {
-            DsmsAlertBuilder(activity)
-                .setMessage(R.string.hide_confirm)
-                .setPositiveButton(R.string.hide) { _, _ ->
-                    ConversationPrivacy.markHiding(activity)
-                    activity.lifecycleScope.launch {
-                        repo.setConvoHidden(c.id, true)
-                        onHidden()
-                    }
-                }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
         }
         if (!c.isGroup) {
             val number = c.addressList().firstOrNull().orEmpty()
@@ -87,8 +74,11 @@ object ConvoMenus {
                         .show()
                 }
             }
-            items += activity.getString(R.string.ar_per_convo) to {
-                arOverrideDialog(activity, com.shomer.messages.util.AutoReply.key(number))
+            if (com.shomer.messages.util.AutoReplyAddressPolicy.isOrdinaryPhone(number.trim()) ||
+                com.shomer.messages.util.AutoReplyAddressPolicy.isReplyableShortCode(number.trim())) {
+                items += activity.getString(R.string.ar_per_convo) to {
+                    arOverrideDialog(activity, number)
+                }
             }
         }
         DsmsAlertBuilder(activity)
@@ -96,6 +86,24 @@ object ConvoMenus {
             .setItems(items.map { it.first }.toTypedArray()) { _, w -> items[w].second() }
             .show()
     }
+
+    /** Same confirmation and privacy transition for both top-level menus.
+     * The thread passes onHidden to close only after the hidden bit is saved. */
+    fun hideEntry(activity: BaseActivity, repo: Repo, c: ConversationEntity,
+                  onHidden: () -> Unit = {}): Pair<String, () -> Unit> =
+        activity.getString(R.string.hide_conversation) to {
+            DsmsAlertBuilder(activity)
+                .setMessage(R.string.hide_confirm)
+                .setPositiveButton(R.string.hide) { _, _ ->
+                    ConversationPrivacy.markHiding(activity)
+                    activity.lifecycleScope.launch {
+                        repo.setConvoHidden(c.id, true)
+                        onHidden()
+                    }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
 
     /** Whitelist or blacklist, whichever is in use; with neither, the blacklist can start here. */
     private fun listItem(activity: BaseActivity, repo: Repo, c: ConversationEntity,
@@ -131,10 +139,25 @@ object ConvoMenus {
 
     /** Per-conversation auto-reply override: app rules, never, or its own
      *  message for this one number. Reached from both conversation menus. */
-    private fun arOverrideDialog(activity: BaseActivity, key: String) {
+    private fun arOverrideDialog(activity: BaseActivity, number: String) {
         val p = com.shomer.messages.util.Prefs.get(activity)
-        val custom = p.arOverrideMsg(key)
-        val off = p.arOverrideOff(key)
+        val aliases = com.shomer.messages.util.AutoReply.overrideKeys(p, number)
+        val stored = p.sp.all.filterKeys { key ->
+            aliases.any { key == "ar_off_$it" || key == "ar_msg_$it" }
+        }
+        val custom = aliases.firstNotNullOfOrNull {
+            (stored["ar_msg_$it"] as? String)?.takeIf(String::isNotBlank)
+        }.orEmpty()
+        val off = aliases.any { stored["ar_off_$it"] == true }
+        fun save(never: Boolean, message: String) {
+            // The menu may have been open while another editor changed the rule.
+            val latestAliases = com.shomer.messages.util.AutoReply.overrideKeys(p, number)
+            val current = p.sp.all.filterKeys { key ->
+                latestAliases.any { key == "ar_off_$it" || key == "ar_msg_$it" }
+            }
+            if (current != stored || !p.updateArOverride(number, never, message))
+                DsmsToast.makeText(activity, R.string.ar_override_save_failed, android.widget.Toast.LENGTH_LONG).show()
+        }
         val state = when {
             off -> activity.getString(R.string.ar_ov_state_off)
             custom.isNotBlank() -> activity.getString(R.string.ar_ov_state_custom)
@@ -142,12 +165,10 @@ object ConvoMenus {
         }
         val items = ArrayList<Pair<String, () -> Unit>>()
         items += activity.getString(R.string.ar_ov_default) to {
-            p.setArOverrideOff(key, false)
-            p.setArOverrideMsg(key, "")
+            save(false, "")
         }
         items += activity.getString(R.string.ar_ov_off) to {
-            p.setArOverrideOff(key, true)
-            p.setArOverrideMsg(key, "")
+            save(true, "")
         }
         items += activity.getString(R.string.ar_ov_msg) to {
             val input = android.widget.EditText(activity)
@@ -164,13 +185,7 @@ object ConvoMenus {
                 .setView(box)
                 .setPositiveButton(R.string.save) { _, _ ->
                     val v = input.text.toString().trim()
-                    if (v.isEmpty()) {
-                        p.setArOverrideMsg(key, "")
-                        p.setArOverrideOff(key, false)
-                    } else {
-                        p.setArOverrideMsg(key, v)
-                        p.setArOverrideOff(key, false)
-                    }
+                    save(false, v)
                 }
                 .setNegativeButton(android.R.string.cancel, null)
                 .show()

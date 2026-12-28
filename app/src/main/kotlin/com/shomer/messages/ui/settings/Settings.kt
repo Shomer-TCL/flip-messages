@@ -183,6 +183,13 @@ class SettingsActivity : BaseActivity() {
                         .show()
                     false
                 }
+            for (key in listOf("ar_whitelist", "ar_blacklist")) {
+                findPreference<androidx.preference.EditTextPreference>(key)?.setOnPreferenceChangeListener { _, value ->
+                    val valid = com.shomer.messages.util.AutoReplyConfig.validAudience(value.toString())
+                    if (!valid) DsmsToast.makeText(requireContext(), R.string.ar_invalid_audience, Toast.LENGTH_LONG).show()
+                    valid
+                }
+            }
             // Reject bad lengths instead of silently choosing a different delay or interval.
             for (key in listOf("ar_interval_value", "ar_blocked_interval_value",
                 "ar_delay_seconds", "ar_blocked_delay_seconds")) {

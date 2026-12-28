@@ -175,6 +175,8 @@ class VerificationCodesTest {
             assertNull(body.take(100), VerificationCodes.extract(body))
             assertTrue(body.take(100), VerificationCodes.shouldSuppressAutoReply(body))
         }
+        // Do not auto-answer a recognizable but malformed/case-varied OTP marker.
+        assertTrue(VerificationCodes.shouldSuppressAutoReply("[OTP-HANDLE:bad]"))
         assertTrue(VerificationCodes.shouldSuppressAutoReply("Your login code is 001234. Other text."))
         assertFalse(VerificationCodes.shouldSuppressAutoReply("Hey, are you coming at 8?"))
         assertFalse(VerificationCodes.shouldSuppressAutoReply("Coupon code 482913 for 20% off."))

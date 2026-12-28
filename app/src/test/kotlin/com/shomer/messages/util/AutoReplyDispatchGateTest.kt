@@ -17,7 +17,8 @@ class AutoReplyDispatchGateTest {
         assertFalse(AutoReplyDispatchGate.permitted(restored, source, 1_000_000, 10_000))
         assertFalse(AutoReplyDispatchGate.permitted(restored, newer, 10_999, 10_000))
         assertTrue(AutoReplyDispatchGate.permitted(restored, newer, 11_000, 10_000))
-        assertTrue(AutoReplyDispatchGate.permitted(restored, newer, 999, 10_000))
+        assertFalse(AutoReplyDispatchGate.permitted(restored, newer, 999, 10_000))
+        assertTrue(AutoReplyDispatchGate.withinCooldown(1000, 999, 10_000))
     }
 
     @Test fun onlyEvidenceAfterTheOutboxInsertCanConsumeQuotaOrRotate() {
@@ -56,7 +57,7 @@ class AutoReplyDispatchGateTest {
         val admission = repo.substringAfter("autoReplyAdmission = {")
             .substringBefore("})")
         assertTrue(admission.contains("sameAutoReplySource(msg, latest)"))
-        assertTrue(admission.contains("db.messages().newestRaw(source.id)?.id == latest.id"))
+        assertTrue(admission.contains("db.messages().newestForAutoReply(source.id)?.id == latest.id"))
         assertTrue(admission.contains("!db.messages().hasOutboundAfter(source.id, target.id, latest.id, latest.date)"))
         assertTrue(admission.contains("!target.isGroup"))
         assertTrue(admission.contains("target.matchesForwardTarget(destination)"))

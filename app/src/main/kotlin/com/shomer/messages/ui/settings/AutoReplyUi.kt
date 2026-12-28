@@ -175,18 +175,20 @@ object AutoReplyUi {
             row(Field.REPEAT, R.string.ar_sched_repeat, repeatName(draft.repeat)) {
                 choose(g(R.string.ar_sched_repeat), repeatKinds.map { kind ->
                     Choice(repeatName(kind)) {
-                        draft.repeat = kind
                         when (kind) {
-                            AutoReplyRepeat.DAILY -> backTo(Field.REPEAT)
-                            AutoReplyRepeat.WEEKLY -> pickDays(draft.days, { backTo(Field.DAYS) }) {
+                            AutoReplyRepeat.DAILY -> { draft.repeat = kind; backTo(Field.REPEAT) }
+                            AutoReplyRepeat.WEEKLY -> pickDays(draft.days, { backTo(Field.REPEAT) }) {
+                                draft.repeat = kind
                                 draft.days = it
                                 backTo(Field.DAYS)
                             }
-                            AutoReplyRepeat.ONCE -> pickDate(draft.date, { backTo(Field.DATE) }) {
+                            AutoReplyRepeat.ONCE -> pickDate(draft.date, { backTo(Field.REPEAT) }) {
+                                draft.repeat = kind
                                 draft.date = it
                                 backTo(Field.DATE)
                             }
-                            AutoReplyRepeat.MONTHLY -> pickMonthDay(draft.monthlyDay, { backTo(Field.MONTHLY_DAY) }) {
+                            AutoReplyRepeat.MONTHLY -> pickMonthDay(draft.monthlyDay, { backTo(Field.REPEAT) }) {
+                                draft.repeat = kind
                                 draft.monthlyDay = it
                                 backTo(Field.MONTHLY_DAY)
                             }
@@ -271,7 +273,14 @@ object AutoReplyUi {
             // Keep old/unknown rows, and report a failed durable preference write.
             val saved = runCatching { prefs.sp.edit().putString("ar_schedules", replacement).commit() }
                 .getOrDefault(false)
-            if (!saved) toast(R.string.ar_sched_save_failed)
+            if (!saved) {
+                // A failed SharedPreferences disk commit can still mutate its
+                // in-memory value. Restore the previous exact document if ours
+                // is still present, rather than executing an unsaved rule.
+                if (prefs.arSchedulesJson == replacement)
+                    runCatching { prefs.sp.edit().putString("ar_schedules", snapshot.raw).commit() }
+                toast(R.string.ar_sched_save_failed)
+            }
             val listPosition = if (index == null) snapshot.entries.size + 1
                 else snapshot.entries.indexOfFirst { it.index == index } + 1
             open(listPosition.coerceAtLeast(0))

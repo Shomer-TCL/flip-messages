@@ -39,6 +39,9 @@ internal object AutoReplyScheduleStore {
         val end = requireNotNull(parseTime(o.opt("e") as? String ?: error("Invalid time")))
         val message = o.opt("m") as? String ?: error("Invalid message")
         val explicit = o.has("r")
+        // An unrecognized future field could be a restriction. Preserve the
+        // record in storage but do not execute a partly understood rule.
+        require(o.keys().asSequence().all { it in setOf("s", "e", "m", "d", "r", "date", "monthDay") })
         val repeat = if (!explicit) {
             if (o.has("d")) AutoReplyRepeat.WEEKLY else AutoReplyRepeat.DAILY
         } else when (o.optString("r")) {
@@ -48,6 +51,8 @@ internal object AutoReplyScheduleStore {
             "monthly" -> AutoReplyRepeat.MONTHLY
             else -> error("Unknown recurrence")
         }
+        require(repeat == AutoReplyRepeat.ONCE || !o.has("date"))
+        require(repeat == AutoReplyRepeat.MONTHLY || !o.has("monthDay"))
         val days = when (repeat) {
             AutoReplyRepeat.WEEKLY -> {
                 val a = requireNotNull(o.optJSONArray("d"))

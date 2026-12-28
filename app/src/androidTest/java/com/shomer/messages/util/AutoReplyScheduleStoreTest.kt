@@ -34,6 +34,16 @@ class AutoReplyScheduleStoreTest {
         assertEquals(listOf(once, monthly), AutoReplyScheduleStore.read(second).entries.map { it.schedule })
     }
 
+    @Test fun unknownOrIncompatibleRestrictionsArePreservedButNeverExecuted() {
+        val raw = """[{"s":"10:00","e":"12:00","m":"x","date":"2026-12-28"},{"s":"10:00","e":"12:00","m":"x","r":"once","d":[],"date":"2026-12-28","monthDay":28},{"s":"10:00","e":"12:00","m":"x","zone":"UTC"},{"s":"10:00","e":"12:00","m":"ok"}]"""
+        val snapshot = AutoReplyScheduleStore.read(raw)
+        assertEquals(3, snapshot.unreadable)
+        assertEquals(3, snapshot.entries.single().index)
+        val edited = snapshot.replace(3, snapshot.entries.single().schedule.copy(message = "updated"))!!
+        assertEquals("UTC", JSONArray(edited).getJSONObject(2).getString("zone"))
+        assertEquals(3, AutoReplyScheduleStore.read(edited).unreadable)
+    }
+
     @Test fun malformedAndLocalizedLegacyRowsAreHandledWithoutBroadening() {
         val raw = """[{"s":"١٠:٠٠","e":"١١:٠٠","m":"legacy"},{"s":"10:00","e":"14:00","m":"x","d":[]},{"s":"10:00","e":"14:00","m":"x","d":[1.5]},{"s":"10:00","e":"14:00","m":"x","r":"unknown"},{"s":"10:00","e":"14:00","m":"x","r":"once","d":[],"date":"2026-02-29"},{"s":"10:00","e":"14:00","m":"x","r":"monthly","d":[],"monthDay":32}]"""
         val snapshot = AutoReplyScheduleStore.read(raw)

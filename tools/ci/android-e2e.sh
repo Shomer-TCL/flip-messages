@@ -106,11 +106,13 @@ grep -q '^OK (1 test)' "$RUNNER_TEMP/projection.txt"
 echo "PASS: Room stores raw history but exposes only code projection"
 adb shell am instrument -w -e class com.shomer.messages.util.AutoReplyScheduleStoreTest \
   com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/schedule-store.txt"
-grep -q '^OK (3 tests)' "$RUNNER_TEMP/schedule-store.txt"
+grep -q '^OK (4 tests)' "$RUNNER_TEMP/schedule-store.txt"
 echo "PASS: Android preserves legacy schedules and serializes recurrence safely"
+adb shell am instrument -w -e class com.shomer.messages.data.AutoReplyAdmissionDbTest \
+  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/auto-reply-admission.txt"
+grep -q '^OK (1 test)' "$RUNNER_TEMP/auto-reply-admission.txt"
+echo "PASS: real Room auto-reply ignores pending future schedules, not new actual traffic"
 adb uninstall com.shomer.messages.debug.test
 fi
-if [[ "$shard" != native ]]; then
-  python3 tools/ci/android_smoke.py
-fi
+python3 tools/ci/android_smoke.py
 echo "PASS: Android 11 shard ${shard:-serial}"

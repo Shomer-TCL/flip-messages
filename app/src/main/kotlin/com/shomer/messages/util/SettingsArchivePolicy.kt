@@ -93,6 +93,9 @@ internal object SettingsArchivePolicy {
             "app_zoom" -> value.toFloatOrNull()?.let { it.isFinite() && it in 0.5f..2f } == true
             "auto_delete_keep" -> number()?.let { it in 1..100_000 } == true
             "ar_interval_value", "ar_blocked_interval_value" -> value.isBlank() || number()?.let { it in 1..10_000 } == true
+            // Read older settings archives without rejecting unrelated safe
+            // preferences. Every ar_* key is protected from restore; the live
+            // decision gate refuses a legacy delay outside the current bounds.
             "ar_delay_seconds" -> value.isBlank() || number()?.let { it in 0..86_400 } == true
             "ar_blocked_delay_seconds" -> number()?.let { it in 0..120 } == true
             "sent_color", "incoming_color" -> value in setOf("", "default", "accent", "same") || color.matches(value)

@@ -627,6 +627,34 @@ class Prefs(context: Context) {
         sp.edit().putString("ar_msg_$addrKey", msg).apply()
     }
 
+    /** Change both settings and collapse exact legacy aliases in one durable
+     * preference transaction. Never leave a hidden old "Never" veto behind. */
+    @Synchronized
+    internal fun updateArOverride(address: String, off: Boolean, message: String): Boolean {
+        val canonical = AutoReply.identity(address)
+        if (canonical.isBlank()) return false
+        val aliases = AutoReply.overrideKeys(this, address)
+        val keys = aliases.flatMap { listOf("ar_off_$it", "ar_msg_$it") }.toSet()
+        val before = sp.all.filterKeys { it in keys }
+        val editor = sp.edit()
+        keys.forEach { editor.remove(it) }
+        if (off) editor.putBoolean("ar_off_$canonical", true)
+        if (!off && message.isNotBlank()) editor.putString("ar_msg_$canonical", message)
+        if (runCatching { editor.commit() }.getOrDefault(false)) return true
+        // Android may have changed the process-local map even on disk failure.
+        // Restore only these owned keys; never overwrite unrelated settings.
+        val rollback = sp.edit()
+        keys.forEach { rollback.remove(it) }
+        before.forEach { (key, value) ->
+            when (value) {
+                is Boolean -> rollback.putBoolean(key, value)
+                is String -> rollback.putString(key, value)
+            }
+        }
+        runCatching { rollback.commit() }
+        return false
+    }
+
     // ---- contacts cache ----
     var contactsRefreshedAt: Long
         get() = sp.getLong("contacts_refreshed_at", 0)

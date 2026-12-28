@@ -2,6 +2,9 @@
 import os
 import re
 import subprocess
+import sqlite3
+import tempfile
+import json
 import time
 import xml.etree.ElementTree as ET
 
@@ -262,7 +265,9 @@ def run_shard(shard):
     assert_installed()
     hide_soft_keyboard()
     started = time.monotonic()
-    if shard == "launch":
+    if shard == "native":
+        auto_reply_delivery()
+    elif shard == "launch":
         draft_entry()
         messages_key()
         green_key_stays_in_messages()
@@ -276,7 +281,7 @@ def run_shard(shard):
             receive(number, f"SyntheticReopen{turn}", heard=True)
         list_opens_every_time()
     elif shard == "menu":
-        keys_fixture(chat_list_soft_keys, the_menu_in_a_chat)
+        keys_fixture(chat_list_soft_keys, the_menu_in_a_chat, hide_conversation_roundtrip)
     elif shard == "keys":
         keys_fixture(short_and_long_ok, pasting_from_the_menu, a_new_message, ok_with_the_shomer_keyboard)
     elif shard in ("password-initial", "password-changes", "password-lockout", "keywords", "schedules"):
@@ -308,6 +313,275 @@ def run_shard(shard):
     else:
         raise AssertionError("Unknown mandatory shard: " + shard)
     print(f"PASS: complete shard {shard} in {time.monotonic() - started:.1f}s", flush=True)
+
+
+# Only the fresh AOSP Android 11 CI emulator is permitted to reach these
+# helpers. All destinations are reserved synthetic North American fictional
+# subscriber numbers, never personal contacts or a real carrier connection.
+AUTO_NUMBERS = {"removed": "2025550111", "normal": "2025550144",
+                "blacklisted": "2025550122", "schedule": "2025550133",
+                "cancel": "2025550155", "disable": "2025550166",
+                "asleep": "2025550177"}
+AUTO_NORMAL = "SyntheticAutoNormal"
+AUTO_BLOCKED = "SyntheticAutoBlocked"
+AUTO_SCHEDULED = "SyntheticAutoScheduled"
+
+
+def assert_auto_emulator(root_required=True):
+    assert os.environ.get("ANDROID_SERIAL") == "emulator-5554"
+    assert shell("getprop", "ro.kernel.qemu") == "1", "Never run auto-reply transport QA on a handset"
+    assert shell("getprop", "ro.build.version.sdk") == "30"
+    if root_required:
+        assert shell("id").startswith("uid=0("), "Need root on disposable AOSP emulator"
+    assert all(re.fullmatch(r"20255501[0-9]{2}", n) for n in AUTO_NUMBERS.values())
+
+
+def set_auto_fixture(**settings):
+    """Seed only explicit test preferences, never SMS rows, ledger, or transport.
+    Stop the fresh emulator app to make its real SharedPreferences reload the
+    fixture. The native filter UI and SMS_DELIVER path remain real."""
+    assert_auto_emulator()
+    path = f"/data/data/{PACKAGE}/shared_prefs/{PACKAGE}_preferences.xml"
+    shell("am", "force-stop", PACKAGE)
+    prefs = ET.fromstring(shell("cat", path))
+    for name, value in settings.items():
+        assert name.startswith("ar_") or name in ("chat_filter_mode", "chat_blacklist"), name
+        for node in list(prefs):
+            if node.get("name") == name:
+                prefs.remove(node)
+        if isinstance(value, bool):
+            ET.SubElement(prefs, "boolean", {"name": name, "value": str(value).lower()})
+        elif isinstance(value, set):
+            node = ET.SubElement(prefs, "set", {"name": name})
+            for member in sorted(value):
+                assert member in AUTO_NUMBERS.values(), member
+                ET.SubElement(node, "string").text = member
+        else:
+            ET.SubElement(prefs, "string", {"name": name}).text = str(value)
+    with tempfile.NamedTemporaryFile(suffix=".xml") as fixture:
+        fixture.write(ET.tostring(prefs, encoding="utf-8", xml_declaration=True))
+        fixture.flush()
+        remote = "/data/local/tmp/auto-reply-fixture.xml"
+        adb("push", fixture.name, remote)
+        # Preserve the original file's owner, mode, and SELinux label.
+        shell(f"cat {remote} > {path} && rm -f {remote}")
+    # Explicit activity start clears the force-stopped flag before incoming broadcasts.
+    launcher()
+    wait_for("app restarted using synthetic auto-reply configuration",
+             lambda: ".ui.MainActivity" in resumed_activity() and
+                     "Opening Messages storage" not in on_screen(), seconds=60)
+    key("HOME")
+
+
+def auto_pref(name):
+    root = ET.fromstring(list_file())
+    node = next((n for n in root if n.get("name") == name), None)
+    if node is None:
+        return None
+    if node.tag == "set":
+        return {child.text for child in node}
+    return node.get("value") if node.tag == "boolean" else node.text
+
+
+def provider_sms(number):
+    """Exact platform rows, no logcat guesses or body-substring count."""
+    assert number in AUTO_NUMBERS.values(), number
+    out = shell("content", "query", "--uri", "content://sms",
+                "--projection", "_id:address:body:type:sub_id")
+    rows = []
+    for line in out.splitlines():
+        match = re.match(r"Row: \d+ _id=(\d+), address=([^,]+), body=(.*), type=(\d+), sub_id=(\d+|-\d+)$", line)
+        if not match:
+            continue
+        row_id, address, body, typ, line_id = match.groups()
+        if re.sub(r"\D", "", address).endswith(number):
+            rows.append((int(row_id), body, int(typ), int(line_id)))
+    return rows
+
+
+def room_snapshot(query, args):
+    """Read Android Room's durable records without a test-only send hook.
+    A copied WAL may race a checkpoint; retry transient snapshot errors."""
+    path = f"/data/data/{PACKAGE}/databases/dsms.db"
+    # The binaries shipped with AOSP images vary; use a host stdlib SQLite
+    # snapshot instead of assuming the emulator contains sqlite3.
+    for attempt in range(4):
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                db = os.path.join(temp, "dsms.db")
+                for suffix in ("", "-wal"):
+                    if suffix and shell(f"test -f {path}{suffix} && echo yes || echo no") != "yes":
+                        continue
+                    with open(db + suffix, "wb") as target:
+                        subprocess.run(("adb", "exec-out", "cat", path + suffix),
+                                       stdout=target, stderr=subprocess.PIPE, timeout=15, check=True)
+                with sqlite3.connect(db) as connection:
+                    return connection.execute(query, args).fetchall()
+        except (sqlite3.Error, subprocess.SubprocessError):
+            if attempt == 3:
+                raise
+            time.sleep(.25)
+
+
+def room_auto_rows(number):
+    assert number in AUTO_NUMBERS.values()
+    query = """
+      SELECT m.id, m.body, m.address, m.subId, m.automatedReply,
+             m.blockedAutoReply, m.policyRevoked,
+             d.target, d.handoffState, d.providerId, d.sent
+        FROM messages AS m LEFT JOIN outgoing_dispatch AS d ON d.messageId=m.id
+       WHERE m.isMine=1 AND replace(replace(m.address,'+',''),' ','') LIKE ?
+       ORDER BY m.id, d.target
+    """
+    return room_snapshot(query, ("%" + number,))
+
+
+def room_received(number, body):
+    return bool(room_snapshot("""
+        SELECT id FROM messages WHERE isMine=0 AND body=?
+        AND replace(replace(address,'+',''),' ','') LIKE ?
+    """, (body, "%" + number)))
+
+
+def incoming_line(number, text):
+    row = wait_for("real provider receipt for " + text,
+                    lambda: next((row for row in provider_sms(number)
+                                  if row[1] == text and row[2] == 1), None))
+    return row[3]
+
+
+def expect_auto_reply(label, number, incoming, body, blocked):
+    line_id = incoming_line(number, incoming)
+    assert line_id >= 0, "emulator did not identify the receiving SIM"
+    def evidence():
+        for row in room_auto_rows(number):
+            msg_id, message, address, pin, automatic, blocked_flag, revoked, target, state, provider_id, sent = row
+            if message != body:
+                continue
+            if automatic != 1 or blocked_flag != int(blocked) or revoked != 0 or state not in (1, 2):
+                continue
+            if not target or not re.sub(r"\D", "", target).endswith(number) or pin != line_id or not provider_id:
+                continue
+            platform = next((p for p in provider_sms(number)
+                             if p[0] == provider_id and p[1] == body and p[2] in (2, 4, 5, 6)
+                             and p[3] == pin), None)
+            if platform:
+                return (msg_id, provider_id, state, platform[2], sent)
+        return None
+    proof = wait_for(label + " exact automated dispatch handoff + matching platform row", evidence, seconds=45)
+    rows = [r for r in room_auto_rows(number) if r[1] == body]
+    assert len(rows) == 1, f"{label}: duplicate auto reply rows {rows}"
+    print("PASS:", label, "exact account-independent recipient + original SIM, blocked channel =", blocked,
+          "room id/provider id/handoff/provider type/framework sent =", proof,
+          "(provider type 2 = sent; handoff alone is not delivery)", flush=True)
+
+
+def assert_auto_silent(number, description):
+    assert not room_auto_rows(number), f"{description}: an unexpected Room outgoing row was created"
+    assert not [p for p in provider_sms(number) if p[2] != 1], f"{description}: unexpected provider outgoing row"
+    print("PASS:", description, "no Room queue or platform outgoing row", flush=True)
+
+
+def auto_reply_delivery():
+    # Check the virtual-device identity before changing the SMS role or rooting.
+    assert_auto_emulator(root_required=False)
+    fresh_rooted_sms()
+    assert_auto_emulator()
+    init_password()
+    basic_whitelist()
+    # The history was visible before removing its number. Its first message
+    # cannot consume the auto-reply ledger because both channels default off.
+    key("HOME")
+    receive(AUTO_NUMBERS["removed"], "SyntheticPreviouslyListed", heard=True)
+    set_auto_fixture(ar_enabled=True, ar_message=AUTO_NORMAL, ar_mode="always",
+                     ar_frequency="every", ar_delay_seconds="1",
+                     ar_blocked_enabled=True, ar_blocked_message=AUTO_BLOCKED,
+                     ar_blocked_frequency="every", ar_blocked_delay_seconds="1",
+                     ar_schedules="[]")
+    # Actual password-protected whitelist removal, not a seeded filtered flag.
+    filter_screen("ChatFilterListActivity")
+    def removed_is_listed():
+        return any(re.sub(r"\D", "", n).endswith(AUTO_NUMBERS["removed"])
+                   for n in (auto_pref("chat_whitelist") or set()))
+    assert removed_is_listed(), "the test must remove a previously listed recipient"
+    dpad_to("0111")
+    dpad_to("Remove from whitelist")
+    wait_for("removed whitelist entry stored", lambda: not removed_is_listed())
+    key("HOME")
+    receive(AUTO_NUMBERS["removed"], "SyntheticAfterRemoval", heard=False)
+    expect_auto_reply("removed-whitelist chat uses blocked auto-reply", AUTO_NUMBERS["removed"],
+                      "SyntheticAfterRemoval", AUTO_BLOCKED, blocked=True)
+    receive(AUTO_NUMBERS["normal"], "SyntheticStillWhitelisted", heard=True)
+    expect_auto_reply("still-whitelisted chat uses normal auto-reply", AUTO_NUMBERS["normal"],
+                      "SyntheticStillWhitelisted", AUTO_NORMAL, blocked=False)
+    # An incoming repeat within the loop floor may not generate a new queue.
+    receive(AUTO_NUMBERS["removed"], "SyntheticRepeatAfterAutoReply", heard=False)
+    time.sleep(3)
+    assert len(room_auto_rows(AUTO_NUMBERS["removed"])) == 1, "blocked loop/dedup sent a second reply"
+
+    # All-day scheduled normal reply must not override the independent blocked
+    # message. Only prefs are seeded; live classification/receiver/transport run.
+    schedule = json.dumps([{"s": "00:00", "e": "23:59", "m": AUTO_SCHEDULED}])
+    set_auto_fixture(chat_filter_mode="blacklist", chat_blacklist={AUTO_NUMBERS["blacklisted"], AUTO_NUMBERS["disable"]},
+                     ar_schedules=schedule, ar_delay_seconds="1", ar_blocked_delay_seconds="1")
+    receive(AUTO_NUMBERS["blacklisted"], "SyntheticBlacklistedArrival", heard=False)
+    expect_auto_reply("blacklisted chat uses blocked auto-reply", AUTO_NUMBERS["blacklisted"],
+                      "SyntheticBlacklistedArrival", AUTO_BLOCKED, blocked=True)
+    receive(AUTO_NUMBERS["schedule"], "SyntheticScheduledArrival", heard=True)
+    expect_auto_reply("allowed chat uses active scheduled normal reply", AUTO_NUMBERS["schedule"],
+                      "SyntheticScheduledArrival", AUTO_SCHEDULED, blocked=False)
+
+    # The newer incoming OTP vetoes the waiting normal reply. Inject both
+    # through the emulator's modem and prove no queue or provider outgoing row.
+    set_auto_fixture(ar_delay_seconds="12", ar_blocked_delay_seconds="18")
+    number = AUTO_NUMBERS["cancel"]
+    adb("emu", "sms", "send", number, "SyntheticPendingNormal")
+    incoming_line(number, "SyntheticPendingNormal")
+    wait_for("first normal source committed in Room", lambda: room_received(number, "SyntheticPendingNormal"))
+    time.sleep(.8)
+    adb("emu", "sms", "send", number, "Your verification code is 654321")
+    incoming_line(number, "Your verification code is 654321")
+    wait_for("newer verification source committed in Room", lambda: room_received(number, "Your verification code is 654321"))
+    time.sleep(15)
+    assert_auto_silent(number, "newer verification message cancels an in-flight normal delay")
+
+    # Disable the blocked channel via its actual settings switch while a
+    # blocked reply is delayed. Never edit preferences out of process here.
+    app_settings("Auto-reply")
+    dpad_to("Enable blocked-chat reply", press=False)
+    assert auto_pref("ar_blocked_enabled") == "true", "blocked reply was not enabled"
+    number = AUTO_NUMBERS["disable"]
+    adb("emu", "sms", "send", number, "SyntheticPendingBlocked")
+    incoming_line(number, "SyntheticPendingBlocked")
+    wait_for("first blocked source committed in Room", lambda: room_received(number, "SyntheticPendingBlocked"))
+    time.sleep(.8)
+    key("DPAD_CENTER")
+    wait_for("blocked auto-reply disabled during delay",
+             lambda: auto_pref("ar_blocked_enabled") == "false", seconds=10)
+    time.sleep(21)
+    assert_auto_silent(number, "disabling blocked channel cancels its in-flight delay")
+
+    # A 12-second normal delay survives leaving the UI and turning off the
+    # screen. Do not force-stop: the system and app must run their real
+    # one-shot callback / wake lifecycle with the original recipient.
+    key("HOME")
+    number = AUTO_NUMBERS["asleep"]
+    adb("emu", "sms", "send", number, "SyntheticBackgroundDelay")
+    incoming_line(number, "SyntheticBackgroundDelay")
+    wait_for("background-delayed source committed", lambda: room_received(number, "SyntheticBackgroundDelay"))
+    try:
+        key("SLEEP")
+        def display_asleep():
+            power = shell("dumpsys", "power")
+            return "mWakefulness=Asleep" in power or "mWakefulness=Dozing" in power
+        wait_for("emulator display asleep during auto-reply delay", display_asleep, seconds=8)
+        expect_auto_reply("normal delayed reply reaches handoff with screen off",
+                          number, "SyntheticBackgroundDelay", AUTO_SCHEDULED, blocked=False)
+        assert len(room_auto_rows(number)) == 1, "both delayed callbacks sent"
+    finally:
+        key("WAKEUP")
+        shell("wm", "dismiss-keyguard")
+    print("PASS: native Android 11 auto-reply receive/route/schedule/cancellation/background transport regression", flush=True)
 
 
 def resumed_activity():
@@ -375,8 +649,9 @@ def the_keys(*parts):
     shell("pm", "grant", PACKAGE, "android.permission.RECORD_AUDIO")
     soft_key_bar("always")  # Messages takes this emulator for a touch phone, which has no soft keys
     try:
-        each_on_its_own(*(parts or (chat_list_soft_keys, the_menu_in_a_chat, short_and_long_ok,
-                                   pasting_from_the_menu, a_new_message, ok_with_the_shomer_keyboard)))
+        each_on_its_own(*(parts or (chat_list_soft_keys, the_menu_in_a_chat, hide_conversation_roundtrip,
+                                   short_and_long_ok, pasting_from_the_menu, a_new_message,
+                                   ok_with_the_shomer_keyboard)))
     finally:
         soft_key_bar(None)
         hide_soft_keyboard()
@@ -473,6 +748,14 @@ def menu(entry, press=True):
     return dpad_to(entry, press)
 
 
+def assert_hide_beside_archive(rows):
+    """Hide is a top-level conversation action, immediately after Archive."""
+    captions = [row.strip() for row in rows]
+    assert "Archive" in captions and "Hide conversation" in captions and "Notifications" in captions, rows
+    assert captions.index("Hide conversation") == captions.index("Archive") + 1, rows
+    assert captions.index("Notifications") > captions.index("Hide conversation"), rows
+
+
 def the_menu_in_a_chat():
     open_chat()
     assert labels() == ("Menu", "Send"), labels()
@@ -485,6 +768,7 @@ def the_menu_in_a_chat():
     for wanted in ("Attach", "Record audio", "Pin", "Archive", "Remind", "Schedule", "unread", "Delete"):
         assert any(wanted in row for row in empty), f"{wanted!r} is not in the menu: {empty}"
     assert "Clear text" not in empty and "Undo clear" not in empty, empty
+    assert_hide_beside_archive(empty)
     shell("input", "text", "first")
     key("DPAD_CENTER")
     shell("input", "text", "second")
@@ -530,6 +814,60 @@ def the_menu_in_a_chat():
     key("BACK")
     print("PASS: the left soft key in a chat is Menu, with Attach and all options; Clear text empties the box and "
           "can be undone", flush=True)
+
+
+def hide_conversation_roundtrip():
+    """Use real menu actions and incoming synthetic SMS in the disposable Android 11 device."""
+    number = "2025550167"
+    suffix = number[-4:]
+    body = "HideMenuSyntheticOnly"
+    key("HOME")
+    receive(number, body, heard=True)
+    shown = list_texts()
+    assert suffix in shown and body in shown, "synthetic chat missing before Hide: " + shown
+    search("HideMenuSynthetic", "hide-menu-01-before-search", wants=body)
+
+    hold_ok(suffix)
+    assert_hide_beside_archive(pop_up())
+    dpad_to("Hide conversation", exact=True)
+    wait_for("the hide confirmation", lambda: "Hide this conversation?" in on_screen())
+    dpad_to("Cancel", exact=True)
+    shown = list_texts()
+    assert suffix in shown and body in shown, "Cancel hid the chat: " + shown
+
+    hold_ok(suffix)
+    dpad_to("Hide conversation", exact=True)
+    wait_for("the hide confirmation", lambda: "Hide this conversation?" in on_screen())
+    dpad_to("Hide", exact=True)
+    wait_for("the regular list returns after hiding", lambda:
+        ".ui.MainActivity" in resumed_activity() and
+        bool(resource(screen_nodes(), "convoList")) and "Hide this conversation?" not in on_screen())
+    shown = list_texts()
+    assert "0111" in shown, "the ordinary control chat disappeared with the hidden chat: " + shown
+    assert suffix not in shown and body not in shown, "hidden chat still in regular inbox: " + shown
+    search(body, "hide-menu-02-hidden-body-search")
+    search(suffix, "hide-menu-03-hidden-number-search")
+
+    app_settings("Blocked & hidden", "Hidden chats")
+    wait_for("the hidden conversation in Settings", lambda:
+        ".ui.settings.HiddenConversationsActivity" in resumed_activity() and suffix in on_screen())
+    dpad_to(suffix)
+    dpad_to("Open", exact=True)
+    wait_for("the original hidden chat opens", lambda:
+        ".ui.ThreadActivity" in resumed_activity() and body in on_screen())
+    key("BACK")
+    wait_for("back to the hidden chat list", lambda:
+        ".ui.settings.HiddenConversationsActivity" in resumed_activity() and suffix in on_screen())
+    dpad_to(suffix)
+    dpad_to("Unhide", exact=True)
+    wait_for("the hidden-list row is removed", lambda:
+        ".ui.settings.HiddenConversationsActivity" in resumed_activity() and
+        suffix not in on_screen() and body not in on_screen())
+    shown = list_texts()
+    assert suffix in shown and body in shown, "Unhide did not restore the original chat: " + shown
+    search("HideMenuSynthetic", "hide-menu-04-restored-search", wants=body)
+    print("PASS: Hide beside Archive in both menus; confirmation cancel, normal list/search exclusion, "
+          "hidden chat opens in Settings, and Unhide restores the original chat and search", flush=True)
 
 
 def hold_center(picture):

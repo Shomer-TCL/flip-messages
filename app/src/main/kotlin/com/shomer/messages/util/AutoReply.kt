@@ -20,9 +20,22 @@ object AutoReply {
     internal fun parseSchedules(p: Prefs): List<AutoReplySchedule> =
         AutoReplyScheduleStore.read(p.arSchedulesJson).entries.map { it.schedule }
 
-    /** Digits and plus only, so 1 (555) 123-4567 and +15551234567 match. */
+    /** Historic raw preference alias (not an authorization/recipient identity). */
     fun key(address: String): String =
         PhoneNumberUtils.normalizeNumber(address) ?: address.trim()
+
+    /** A bare shortcode remains a shortcode, even where Android would accept
+     * seven digits as a national subscriber number. No suffix matching. */
+    internal fun identity(address: String): String =
+        if (isShortCode(address)) address.trim() else PhoneUtils.normalize(address)
+
+    /** Resolve old raw-number keys as well as canonical ones. Prefer an exact
+     * canonical custom message and make the remaining precedence stable. */
+    internal fun overrideKeys(p: Prefs, address: String): Set<String> {
+        val canonical = identity(address)
+        return AutoReplyConfig.matchingAliases(listOf(canonical, key(address)), p.sp.all.keys,
+            listOf("ar_off_", "ar_msg_"), canonical, ::identity)
+    }
 
     /** Only exact bare ASCII digit senders can be opted into short-code replies. */
     fun isShortCode(address: String): Boolean = address.trim().matches(Regex("^[0-9]{3,7}$"))
@@ -31,25 +44,28 @@ object AutoReply {
      *  an authorization to reply to a blocked chat, or vice versa. */
     fun senderForReply(p: Prefs, convo: ConversationEntity, msg: MessageEntity,
                        blocked: Boolean = false): String? {
-        if ((if (blocked) !p.arBlockedEnabled || p.chatFilterMode == ChatFilter.OFF else !p.arEnabled) ||
-            msg.isMine || msg.deletedAt != null || msg.blockedByKeyword || convo.hidden ||
+        if (!AutoReplyConfig.validTiming(p.sp.all, blocked) ||
+            (if (blocked) !p.arBlockedEnabled || p.chatFilterMode !in setOf(ChatFilter.WHITELIST, ChatFilter.BLACKLIST) else !p.arEnabled) ||
+            msg.convoId != convo.id || msg.isMine || msg.mmsIncomplete || msg.deletedAt != null || msg.blockedByKeyword || convo.hidden ||
             (p.arSkipGroups && convo.isGroup) || msg.filterPass || VerificationCodes.shouldSuppressAutoReply(msg.body)
         ) return null
         val sender = msg.address.trim()
         if (!AutoReplyAddressPolicy.isOrdinaryPhone(sender) &&
             !(blocked && p.arBlockedShortCodes && AutoReplyAddressPolicy.isReplyableShortCode(sender))) return null
-        val canonical = PhoneUtils.normalize(sender)
+        val canonical = identity(sender)
         val members = convo.addressList()
-        if (canonical.isBlank() || (if (convo.isGroup) members.none { PhoneUtils.normalize(it) == canonical }
-            else members.singleOrNull()?.let(PhoneUtils::normalize) != canonical)
+        if (canonical.isBlank() || (if (convo.isGroup) members.none { identity(it) == canonical }
+            else members.singleOrNull()?.let(::identity) != canonical)
         ) return null
-        val aliases = setOf(key(sender), canonical) + members
-            .filter { PhoneUtils.normalize(it) == canonical }.map(::key)
+        val aliases = overrideKeys(p, sender) + members
+            .filter { identity(it) == canonical }.flatMap { overrideKeys(p, it) }
         // An explicit "never reply" override remains a safety veto in either channel.
         if (aliases.any(p::arOverrideOff)) return null
         if (!blocked) when (p.arMode) {
-            "whitelist" -> if (p.arWhitelist.none { PhoneUtils.normalize(it) == canonical }) return null
-            "blacklist" -> if (p.arBlacklist.any { PhoneUtils.normalize(it) == canonical }) return null
+            "whitelist" -> if (!AutoReplyConfig.validAudience(p.sp.getString("ar_whitelist", "").orEmpty()) ||
+                p.arWhitelist.none { identity(it) == canonical }) return null
+            "blacklist" -> if (!AutoReplyConfig.validAudience(p.sp.getString("ar_blacklist", "").orEmpty()) ||
+                p.arBlacklist.any { identity(it) == canonical }) return null
             "always" -> Unit
             else -> return null
         }
@@ -65,19 +81,26 @@ object AutoReply {
     private fun channelKey(kind: String, key: String, blocked: Boolean): String =
         if (blocked) "ar_blocked_${kind}_$key" else "ar_${kind}_$key"
 
-    private fun aliases(sender: String, convo: ConversationEntity): Set<String> {
-        val canonical = PhoneUtils.normalize(sender)
-        return setOf(key(sender), canonical) + convo.addressList()
-            .filter { PhoneUtils.normalize(it) == canonical }.map(::key)
+    private fun aliases(p: Prefs, sender: String, convo: ConversationEntity): Set<String> {
+        val canonical = identity(sender)
+        // Include the old PhoneUtils short-code key solely as a conservative
+        // receipt alias so a pre-upgrade attempt cannot escape cooldown. Also
+        // find old raw ledger keys when a provider changes number formatting.
+        val initial = linkedSetOf(canonical, key(sender), PhoneUtils.normalize(sender)) +
+            convo.addressList().filter { identity(it) == canonical }.map(::key)
+        val prefixes = listOf("ar_blocked_last_source_", "ar_blocked_pending_", "ar_blocked_last_",
+            "ar_blocked_conv_", "ar_last_source_", "ar_loop_pending_", "ar_loop_source_",
+            "ar_loop_last_", "ar_pending_", "ar_last_", "ar_conv_")
+        return AutoReplyConfig.matchingAliases(initial, p.sp.all.keys, prefixes, canonical, ::identity)
     }
 
     /** No preference mutation until the Repo proves an outbox insertion succeeded. */
     internal fun decide(p: Prefs, convo: ConversationEntity, msg: MessageEntity,
                         blocked: Boolean = false): Decision? {
         val sender = senderForReply(p, convo, msg, blocked) ?: return null
-        val shared = PhoneUtils.normalize(sender)
+        val shared = identity(sender)
         val k = shared
-        val senderKeys = aliases(sender, convo)
+        val senderKeys = aliases(p, sender, convo)
         val token = AutoReplyDispatchGate.token(msg.id, msg.convoId, msg.date, msg.subId,
             msg.telephonyId, msg.providerFingerprint, msg.inboundPduDigest)
         val now = System.currentTimeMillis()
@@ -96,14 +119,16 @@ object AutoReply {
             p.sp.getString(channelKey("last_source", alias, channel), null))
         val current = senderKeys.map { ledger(it, blocked) }
         val other = senderKeys.map { ledger(it, !blocked) }
-        val sharedLedger = AutoReplyLedger.Entry(false, p.sp.getLong("ar_loop_last_$shared", 0),
-            AutoReplyDispatchGate.decode(p.sp.getString("ar_loop_pending_$shared", null)),
-            p.sp.getString("ar_loop_source_$shared", null))
+        val sharedLedger = senderKeys.map { alias ->
+            AutoReplyLedger.Entry(false, p.sp.getLong("ar_loop_last_$alias", 0),
+                AutoReplyDispatchGate.decode(p.sp.getString("ar_loop_pending_$alias", null)),
+                p.sp.getString("ar_loop_source_$alias", null))
+        }
         if (!AutoReplyLedger.permits(current, other + sharedLedger, token, now, once, interval)) return null
 
         var nextRotation: Int? = null
         val message = if (blocked) p.arBlockedMessage.trim() else {
-            val override = senderKeys.firstNotNullOfOrNull { alias ->
+            val override = overrideKeys(p, sender).firstNotNullOfOrNull { alias ->
                 p.arOverrideMsg(alias).takeIf(String::isNotBlank)
             }.orEmpty()
             val active = schedulesActiveNow(p)

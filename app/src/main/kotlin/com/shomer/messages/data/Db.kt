@@ -637,6 +637,15 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE convoId=:convoId AND deletedAt IS NULL AND blockedByKeyword=0 ORDER BY date DESC,id DESC LIMIT 1")
     suspend fun newestRaw(convoId: Long): MessageEntity?
 
+    /** A future scheduled row is not an actual reply to an incoming SMS.
+     * Also exclude canceled, interrupted, and local-note outgoing rows,
+     * in line with the exact outbound-after veto. All live incoming rows
+     * remain relevant, including hidden-by-whitelist content. */
+    @Query("""SELECT * FROM messages WHERE convoId=:convoId AND deletedAt IS NULL AND blockedByKeyword=0
+        AND (isMine=0 OR (scheduledAt IS NULL AND status NOT IN (5,6,10,12,13,14)))
+        ORDER BY date DESC,id DESC LIMIT 1""")
+    suspend fun newestForAutoReply(convoId: Long): MessageEntity?
+
     /** The newest search-visible preview of each matched title, fetched in one batched query. */
     @Query("""
         SELECT m.id AS id, m.convoId AS convoId, CASE WHEN c.walled = 1 THEN m.filterCode ELSE m.body END AS body, m.date AS date, m.isMine AS isMine

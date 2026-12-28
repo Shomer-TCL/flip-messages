@@ -899,6 +899,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
                 repo.db.conversations().setArchived(c.id, !c.archived); ChangeBus.ping()
             }
         }
+        if (!isNotes && !c.hidden) items += ConvoMenus.hideEntry(this, repo, c)
         if (!isNotes) items += getString(R.string.block_and_menu) to { blockAndMenu(c) }
         if (c.isGroup) {
             items += getString(R.string.participants_title, c.addressList().size) to {

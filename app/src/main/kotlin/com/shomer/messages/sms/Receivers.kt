@@ -35,8 +35,22 @@ class SmsDeliverReceiver : BroadcastReceiver() {
         val date = System.currentTimeMillis()
         // the service centre's time stamp in the SMS itself
         val sentAt = try { messages[0].timestampMillis } catch (_: Exception) { 0L }
-        val subId = intent.getIntExtra(android.telephony.SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX,
-            intent.getIntExtra("subscription", -1))
+        // Missing extras and Android's -1 unavailable sentinel supply no
+        // positive line evidence; malformed/conflicting IDs still fail closed.
+        // Slot/phone indexes and current default are not receipt identity.
+        @Suppress("DEPRECATION")
+        val rawLines = runCatching {
+            val extras = intent.extras
+            listOf(android.telephony.SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX, "subscription")
+                .distinct().filter { extras?.containsKey(it) == true }.map { extras?.get(it) }
+        }.getOrElse { listOf(null) }
+        val receivingLine = com.shomer.messages.data.IncomingSmsLinePolicy.resolve(rawLines,
+            Sender.watchableSubscriptions(context), android.os.Build.VERSION.SDK_INT < 24)
+        val subId = receivingLine.storedLine
+        if (receivingLine.line == null) {
+            com.shomer.messages.util.DiagLog.log(context, "sms-ingest",
+                "auto-reply receiving line rejected: ${receivingLine.reason}")
+        }
         @Suppress("DEPRECATION")
         val pdus = intent.extras?.get("pdus") as? Array<*>
         val pduDigest = com.shomer.messages.data.ProviderMessageIdentity.incomingSmsDigest(

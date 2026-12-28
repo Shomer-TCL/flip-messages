@@ -675,7 +675,19 @@ class Repo private constructor(private val context: Context) {
 
         // 2) our DB. Projection and archive state become visible together.
         val destination = getOrCreateConversation(listOf(address))
-        val providerFingerprint = telephonyId?.let { ProviderMessageIdentity.read(context, false, it)?.fingerprint }
+        val providerSnapshot = telephonyId?.let { ProviderMessageIdentity.read(context, false, it) }
+        val providerFingerprint = providerSnapshot?.fingerprint
+        // We inserted this row ourselves. A provider may fill its own default
+        // when sub_id was omitted; it is not authority to choose a line on
+        // multi-SIM. Exact readback can only contradict an existing pin.
+        val verifiedReadback = providerSnapshot?.takeIf {
+            it.isIncoming && it.cells["date"]?.toLongOrNull() == date &&
+                it.cells["address"] == address && it.cells["body"] == body
+        }
+        val providerConflict = IncomingSmsLinePolicy.readbackConflicts(subId, verifiedReadback?.line)
+        val effectiveLine = if (providerConflict) IncomingSmsLinePolicy.UNVERIFIED else subId
+        if (providerConflict) com.shomer.messages.util.DiagLog.log(context, "sms-ingest",
+            "auto-reply receiving line rejected: CONFLICTING_PROVIDER")
         val accepted = chatFilterMutex.withLock {
             db.withTransaction {
                 val current = policy()
@@ -685,7 +697,7 @@ class Repo private constructor(private val context: Context) {
                 val msg = MessageEntity(
                     convoId = convo.id, address = address, body = body, date = date,
                     isMine = false, status = MsgStatus.RECEIVED, read = false,
-                    subId = subId, blockedByKeyword = blocked,
+                    subId = effectiveLine, blockedByKeyword = blocked,
                     filterPass = code.isNotBlank(), filterCode = code,
                     telephonyId = telephonyId, telephonyIsMms = false,
                     providerFingerprint = providerFingerprint, inboundPduDigest = pduDigest
@@ -756,7 +768,7 @@ class Repo private constructor(private val context: Context) {
                     if (!sameAutoReplySource(msg, live) || live.convoId != current.id || live.deletedAt != null ||
                         live.isMine || live.blockedByKeyword || current.hidden || NotesChat.isNotes(current) ||
                         current.isGroup != convo.isGroup || !current.matchesForwardTarget(convo) ||
-                        db.messages().newestRaw(current.id)?.id != live.id || replyIsBlocked(current) != blocked ||
+                        db.messages().newestForAutoReply(current.id)?.id != live.id || replyIsBlocked(current) != blocked ||
                         !Sender.canUseSubscription(context, live.subId)) return@withLock
                     val sender = AutoReply.senderForReply(prefs, current, live, blocked) ?: return@withLock
                     if (sender != requestedSender || autoReplyConfiguration(prefs, sender) != configuration ||
@@ -790,7 +802,7 @@ class Repo private constructor(private val context: Context) {
                                 !target.isGroup && !target.hidden && !NotesChat.isNotes(target) && target.matchesForwardTarget(destination) &&
                                 target.addressList().singleOrNull()?.let(AutoReply::key) == AutoReply.key(sender) &&
                                 AutoReply.senderForReply(prefs, source, latest, blocked) == sender &&
-                                db.messages().newestRaw(source.id)?.id == latest.id &&
+                                db.messages().newestForAutoReply(source.id)?.id == latest.id &&
                                 !db.messages().hasOutboundAfter(source.id, target.id, latest.id, latest.date) &&
                                 chooseOutgoingLine(latest.subId, explain = false) == latest.subId &&
                                 !isNumberBlocked(sender) && !matchesKeyword(latest.body, sender) &&
@@ -825,7 +837,7 @@ class Repo private constructor(private val context: Context) {
             AutoReply.senderForReply(prefs, source, live, permit.blocked) != permit.sender ||
             isNumberBlocked(permit.sender) || matchesKeyword(live.body, permit.sender) ||
             db.messages().hasOutboundAfterExcept(source.id, target.id, live.id, live.date, m.id)) return false
-        val newest = db.messages().newestRaw(source.id)
+        val newest = db.messages().newestForAutoReply(source.id)
         if (newest?.id != live.id && newest?.id != m.id) return false
         return permit.blocked || outgoingAllowed(target, listOf(permit.sender), m.subId)
     }
