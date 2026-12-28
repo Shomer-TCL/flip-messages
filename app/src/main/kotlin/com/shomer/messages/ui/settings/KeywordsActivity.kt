@@ -95,6 +95,7 @@ class KeywordsActivity : LockedListActivity() {
     }
 
     private fun own(dialog: Dialog) {
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         activeDialog = dialog
     }
 

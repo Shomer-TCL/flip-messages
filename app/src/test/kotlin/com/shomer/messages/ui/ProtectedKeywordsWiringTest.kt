@@ -38,7 +38,8 @@ class ProtectedKeywordsWiringTest {
         assertTrue(stop.contains("loadJob?.cancel()"))
         assertTrue(stop.contains("adapter.submit(emptyList())"))
         assertTrue(stop.contains("binding.root.visibility = View.INVISIBLE"))
-        assertTrue(activity.contains("FLAG_SECURE"))
+        assertTrue(activity.contains("window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)"))
+        assertTrue(activity.contains("dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)"))
     }
 
     @Test fun keypadFocusKeepsExactRuleOrNearestRemainingPosition() {
