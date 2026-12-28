@@ -61,12 +61,23 @@ for setting in window_animation_scale transition_animation_scale animator_durati
   adb shell settings put global "$setting" 0
 done
 
+shard="${SHOMER_SMOKE_SHARD:-}"
+# Only the groups that use the ROM keyboard need to install it.
+if [[ -z "$shard" || "$shard" == keys || "$shard" == quick-keys || "$shard" == quick-last ]]; then
 # The ROM's own keyboard, to see what OK does with it. Its voice part is ARM code only, which this
 # x86 image refuses to install; typing needs none of it, so here it goes without, signed with a throwaway key.
 kbd="$RUNNER_TEMP/kbd"; mkdir -p "$kbd"
-curl -fsSL --retry 3 -o "$kbd/released.apk" \
-  https://github.com/Shomer-TCL/releases/releases/download/com.shomer.keyboard-0.1.2/shomer-keyboard-0.1.2.apk
-echo "0b96b0fca420648ade17e0683ab42fd0ebbf16aa6f58d1f7c863178b2cc30c4b  $kbd/released.apk" | sha256sum -c
+keyboard_cache="$HOME/.cache/shomer-keyboard/shomer-keyboard-0.1.2.apk"
+mkdir -p "$(dirname "$keyboard_cache")"
+keyboard_sha='0b96b0fca420648ade17e0683ab42fd0ebbf16aa6f58d1f7c863178b2cc30c4b'
+if ! echo "$keyboard_sha  $keyboard_cache" | sha256sum -c >/dev/null 2>&1; then
+  curl -fsSL --retry 3 -o "$kbd/download.apk" \
+    https://github.com/Shomer-TCL/releases/releases/download/com.shomer.keyboard-0.1.2/shomer-keyboard-0.1.2.apk
+  echo "$keyboard_sha  $kbd/download.apk" | sha256sum -c
+  cp "$kbd/download.apk" "$keyboard_cache"
+fi
+cp "$keyboard_cache" "$kbd/released.apk"
+echo "$keyboard_sha  $kbd/released.apk" | sha256sum -c
 tools=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)
 cp "$kbd/released.apk" "$kbd/stripped.apk"
 zip -q -d "$kbd/stripped.apk" 'lib/*' 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/MANIFEST.MF' || [[ $? == 12 ]]
@@ -74,6 +85,8 @@ zip -q -d "$kbd/stripped.apk" 'lib/*' 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF
 keytool -genkeypair -keystore "$kbd/throwaway.jks" -storepass throwaway -alias test -dname CN=test -keyalg RSA -validity 2 2>/dev/null
 "$tools/apksigner" sign --ks "$kbd/throwaway.jks" --ks-pass pass:throwaway "$kbd/keyboard.apk"
 export SHOMER_KEYBOARD_APK="$kbd/keyboard.apk" SHOMER_KEYBOARD_RELEASED="$kbd/released.apk"
+python3 -c 'import os; assert os.path.getsize(os.environ["SHOMER_KEYBOARD_APK"]) > 1000000'
+fi
 
 shopt -s nullglob
 apks=(app/build/outputs/apk/debug/*.apk)
@@ -81,6 +94,7 @@ apks=(app/build/outputs/apk/debug/*.apk)
 adb shell svc data disable
 adb shell svc wifi disable
 adb install "${apks[0]}"
+if [[ -z "$shard" || "$shard" == native || "$shard" == quick-* ]]; then
 adb install app/build/outputs/apk/androidTest/debug/*.apk
 adb shell am instrument -w -e class com.shomer.messages.util.VerificationCodesTest \
   com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/codes.txt"
@@ -95,5 +109,8 @@ adb shell am instrument -w -e class com.shomer.messages.util.AutoReplyScheduleSt
 grep -q '^OK (3 tests)' "$RUNNER_TEMP/schedule-store.txt"
 echo "PASS: Android preserves legacy schedules and serializes recurrence safely"
 adb uninstall com.shomer.messages.debug.test
-python3 -c 'import os; assert os.path.getsize(os.environ["SHOMER_KEYBOARD_APK"]) > 1000000'
-python3 tools/ci/android_smoke.py
+fi
+if [[ "$shard" != native ]]; then
+  python3 tools/ci/android_smoke.py
+fi
+echo "PASS: Android 11 shard ${shard:-serial}"

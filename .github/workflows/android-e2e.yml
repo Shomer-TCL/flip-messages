@@ -21,24 +21,93 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
-  android-11:
+  build:
+    name: Build shared APKs and all unit tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Restore Gradle and pinned Maven dependency caches
+        continue-on-error: true
+        id: shomer_dependencies
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-android-e2e-android-11-${{ hashFiles('**/*.gradle.kts', '**/*.gradle', '**/gradle.properties', '**/*.versions.toml', '**/gradle.lockfile', 'gradle/**', '.github/upstream-commit', 'patches/**') }}
+          restore-keys: |
+            shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-android-e2e-android-11-
+            shomer-deps-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-android-e2e-android-11-
+      - name: Build and run the debug unit tests
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          sdkmanager 'platforms;android-34' 'platform-tools'
+          ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Package exact shared APKs
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          debug=(app/build/outputs/apk/debug/*.apk)
+          test_apk=(app/build/outputs/apk/androidTest/debug/*.apk)
+          (( ${#debug[@]} == 1 && ${#test_apk[@]} == 1 ))
+          mkdir -p "$RUNNER_TEMP/shared-apks"
+          sha256sum "${debug[0]}" "${test_apk[0]}" > "$RUNNER_TEMP/shared-apks/apks.sha256"
+          printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/shared-apks/commit.txt"
+          tar -cf "$RUNNER_TEMP/shared-apks/apks.tar" "${debug[0]}" "${test_apk[0]}"
+      - name: Share the exact debug and instrumentation APKs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: shared-apks
+          path: ${{ runner.temp }}/shared-apks
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save verified dependency cache
+        continue-on-error: true
+        if: github.event_name != 'pull_request' && steps.shomer_dependencies.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: ${{ steps.shomer_dependencies.outputs.cache-primary-key }}
+
+  android-11:
+    name: Android 11 / ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    needs: build
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix:
+        shard: ${{ fromJSON(inputs.only_the_keys && '["quick-keys"]' || inputs.only_the_last_parts && '["quick-last"]' || '["native","launch","reopen","menu","keys","password-initial","password-changes","password-lockout","keywords","schedules","whitelist-projection","whitelist-restoration","blacklist","backup"]') }}
     env:
       ANDROID_SERIAL: emulator-5554
-      ONLY_THE_LAST_PARTS: ${{ inputs.only_the_last_parts || false }}
-      ONLY_THE_KEYS: ${{ inputs.only_the_keys || false }}
+      SHOMER_SMOKE_SHARD: ${{ matrix.shard }}
+      ONLY_THE_LAST_PARTS: ${{ matrix.shard == 'quick-last' }}
+      ONLY_THE_KEYS: ${{ matrix.shard == 'quick-keys' }}
     steps:
       - name: Put Android SDK command-line tools on PATH
-        # ubuntu-24.04 runner images no longer put sdkmanager/avdmanager on PATH.
         run: |
           for d in "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator"; do
             printf '%s\n' "$d" >> "$GITHUB_PATH"
           done
           test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          # Current runner images write AVDs where the emulator does not look; pin one place for both.
           mkdir -p "$HOME/.android/avd"
           printf 'ANDROID_AVD_HOME=%s\n' "$HOME/.android/avd" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -48,36 +117,64 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Restore Gradle and pinned Maven dependency caches
-        id: shomer_dependencies
+      - name: Download and verify shared APKs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/shared-apks"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name shared-apks --dir "$RUNNER_TEMP/shared-apks"
+          test "$(cat "$RUNNER_TEMP/shared-apks/commit.txt")" = "$GITHUB_SHA"
+          tar -xf "$RUNNER_TEMP/shared-apks/apks.tar"
+          sha256sum -c "$RUNNER_TEMP/shared-apks/apks.sha256"
+      - name: Restore Android 11 system image
+        continue-on-error: true
+        id: image_cache
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
-          path: |
-            ~/.gradle/caches/modules-2/files-2.1
-            ~/.gradle/caches/modules-2/metadata-*
-            ~/.m2/repository/org/robolectric/android-all-instrumented
-          key: shomer-deps-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-android-e2e-android-11-${{ hashFiles('**/*.gradle.kts', '**/*.gradle', '**/gradle.properties', '**/*.versions.toml', '**/gradle.lockfile', 'gradle/**', '.github/upstream-commit', 'patches/**', '.github/workflows/android-e2e.yml') }}
-          restore-keys: |
-            shomer-deps-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-android-e2e-android-11-
-      - name: Build and run the debug unit tests
-        run: |
-          sdkmanager 'platforms;android-34' 'platform-tools'
-          ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
-      - name: Save dependency cache from trusted successful build
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.shomer_dependencies.outputs.cache-hit != 'true'
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+          path: /usr/local/lib/android/sdk/system-images/android-30/default/x86_64
+          key: shomer-android11-aosp-x86_64-v1-${{ runner.os }}-${{ runner.arch }}
+      - name: Restore pinned test keyboard
+        continue-on-error: true
+        id: keyboard_cache
+        if: matrix.shard == 'keys' || matrix.shard == 'quick-keys' || matrix.shard == 'quick-last'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
-          path: |
-            ~/.gradle/caches/modules-2/files-2.1
-            ~/.gradle/caches/modules-2/metadata-*
-            ~/.m2/repository/org/robolectric/android-all-instrumented
-          key: ${{ steps.shomer_dependencies.outputs.cache-primary-key }}
+          path: ~/.cache/shomer-keyboard/shomer-keyboard-0.1.2.apk
+          key: shomer-test-keyboard-0.1.2-0b96b0fca420648ade17e0683ab42fd0ebbf16aa6f58d1f7c863178b2cc30c4b
       - name: Install and exercise the APK on Android 11
         run: bash tools/ci/android-e2e.sh
+      - name: Save system image cache from native shard
+        continue-on-error: true
+        if: github.event_name != 'pull_request' && matrix.shard == 'native' && steps.image_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: /usr/local/lib/android/sdk/system-images/android-30/default/x86_64
+          key: ${{ steps.image_cache.outputs.cache-primary-key }}
+      - name: Save verified pinned keyboard cache
+        continue-on-error: true
+        if: github.event_name != 'pull_request' && matrix.shard == 'keys' && steps.keyboard_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/shomer-keyboard/shomer-keyboard-0.1.2.apk
+          key: ${{ steps.keyboard_cache.outputs.cache-primary-key }}
       - name: Keep the screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: screenshots
+          name: screenshots-${{ matrix.shard }}
           path: ${{ runner.temp }}/shots
           if-no-files-found: ignore
+
+  full-qa:
+    name: All mandatory Android 11 shards passed
+    runs-on: ubuntu-24.04
+    needs: [build, android-11]
+    if: ${{ always() && !inputs.only_the_keys && !inputs.only_the_last_parts }}
+    steps:
+      - name: Require build and every shard
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          SHARDS_RESULT: ${{ needs.android-11.result }}
+        run: |
+          test "$BUILD_RESULT" = success && test "$SHARDS_RESULT" = success

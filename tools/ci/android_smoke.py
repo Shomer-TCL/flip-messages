@@ -28,11 +28,13 @@ def key(name):
     shell("input", "keyevent", "KEYCODE_" + name)
 
 
+def ui_tree():
+    return ET.fromstring(adb("exec-out", f"rm -f {DUMP_PATH} && uiautomator dump {DUMP_PATH} >/dev/null && cat {DUMP_PATH}"))
+
+
 def snapshot():
-    shell("rm", "-f", DUMP_PATH)
-    shell("uiautomator", "dump", DUMP_PATH)
     return [
-        node.attrib for node in ET.fromstring(adb("exec-out", "cat", DUMP_PATH)).iter("node")
+        node.attrib for node in ui_tree().iter("node")
         if node.get("package") == PACKAGE
     ]
 
@@ -146,26 +148,150 @@ def main():
         return keys_round()
     if os.environ.get("ONLY_THE_LAST_PARTS") == "true":
         return last_parts()
+    shard = os.environ.get("SHOMER_SMOKE_SHARD", "")
+    if shard:
+        return run_shard(shard)
     assert_installed()
     hide_soft_keyboard()
-    # User-visible external composer only. No role swap, Send key, provider
-    # write helper, account, or carrier interaction is required to render a draft.
-    start("-a", "android.intent.action.SENDTO", "-d", "smsto:" + NUMBER + "?body=" + DRAFT, "-p", PACKAGE)
-    wait_until("synthetic recipient and body in the draft composer", has_draft)
-    print("PASS: installed Messages and opened a synthetic recipient and text in the draft composer without sending")
+    draft_entry()
     messages_key()
     green_key_stays_in_messages()
     back_after_notifications()
     list_opens_every_time()
-    subprocess.check_output(("adb", "root"), timeout=30)  # the settings screens are private to the app
-    subprocess.check_output(("adb", "wait-for-device"), timeout=60)
-    time.sleep(3)
+    root_emulator()
     the_keys()
     whitelist_password()
     protected_keywords()
     scheduled_reply_editor()
     whitelist_and_blacklist()
     each_on_its_own(the_chats_own_menu, a_settings_file, clearing_the_data)
+
+
+def root_emulator():
+    subprocess.check_output(("adb", "root"), timeout=30)
+    subprocess.check_output(("adb", "wait-for-device"), timeout=60)
+    time.sleep(3)
+
+
+def draft_entry():
+    # User-visible external composer only. No role swap, Send key, provider
+    # write helper, account, or carrier interaction is required to render a draft.
+    start("-a", "android.intent.action.SENDTO", "-d", "smsto:" + NUMBER + "?body=" + DRAFT, "-p", PACKAGE)
+    wait_until("synthetic recipient and body in the draft composer", has_draft)
+    print("PASS: installed Messages and opened a synthetic recipient and text in the draft composer without sending")
+
+
+def init_password():
+    open_filter_screen()
+    asked("New password")
+    type_password(PASSWORD)
+    asked("Type it again")
+    type_password(PASSWORD)
+    filter_menu_visible()
+
+
+def fresh_rooted_sms():
+    become_the_sms_app()
+    root_emulator()
+
+
+def keys_fixture(*parts):
+    fresh_rooted_sms()
+    # A real incoming SMS supplies the chat and clipboard source.
+    key("HOME")
+    receive("2025550111", "Listed one says 0", heard=True)
+    the_keys(*parts)
+
+
+def basic_whitelist():
+    filter_screen()
+    dpad_to("Which chats to show")
+    dpad_to("Only the whitelist")
+    dpad_to("Start empty")
+    filter_screen("ChatFilterListActivity")
+    add_number("2025550111")
+    add_number("2025550144")
+
+
+def blacklist_fixture():
+    fresh_rooted_sms()
+    init_password()
+    basic_whitelist()
+    # Recreate actual hidden history and authorization transition before the
+    # existing blacklist checks. Do not seed via the database.
+    filter_screen()
+    dpad_to("Allow verification codes")
+    key("HOME")
+    receive("2025550122", "Unlisted one says hello", heard=False)
+    receive("72645", "Your verification code is 775533", heard=False)
+    filter_screen()
+    dpad_to("Which chats to show")
+    dpad_to("All chats (off)")
+    shown = list_texts()
+    assert "Unlisted one" in shown and "775533" in shown, shown
+    blacklist_and_write()
+
+
+def backup_fixture():
+    fresh_rooted_sms()
+    init_password()
+    key("HOME")
+    for turn in range(3):
+        receive("2025550111", f"Listed one says {turn}", heard=True)
+        receive("2025550122", f"Unlisted one says {turn}", heard=True)
+    save_settings_file()  # Original file records OFF; then protect the live whitelist.
+    basic_whitelist()
+    each_on_its_own(the_chats_own_menu, a_settings_file, clearing_the_data)
+
+
+def run_shard(shard):
+    assert_installed()
+    hide_soft_keyboard()
+    started = time.monotonic()
+    if shard == "launch":
+        draft_entry()
+        messages_key()
+        green_key_stays_in_messages()
+        back_after_notifications()
+    elif shard == "reopen":
+        become_the_sms_app()
+        key("HOME")
+        for turn, number in enumerate(("2025550111", "2025550122", "2025550111", "2025550133", "2025550111")):
+            receive(number, f"SyntheticReopen{turn}", heard=True)
+        list_opens_every_time()
+    elif shard == "menu":
+        keys_fixture(chat_list_soft_keys, the_menu_in_a_chat)
+    elif shard == "keys":
+        keys_fixture(short_and_long_ok, pasting_from_the_menu, a_new_message, ok_with_the_shomer_keyboard)
+    elif shard in ("password-initial", "password-changes", "password-lockout", "keywords", "schedules"):
+        fresh_rooted_sms()
+        if shard == "password-initial":
+            password_initial()
+        else:
+            init_password()
+            if shard == "password-changes":
+                password_changes()
+            elif shard == "password-lockout":
+                password_lockout()
+            elif shard == "keywords":
+                protected_keywords()
+            else:
+                scheduled_reply_editor()
+    elif shard in ("whitelist-projection", "whitelist-restoration"):
+        fresh_rooted_sms()
+        init_password()
+        whitelist_arrivals()
+        if shard == "whitelist-projection":
+            whitelist_projection()
+        else:
+            whitelist_restore_visibility()
+    elif shard == "blacklist":
+        blacklist_fixture()
+    elif shard == "backup":
+        backup_fixture()
+    else:
+        raise AssertionError("Unknown mandatory shard: " + shard)
+    print(f"PASS: complete shard {shard} in {time.monotonic() - started:.1f}s", flush=True)
 
 
 def resumed_activity():
@@ -228,13 +354,13 @@ def keys_round():
     the_keys()
 
 
-def the_keys():
+def the_keys(*parts):
     """The soft keys, "Clear text", and OK in the text box: without a keyboard, then with the ROM's own."""
     shell("pm", "grant", PACKAGE, "android.permission.RECORD_AUDIO")
     soft_key_bar("always")  # Messages takes this emulator for a touch phone, which has no soft keys
     try:
-        each_on_its_own(chat_list_soft_keys, the_menu_in_a_chat, short_and_long_ok, pasting_from_the_menu,
-                        a_new_message, ok_with_the_shomer_keyboard)
+        each_on_its_own(*(parts or (chat_list_soft_keys, the_menu_in_a_chat, short_and_long_ok,
+                                   pasting_from_the_menu, a_new_message, ok_with_the_shomer_keyboard)))
     finally:
         soft_key_bar(None)
         hide_soft_keyboard()
@@ -560,9 +686,7 @@ def ok_with_the_shomer_keyboard():
 
 def screen_nodes():
     """Every node on the screen, the notification shade included."""
-    shell("rm", "-f", DUMP_PATH)
-    shell("uiautomator", "dump", DUMP_PATH)
-    return [node.attrib for node in ET.fromstring(adb("exec-out", "cat", DUMP_PATH)).iter("node")]
+    return [node.attrib for node in ui_tree().iter("node")]
 
 
 def wait_for(what, condition, seconds=30):
@@ -653,11 +777,10 @@ def shot(name):
         subprocess.run(("adb", "exec-out", "screencap", "-p"), stdout=out, timeout=25, check=True)
 
 
-def highlighted():
+def highlighted(root=None):
     """All texts inside the row the D-pad is on."""
-    shell("rm", "-f", DUMP_PATH)
-    shell("uiautomator", "dump", DUMP_PATH)
-    root = ET.fromstring(adb("exec-out", "cat", DUMP_PATH))
+    if root is None:
+        root = ui_tree()
     for wanted in ("selected", "focused"):
         rows = [n for n in root.iter("node") if n.get(wanted) == "true" and n.get("package") == PACKAGE
                 and not n.get("class", "").endswith(("ListView", "RecyclerView"))]
@@ -669,13 +792,33 @@ def highlighted():
 def dpad_to(text, press=True, first="DPAD_DOWN", exact=False):
     """Only arrows and OK, as on the phone."""
     seen = []
+    previous = None
+    unchanged = 0
+    last_direction = None
+    reversed_at_boundary = False
     directions = [first] * 25 + [("DPAD_UP" if first == "DPAD_DOWN" else "DPAD_DOWN")] * 25
     while directions:
         direction = directions.pop(0)
         try:
-            now = highlighted()
+            root = ui_tree()
+            now = highlighted(root)
+            signature = tuple(tuple(sorted(n.attrib.items())) for n in root.iter("node")
+                              if n.get("package") == PACKAGE)
         except (ET.ParseError, subprocess.SubprocessError):
-            now = ""
+            now, signature = "", None
+        if signature and signature == previous and direction == last_direction:
+            unchanged += 1
+        else:
+            unchanged = 0
+        previous = signature
+        # Two consecutive arrows that did not change anything in the app tree
+        # establish an edge, so seek the other direction rather than sending
+        # 25 redundant arrows. The opposite direction retains its full budget.
+        if unchanged >= 2 and not reversed_at_boundary and now not in ("Cancel", "Not now"):
+            direction = "DPAD_UP" if direction == "DPAD_DOWN" else "DPAD_DOWN"
+            directions = [direction] * 25
+            reversed_at_boundary = True
+            unchanged = 0
         seen.append(now)
         if (now == text) if exact else (text in now):
             if press:
@@ -691,6 +834,7 @@ def dpad_to(text, press=True, first="DPAD_DOWN", exact=False):
             else:
                 direction = "DPAD_RIGHT"
         key(direction)
+        last_direction = direction
         time.sleep(0.3)
     shot("failed")
     raise AssertionError(f"the arrows never reached {text!r}; they reached {sorted(set(seen))}")
@@ -776,7 +920,14 @@ def change_password(old, new, *pictures):
 
 
 def whitelist_password():
-    """The password in front of the whitelist / blacklist settings, by arrows and OK."""
+    """All original password checks, in sequence in the serial walk."""
+    password_initial()
+    password_changes()
+    password_lockout()
+
+
+def password_initial():
+    """First setup, wrong/right password, process restart, and sleep."""
     open_filter_screen()
     asked("New password")
     shot("password-1-first")
@@ -832,6 +983,8 @@ def whitelist_password():
         assert word not in shown, "still open after the screen went off: " + shown
     print("PASS: the screen going off locks the settings", flush=True)
 
+
+def password_changes():
     filter_screen()
     dpad_to("Change password")
     note(ASKS)
@@ -873,7 +1026,20 @@ def whitelist_password():
     filter_menu_visible()
     change_with_digits()
     print("PASS: a password with letters works, and the field then starts with letters", flush=True)
+    assert_password_storage()
 
+
+def assert_password_storage():
+    kept = shell("cat", f"/data/data/{PACKAGE}/shared_prefs/chat_filter_lock.xml")
+    assert "hash" in kept and "salt" in kept and "2580" not in kept.replace("rounds", ""), kept
+    found = shell(f"grep -rl shomer7 /data/data/{PACKAGE} || true")
+    assert not found, "the password is written down in " + found
+    log = adb("logcat", "-d")
+    assert "shomer7" not in "".join(l for l in log.splitlines(True) if "input" not in l), "the password is in the log"
+    print("PASS: the app's files hold only a salted hash, and the log holds no password", flush=True)
+
+
+def password_lockout():
     open_filter_screen()
     asked()
     for turn in range(5):
@@ -893,13 +1059,7 @@ def whitelist_password():
     closed()
     filter_screen()
     print("PASS: five wrong tries bring a wait that outlives the app; afterwards the right one opens", flush=True)
-    kept = shell("cat", f"/data/data/{PACKAGE}/shared_prefs/chat_filter_lock.xml")
-    assert "hash" in kept and "salt" in kept and "2580" not in kept.replace("rounds", ""), kept
-    found = shell(f"grep -rl shomer7 /data/data/{PACKAGE} || true")
-    assert not found, "the password is written down in " + found
-    log = adb("logcat", "-d")
-    assert "shomer7" not in "".join(l for l in log.splitlines(True) if "input" not in l), "the password is in the log"
-    print("PASS: the app's files hold only a salted hash, and the log holds no password", flush=True)
+    assert_password_storage()
 
 
 def protected_keywords():
@@ -1181,6 +1341,13 @@ def search(term, picture, wants=None):
 
 
 def whitelist_and_blacklist():
+    whitelist_arrivals()
+    whitelist_projection()
+    whitelist_restore_visibility()
+    blacklist_and_write()
+
+
+def whitelist_arrivals():
     filter_screen()
     shot("filter-1-off")
     dpad_to("Which chats to show")
@@ -1216,6 +1383,9 @@ def whitelist_and_blacklist():
     shell("cmd", "statusbar", "collapse")
     print("PASS: the count card counts the listed chat and the code, not the filtered text", flush=True)
     receive("72645", "Big sale at our store today", heard=False)
+
+
+def whitelist_projection():
     shown = list_texts()
     shot("filter-9-main")
     assert "Listed one" in shown and "481920" in shown, shown
@@ -1259,6 +1429,8 @@ def whitelist_and_blacklist():
     key("BACK")
     print("PASS: the chat of the code's sender shows only the code and not its other text", flush=True)
 
+
+def whitelist_restore_visibility():
     filter_screen("ChatFilterListActivity")
     add_number("72645")
     add_number("2025550144")
@@ -1294,6 +1466,9 @@ def whitelist_and_blacklist():
         assert word in shown, f"{word!r} did not come back with the whitelist off: {shown}"
     save_settings_file()  # it says: whitelist off
     print("PASS: with the whitelist off every chat is back, with the texts that came in meanwhile", flush=True)
+
+
+def blacklist_and_write():
     filter_screen()
     dpad_to("Which chats to show")
     dpad_to("All but the blacklist")
