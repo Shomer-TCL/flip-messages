@@ -1,16 +1,175 @@
 name: Messages key
 
-# Manual only: one look at what the phone's Messages key opens from Phone and Contacts. Nothing is released.
+# Manual only: one look at what the phone's Messages key opens from Phone and
+# Contacts. Nothing is released. Three independent builds; one cohesive emulator.
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
-  pictures:
+  resolve:
+    name: Freeze exact companion revisions
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 5
+    outputs:
+      phone: ${{ steps.refs.outputs.phone }}
+      contacts: ${{ steps.refs.outputs.contacts }}
+    steps:
+      - name: Resolve each public main once
+        id: refs
+        run: |
+          set -euo pipefail
+          for item in phone:DumberKit-Phone contacts:DumberKit-Contacts; do
+            role="${item%%:*}"
+            repo="${item#*:}"
+            sha="$(git ls-remote "https://github.com/Shomer-TCL/$repo.git" refs/heads/main | cut -f1)"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            printf '%s=%s\n' "$role" "$sha" >> "$GITHUB_OUTPUT"
+            printf '%s %s\n' "$repo" "$sha"
+          done
+
+  build:
+    name: Build test input / ${{ matrix.role }}
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - role: messages
+            repository: Shomer-TCL/flip-messages
+            ref: ${{ github.sha }}
+            jdk: '17'
+            gradle: '8.7'
+            agp: '8.4.2'
+            sdk: '34'
+            task: ':app:assembleRelease'
+            output: 'app/build/outputs/apk/release/*.apk'
+          - role: phone
+            repository: Shomer-TCL/DumberKit-Phone
+            ref: ${{ needs.resolve.outputs.phone }}
+            jdk: '21'
+            gradle: '9.8.0'
+            agp: '9.4.1'
+            sdk: '36'
+            task: ':app:assembleFossRelease'
+            output: 'app/build/outputs/apk/foss/release/*.apk'
+          - role: contacts
+            repository: Shomer-TCL/DumberKit-Contacts
+            ref: ${{ needs.resolve.outputs.contacts }}
+            jdk: '17'
+            gradle: '9.7.1'
+            agp: '9.4.1'
+            sdk: '36'
+            task: ':app:assembleFossRelease'
+            output: 'app/build/outputs/apk/foss/release/*.apk'
+    steps:
+      - name: Put Android SDK command-line tools on PATH
+        run: |
+          for d in "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/platform-tools"; do
+            printf '%s\n' "$d" >> "$GITHUB_PATH"
+          done
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.jdk }}
+      - name: Verify exact companion revision and reviewed Gradle/AGP pins
+        env:
+          REF: ${{ matrix.ref }}
+          GRADLE_VERSION: ${{ matrix.gradle }}
+          AGP_VERSION: ${{ matrix.agp }}
+        run: |
+          set -euo pipefail
+          [[ "$REF" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$REF" ]]
+          grep -F "gradle-$GRADLE_VERSION-bin.zip" gradle/wrapper/gradle-wrapper.properties
+          python3 - <<'PY'
+          import os, pathlib, re
+          v = os.environ["AGP_VERSION"]
+          candidates = []
+          for name in ("gradle/libs.versions.toml", "build.gradle.kts", "build.gradle"):
+              p = pathlib.Path(name)
+              if p.is_file():
+                  candidates += re.findall(r'(?m)^\s*(?:gradlePlugins-agp|agp)\s*=\s*["\']([^"\']+)["\']', p.read_text())
+                  candidates += re.findall(r'id\(["\']com\.android\.application["\']\)\s+version\s+["\']([^"\']+)["\']', p.read_text())
+          if set(candidates) != {v}:
+              raise SystemExit(f"Companion AGP pin changed: expected {v}; found {candidates}. Review toolchain before running.")
+          PY
+      - name: Restore exact role-specific Gradle wrapper and Maven dependencies
+        continue-on-error: true
+        id: deps
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+          key: shomer-message-key-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.role }}-jdk${{ matrix.jdk }}-gradle${{ matrix.gradle }}-agp${{ matrix.agp }}-${{ hashFiles('**/*.gradle.kts', '**/*.gradle', '**/gradle.properties', '**/*.versions.toml', '**/gradle.lockfile', 'gradle/**') }}
+          restore-keys: |
+            shomer-message-key-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.role }}-jdk${{ matrix.jdk }}-gradle${{ matrix.gradle }}-agp${{ matrix.agp }}-
+      - name: Build one release-shaped test input, no production signing
+        env:
+          ROLE: ${{ matrix.role }}
+          REF: ${{ matrix.ref }}
+          SDK: ${{ matrix.sdk }}
+          TASK: ${{ matrix.task }}
+          OUTPUT: ${{ matrix.output }}
+          REPOSITORY: ${{ matrix.repository }}
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-$SDK" 'platform-tools' 'build-tools;35.0.0'
+          unset KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD GH_TOKEN GITHUB_TOKEN
+          bash ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g "$TASK"
+          shopt -s nullglob
+          apks=($OUTPUT)
+          (( ${#apks[@]} == 1 ))
+          unzip -tq "${apks[0]}" >/dev/null
+          out="$RUNNER_TEMP/message-key-input"
+          mkdir "$out"
+          cp "${apks[0]}" "$out/input.apk"
+          ROLE="$ROLE" REF="$REF" REPOSITORY="$REPOSITORY" OUT="$out" python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          p = pathlib.Path(os.environ["OUT"])
+          apk = (p / "input.apk").read_bytes()
+          proof = {"role": os.environ["ROLE"], "repo": os.environ["REPOSITORY"],
+                   "commit": os.environ["REF"], "run_id": int(os.environ["GITHUB_RUN_ID"]),
+                   "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                   "bytes": len(apk), "sha256": hashlib.sha256(apk).hexdigest()}
+          (p / "proof.json").write_text(json.dumps(proof, sort_keys=True) + "\n")
+          PY
+      - name: Save verified role dependency cache
+        continue-on-error: true
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      - name: Share exact test-only input
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: message-key-build-${{ matrix.role }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/message-key-input/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  pictures:
+    name: pictures
+    runs-on: ubuntu-24.04
+    needs: [resolve, build]
+    timeout-minutes: 60
     env:
       ANDROID_SERIAL: emulator-5554
     steps:
@@ -25,42 +184,73 @@ jobs:
         with:
           path: messages
           persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: Shomer-TCL/DumberKit-Phone
-          ref: main
-          path: phone
-          persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: Shomer-TCL/DumberKit-Contacts
-          ref: main
-          path: contacts
-          persist-credentials: false
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: '17'
-      - name: Build as for a release, signed with a throwaway key
+      - name: Verify precise same-run fixture inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PHONE_REF: ${{ needs.resolve.outputs.phone }}
+          CONTACTS_REF: ${{ needs.resolve.outputs.contacts }}
         run: |
-          sdkmanager 'platforms;android-34' 'platforms;android-36' 'platform-tools' 'build-tools;35.0.0'
-          keytool -genkeypair -keystore "$RUNNER_TEMP/throwaway.jks" -storepass android -keypass android -alias test \
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/message-key-builds"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern "message-key-build-*" --dir "$RUNNER_TEMP/message-key-builds"
+          python3 -B messages/.github/message-key/verify-apks.py "$RUNNER_TEMP/message-key-builds" "$RUNNER_TEMP/message-key-verified"
+      - name: Sign all three exact test copies with one disposable key
+        run: |
+          set -euo pipefail
+          sdkmanager 'platform-tools' 'build-tools;35.0.0'
+          tmp=$(mktemp -d "$RUNNER_TEMP/message-key-sign.XXXXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          keytool -genkeypair -keystore "$tmp/throwaway.jks" -storepass android -keypass android -alias test \
             -keyalg RSA -keysize 2048 -validity 2 -dname CN=test
-          build() { # directory task apks
-            (cd "$1" && bash ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g "$2")
-            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f 4 "$1"/$3 "$RUNNER_TEMP/$1-aligned.apk"
-            "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign --ks "$RUNNER_TEMP/throwaway.jks" --ks-pass pass:android \
-              --out "$RUNNER_TEMP/$1.apk" "$RUNNER_TEMP/$1-aligned.apk"
-          }
-          build messages :app:assembleRelease 'app/build/outputs/apk/release/*.apk'
-          build phone :app:assembleFossRelease 'app/build/outputs/apk/foss/release/*.apk'
-          build contacts :app:assembleFossRelease 'app/build/outputs/apk/foss/release/*.apk'
+          cert=''
+          for role in messages phone contacts; do
+            "$tools/zipalign" -f 4 "$RUNNER_TEMP/message-key-verified/$role.apk" "$tmp/$role-aligned.apk"
+            "$tools/apksigner" sign --ks "$tmp/throwaway.jks" --ks-pass pass:android \
+              --out "$RUNNER_TEMP/$role.apk" "$tmp/$role-aligned.apk"
+            got=$("$tools/apksigner" verify --print-certs "$RUNNER_TEMP/$role.apk" | sed -n 's/.*certificate SHA-256 digest: //p')
+            test -n "$got"
+            if [[ -z "$cert" ]]; then cert="$got"; else test "$got" = "$cert"; fi
+          done
+      - name: Restore Android 11 default image (no device state)
+        continue-on-error: true
+        id: image_cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: /usr/local/lib/android/sdk/system-images/android-30/default/x86_64
+          key: shomer-android11-aosp-x86_64-v1-${{ runner.os }}-${{ runner.arch }}
       - name: Press the key everywhere on Android 11
         run: bash messages/.github/message-key/run.sh "$RUNNER_TEMP/messages.apk" "$RUNNER_TEMP/phone.apk" "$RUNNER_TEMP/contacts.apk" "$RUNNER_TEMP/key"
-      - name: Keep the pictures
+      - name: Save Android 11 system image after successful cohesive check
+        if: steps.image_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: /usr/local/lib/android/sdk/system-images/android-30/default/x86_64
+          key: ${{ steps.image_cache.outputs.cache-primary-key }}
+      - name: Keep the pictures and exact input provenance
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: message-key
-          path: ${{ runner.temp }}/key
+          name: message-key-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/key
+            ${{ runner.temp }}/message-key-verified/proof.json
           if-no-files-found: ignore
+
+  full-qa:
+    name: All three builds and cross-app key check passed
+    runs-on: ubuntu-24.04
+    needs: [resolve, build, pictures]
+    if: always()
+    steps:
+      - name: Require frozen refs, all builds and actual key exercise
+        env:
+          RESOLVE: ${{ needs.resolve.result }}
+          BUILD: ${{ needs.build.result }}
+          PICTURES: ${{ needs.pictures.result }}
+        run: test "$RESOLVE" = success && test "$BUILD" = success && test "$PICTURES" = success

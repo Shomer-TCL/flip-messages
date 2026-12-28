@@ -39,24 +39,28 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Restore Gradle and pinned Maven dependency caches
+        continue-on-error: true
         id: shomer_dependencies
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
+            ~/.gradle/wrapper/dists
             ~/.gradle/caches/modules-2/files-2.1
             ~/.gradle/caches/modules-2/metadata-*
-          key: shomer-deps-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-release-unsigned-release-apk-${{ hashFiles('**/*.gradle.kts', '**/*.gradle', '**/gradle.properties', '**/*.versions.toml', '**/gradle.lockfile', 'gradle/**', '.github/upstream-commit', 'patches/**', '.github/workflows/release-unsigned.yml') }}
+          key: shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-release-unsigned-release-apk-${{ hashFiles('**/*.gradle.kts', '**/*.gradle', '**/gradle.properties', '**/*.versions.toml', '**/gradle.lockfile', 'gradle/**', '.github/upstream-commit', 'patches/**', '.github/workflows/release-unsigned.yml') }}
           restore-keys: |
-            shomer-deps-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-release-unsigned-release-apk-
+            shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-release-unsigned-release-apk-
       - name: Build the release APK
         run: |
           sdkmanager 'platforms;android-34' 'platform-tools'
           ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g :app:assembleRelease
       - name: Save dependency cache from trusted successful build
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.shomer_dependencies.outputs.cache-hit != 'true'
+        continue-on-error: true
+        if: github.event_name != 'pull_request' && steps.shomer_dependencies.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
+            ~/.gradle/wrapper/dists
             ~/.gradle/caches/modules-2/files-2.1
             ~/.gradle/caches/modules-2/metadata-*
           key: ${{ steps.shomer_dependencies.outputs.cache-primary-key }}
