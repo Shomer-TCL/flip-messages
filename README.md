@@ -22,7 +22,10 @@ picture messages, fully usable with the D-pad and softkeys. It is a modified ver
 The old remote device-management link was removed. The local password-protected
 Chat filter independently controls incoming visibility and outgoing SMS/MMS admission.
 Whitelist mode can optionally show only the extracted verification code from other
-chats; their original history stays stored. Blacklist mode blocks the listed chats,
+chats; their original history stays stored. Recognition supports qualified verification
+labels, bracketed and grouped tokens, longer SMS text, and multiple languages,
+including Hebrew and Yiddish. It does not authenticate senders; conflicting
+code candidates and unrelated message text remain hidden. Blacklist mode blocks the listed chats,
 including individual blacklisted group recipients. An explicitly whitelisted group
 is its own allowed chat. The separate blocked-chat auto-reply is off by default and
 is the only automatic exception; short codes require separate opt-in.

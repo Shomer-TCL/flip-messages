@@ -84,7 +84,7 @@ adb install "${apks[0]}"
 adb install app/build/outputs/apk/androidTest/debug/*.apk
 adb shell am instrument -w -e class com.shomer.messages.util.VerificationCodesTest \
   com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/codes.txt"
-grep -q '^OK (5 tests)' "$RUNNER_TEMP/codes.txt"
+grep -q '^OK (8 tests)' "$RUNNER_TEMP/codes.txt"
 echo "PASS: exact code projection and ambiguity on Android 11"
 adb shell am instrument -w -e class com.shomer.messages.data.OtpProjectionDbTest \
   com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/projection.txt"

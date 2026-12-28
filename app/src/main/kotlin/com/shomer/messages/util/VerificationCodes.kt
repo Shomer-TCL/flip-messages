@@ -21,7 +21,7 @@ object VerificationCodes {
     }
 
     private const val MAX_LENGTH = 4_096
-    private const val NEAR = 120
+    private const val NEAR = 160
 
     private val hiddenMarks = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2069\\uFEFF]")
     private val links = Regex("(?:https?://|www\\.)\\S+|\\b[a-z0-9-]+(?:\\.[a-z0-9-]+)+/\\S*", RegexOption.IGNORE_CASE)
@@ -40,8 +40,9 @@ object VerificationCodes {
     private const val START = "(?<![\\p{L}\\p{N}_@])(?<!\\p{Nd}[.,:/-])(?<![\\$€£₪¥])(?<![\\$€£₪¥] )"
     private const val END = "(?![\\p{L}\\p{N}_@])(?!\\.[A-Za-z]{2,24}\\b)(?![.,:/-]\\p{Nd})(?! ?(?:%|\\$|€|£|₪|(?:dollars?|usd|nis|percent|points?|miles?)\\b))"
     private val candidates = Regex(
-        "$START(?:\\p{Nd}{3}[ -]\\p{Nd}{3}(?![ -]?\\p{Nd})|\\p{Nd}{4}[ -]\\p{Nd}{4}(?![ -]?\\p{Nd})|" +
-            "\\p{Nd}(?: \\p{Nd}){3,7}(?! ?\\p{Nd})|\\p{Nd}{4,9}|(?=[A-Za-z0-9\\p{Nd}]{0,9}\\p{Nd})(?=[A-Za-z0-9\\p{Nd}]{0,9}[A-Za-z])[A-Za-z0-9\\p{Nd}]{4,10})$END",
+        "$START(?:\\p{Nd}{3}(?:[ -]\\p{Nd}{3}){1,2}(?![ -]?\\p{Nd})|" +
+            "\\p{Nd}{4}[ -]\\p{Nd}{4}(?![ -]?\\p{Nd})|\\p{Nd}{2}(?:[ -]\\p{Nd}{2}){2,3}(?![ -]?\\p{Nd})|" +
+            "\\p{Nd}(?:[ -]\\p{Nd}){3,9}(?![ -]?\\p{Nd})|\\p{Nd}{4,10}|(?=[A-Za-z0-9\\p{Nd}]{0,9}\\p{Nd})(?=[A-Za-z0-9\\p{Nd}]{0,9}[A-Za-z])[A-Za-z0-9\\p{Nd}]{4,10})$END",
         RegexOption.IGNORE_CASE
     )
 
@@ -63,10 +64,10 @@ object VerificationCodes {
             "(?:security|authentication|authorization|auth|activation|validation|log-?in|sign-?in|sign-?on|" +
             "access|confirmation|identification|2fa|two[- ]factor|two[- ]step|2-step|registration) (?:code|pin|passcode)|" +
             "one[- ]time[- ](?:\\w+ )?(?:code|pin|password|passcode|passkey)|otp|passcode|2fa code|" +
-            "temporary (?:code|pin|password|passcode)|" +
-            "[הבל]?קוד (?:ה?אימות|ה?אבטחה|ה?גישה|ה?כניסה|ה?זיהוי|ה?התחברות|ה?הפעלה|חד[- ]?פעמי|ה?סודי)|" +
+            "temporary (?:code|pin|password|passcode)|(?:password reset|identity verification|device verification|transaction verification|phone verification|email verification) (?:code|pin)|2fa|" +
+            "[הבל]?קוד (?:ה?אימות|ה?אבטחה|ה?גישה|ה?כניסה|ה?זיהוי|ה?התחברות|ה?הפעלה|חד[- ]?פעמי|ה?סודי|לאימות|לאישור|לזיהוי|להתחברות|לכניסה|לביצוע)(?: חד[- ]?פעמי)?|" +
             "[הבל]?סיסמ[הא](?: ה?זמנית)? ?ה?חד[- ]?פעמית|סיסמ[הא] זמנית|" +
-            "קאד (?:צו|פאר) (?:באשטעטיגן|וועריפיצירן)|וועריפיקאציע קאד|באשטעטיגונגס? קאד|" +
+            "קא\\p{M}*ד (?:צו|פאר) (?:באשטעטיגן|וועריפיצירן)|וועריפיקאציע קאד|באשטעטיגונגס? קאד|באשטעטיגונגס? קאָד|" +
             "c[oó]digo de (?:verificaci[oó]n|seguridad|acceso|confirmaci[oó]n|autenticaci[oó]n)|" +
             "clave (?:din[aá]mica|temporal|de acceso)|" +
             "code de (?:v[eé]rification|s[eé]curit[eé]|confirmation|connexion|validation)|" +
@@ -75,21 +76,53 @@ object VerificationCodes {
     )
 
     private const val LOOSE = W + "(?:code|pin|otp|passcode|password|passwort|c[oó]digo|clave|contrase[nñ]a|mot de passe|" +
-        "[הבל]?קוד|[הבל]?סיסמ[הא]|קאד|код|رمز(?: التحقق| الأمان| الدخول)?)" + E
-    private const val IS = "(?:is|are|:|=|-|–|es|est|ist|é|הוא|היא|הינו|איז|هو)"
+        "[הבל]?קוד|[הבל]?סיסמ[הא]|קא\\p{M}*ד|код|رمز(?: التحقق| الأمان| الدخول)?)" + E
+    private const val IS = "(?:is|are|:|：|=|-|–|—|es|est|ist|é|הוא|היא|הינו|איז|هو)"
+    // Opening/closing code delimiters are not part of the visible token.
+    private const val OPEN = "[\\s:：=–—\\-\\\"'«*#(\\[{]*"
+    private const val CLOSE = "[\\s\\\"'»*\\])}]*"
     private val looseThenCode = Regex(
-        "$LOOSE(?:[ \\t]+(?:שלך|דיין|הכניסה לבנק|de seguridad|de verificaci[oó]n|de v[eé]rification))?" +
-            "(?:[ \\t]*$IS)?[ \\t\"'«*#:：]*$", RegexOption.IGNORE_CASE
+        "$LOOSE(?:[ \\t]+(?:שלך|שלכם|דיין|הכניסה לבנק|de seguridad|de verificaci[oó]n|de v[eé]rification))?" +
+            "(?:[ \\t]*$IS)?$OPEN$", RegexOption.IGNORE_CASE
     )
     private val codeThenLoose = Regex(
-        "^[\"'»*]*[ \\t,]*(?:$IS[ \\t]*|(?:your|the|tu|su|votre|ihr|seu|dein|זה|דיין|אייער)[ \\t]+)" +
-            "(?:[\\p{L}\\p{M}0-9]{1,20}[ \\t-]+){0,5}$LOOSE", RegexOption.IGNORE_CASE
+        "^$CLOSE[, \\t]*(?:$IS[ \\t]*|as[ \\t]+|(?:your|the|tu|su|votre|ihr|seu|dein|זה|דיין|אייער)[ \\t]+)" +
+            "(?:[\\p{L}\\p{M}0-9]{1,20}[ \\t-]+){0,7}$LOOSE", RegexOption.IGNORE_CASE
+    )
+    // A finite, explicitly introduced purpose/service phrase, ending in a
+    // separator ("verification code for Example is:", not arbitrary prose).
+    // Do not cross a sentence boundary or accept an unlabelled nearby number.
+    private const val PURPOSE_WORD = "[\\p{L}\\p{M}][\\p{L}\\p{M}0-9'’_-]{0,23}"
+    private const val PURPOSE = "(?:for|to|of|pour|para|de|für|ל[\\p{L}\\p{M}]{1,23}|של|צו|פאר)"
+    private val qualifiedSuffix = Regex(
+        "[ \\t]+(?:(?:your|שלך|שלכם|דיין)[ \\t]+)?$PURPOSE(?:[ \\t]+$PURPOSE_WORD){0,8}[ \\t]*$IS$OPEN$",
+        RegexOption.IGNORE_CASE
+    )
+    private val looseQualified = Regex(
+        "$LOOSE(?:[ \\t]+(?:שלך|שלכם|דיין))?[ \\t]+$PURPOSE(?:[ \\t]+$PURPOSE_WORD){0,8}[ \\t]*$IS$OPEN$",
+        RegexOption.IGNORE_CASE
     )
     private val enterThis = Regex(
-        W + "(?:use|enter|type|input|הזן|הזינו|הקלד|הקלידו)(?: the)?(?: code| pin)?[ :\"']*$", RegexOption.IGNORE_CASE)
+        W + "(?:use|enter|type|input|הזן|הזינו|הקלד|הקלידו)(?: the)?(?: code| pin)?$OPEN$", RegexOption.IGNORE_CASE)
+    private const val VERIFY_ACTION = "(?:verif(?:y|ying|ication)|authenticat(?:e|ing|ion)|log(?:ging)?[ -]?in|sign(?:ing)?[ -]?(?:in|up|on)|" +
+        "reset(?:ting)?[ \\t]+(?:your|the)[ \\t]+password|confirm(?:ing)?[ \\t]+(?:your|the)[ \\t]+(?:identity|account|phone|email|transaction)|" +
+        "activat(?:e|ing|ion)|לאימות|להתחברות|לכניסה|לאישור)"
     private val toLogIn = Regex(
-        "^[\"']*[ \\t]*(?:to[ \\t]+)?(?:verify|log ?in|sign ?in|sign up|authenticate|confirm your|reset your|activate)\\b" +
-            "|^[\"']*[ \\t]*(?:לאימות|להתחברות|לכניסה)", RegexOption.IGNORE_CASE)
+        "^$CLOSE(?:to[ \\t]+)?$VERIFY_ACTION" + E, RegexOption.IGNORE_CASE)
+    private val purposeThenCode = Regex(
+        W + "(?:to[ \\t]+)?$VERIFY_ACTION(?:[ \\t]+$PURPOSE_WORD){0,10}[ \\t]*[,;:]?[ \\t]+" +
+            "(?:please[ \\t]+)?(?:use|enter|type|input|with)(?:[ \\t]+(?:the|this|following|code|pin|passcode)){0,4}$OPEN$",
+        RegexOption.IGNORE_CASE
+    )
+    private val codeForPurpose = Regex(
+        W + "(?:use|enter|type|input)[ \\t]+(?:the[ \\t]+)?(?:following[ \\t]+)?(?:code|pin|passcode)" +
+            "(?:[ \\t]+below)?[ \\t]+to[ \\t]+$VERIFY_ACTION(?:[ \\t]+$PURPOSE_WORD){0,8}[ \\t]*[:：=]$OPEN$",
+        RegexOption.IGNORE_CASE
+    )
+    private val explicitAfter = Regex(
+        "^$CLOSE[, \\t]*(?:(?:$IS|as)[ \\t]*|(?:your|the|tu|su|votre|ihr|seu|dein|זה|דיין)[ \\t]+)" +
+            "(?:$PURPOSE_WORD[ \\t]+){0,7}${clear.pattern}", RegexOption.IGNORE_CASE
+    )
 
     private val shopping = Regex(
         W + "(?:promo(?:tion(?:al)?)?|coupons?|discounts?|voucher|checkout|sale|deals?|referral|" +
@@ -117,9 +150,32 @@ object VerificationCodes {
     private fun normalized(message: String) =
         hiddenMarks.replace(message, "").replace('\u00a0', ' ').replace('\u202f', ' ')
     private val clearSuffix = Regex(
-        "[\\s:：=\\-–\"'«*#]*(?:(?:שלך|לבנק|שלכם|your)[ \\t]+)?(?:(?:$IS)[\\s:：\"'«*#]*)?$",
+        "$OPEN(?:(?:שלך|לבנק|שלכם|your|דיין)[ \\t]+)?(?:(?:$IS)$OPEN)?$",
         RegexOption.IGNORE_CASE
     )
+    // An attached non-authentication label still vetoes even a strong-looking
+    // "confirmation code" phrase. Remote words in the remainder do not.
+    private val nonAuthLabel = Regex(
+        W + "(?:promo(?:tional)?|coupon|discount|voucher|gift|referral|zip|postal|area|dress|building|gate|door|lockbox|garage|tracking|order|delivery|error|country|product|item|color|colour|fare|קופון|הנחה|משלוח)" +
+            "[ \\t-]*(?:(?:confirmation|verification|security|access|activation|one[- ]time)[ \\t-]+)?(?:code|pin|number|password|passcode)" + E,
+        RegexOption.IGNORE_CASE
+    )
+    private val nonAuthAfter = Regex(
+        "^$CLOSE(?:is|are|as|:|=)?[ \\t]*(?:(?:your|the|an?)[ \\t]+)?" +
+            "(?:order|invoice|reference|ref|ticket|tracking|account|card|room|gate|door|building|zip|postal|phone|product|item|error)" +
+            "(?:[ \\t]+(?:confirmation|verification|security|access))?[ \\t]+(?:code|pin|number|id)" + E,
+        RegexOption.IGNORE_CASE
+    )
+    private fun nonAuthBefore(text: String): Boolean = nonAuthLabel.findAll(text.takeLast(NEAR)).any {
+        val rest = text.takeLast(NEAR).substring(it.range.last + 1)
+        clearSuffix.matches(rest) || qualifiedSuffix.matches(rest)
+    }
+    private fun attachedNonCode(text: String, candidate: MatchResult): Boolean {
+        val before = beforeClause(text.substring(0, candidate.range.first).takeLast(NEAR))
+        val after = text.substring(candidate.range.last + 1).take(NEAR)
+        return nonAuthBefore(before) || notACodeBefore.containsMatchIn(before.takeLast(32)) ||
+            nonAuthAfter.containsMatchIn(after) || adjacentStreetOrUnits.containsMatchIn(after)
+    }
     private fun beforeClause(s: String) = s.split(clauseBreak).last()
     private fun afterClause(s: String) = s.split(clauseBreak).first()
     private fun unique(matches: List<Extraction>): Extraction? =
@@ -142,9 +198,14 @@ object VerificationCodes {
         googleStyle.findAll(linkMasked).forEach {
             val before = linkMasked.substring(0, it.range.first).takeLast(NEAR)
             val after = linkMasked.substring(it.range.last + 1).take(NEAR)
+            val directLabel = clear.findAll(before).any { p ->
+                val suffix = before.substring(p.range.last + 1)
+                clearSuffix.matches(suffix) || qualifiedSuffix.matches(suffix)
+            } || explicitAfter.containsMatchIn(after)
             if (linkMasked.trim() == it.value ||
-                (googleLabel.matches(before.trimStart()) && after.isBlank()) ||
-                clear.containsMatchIn(before + " " + after)
+                googleLabel.matches(before.trimStart()) ||
+                (directLabel && !nonAuthBefore(beforeClause(before)) &&
+                    !nonAuthAfter.containsMatchIn(after))
             ) structured += Extraction(it.value, Reason.GOOGLE_STYLE)
         }
         if (structured.isNotEmpty()) return structured
@@ -163,33 +224,43 @@ object VerificationCodes {
             val localBefore = beforeClause(before.takeLast(NEAR))
             val localAfter = afterClause(after.take(NEAR))
             val context = localBefore + " " + localAfter
-            if (otherCodes.containsMatchIn(localBefore.takeLast(50)) ||
-                otherCodes.containsMatchIn(localAfter.take(30)) ||
-                notACodeBefore.containsMatchIn(localBefore.takeLast(32)) ||
-                shopping.containsMatchIn(context) ||
-                adjacentStreetOrUnits.containsMatchIn(after)
+            // Strong, exact attachment has priority over unrelated words
+            // like "order" or "account" in the rest of a valid OTP message.
+            // A coupon/door/order label attached to the code still wins.
+            val explicitBefore = phrases.any { p ->
+                p.range.last < c.range.first && c.range.first - p.range.last <= NEAR &&
+                    text.substring(p.range.last + 1, c.range.first).let {
+                        clearSuffix.matches(it) || qualifiedSuffix.matches(it)
+                    }
+            }
+            val strong = explicitBefore || explicitAfter.containsMatchIn(after.take(NEAR)) ||
+                purposeThenCode.containsMatchIn(before.takeLast(NEAR)) ||
+                codeForPurpose.containsMatchIn(before.takeLast(NEAR)) ||
+                (enterThis.containsMatchIn(before.takeLast(70)) && toLogIn.containsMatchIn(after.take(NEAR)))
+            if (nonAuthBefore(localBefore) || nonAuthAfter.containsMatchIn(after.take(NEAR)) || shopping.containsMatchIn(context) ||
+                adjacentStreetOrUnits.containsMatchIn(after) ||
+                (!strong && (otherCodes.containsMatchIn(localBefore.takeLast(50)) ||
+                    otherCodes.containsMatchIn(localAfter.take(30)) ||
+                    notACodeBefore.containsMatchIn(localBefore.takeLast(32))))
             ) continue
 
-            val explicitBefore = phrases.any { p ->
-                p.range.last < c.range.first && c.range.first - p.range.last <= 36 &&
-                    clearSuffix.matches(text.substring(p.range.last + 1, c.range.first))
-            }
-            val directlyTied = explicitBefore ||
-                looseThenCode.containsMatchIn(before.takeLast(70)) ||
-                codeThenLoose.containsMatchIn(after.take(70)) ||
-                (enterThis.containsMatchIn(before.takeLast(30)) && toLogIn.containsMatchIn(after.take(60)))
+            val directlyTied = strong ||
+                looseThenCode.containsMatchIn(before.takeLast(NEAR)) ||
+                looseQualified.containsMatchIn(before.takeLast(NEAR)) ||
+                codeThenLoose.containsMatchIn(after.take(NEAR))
             if (directlyTied) {
-                if (couponWord.matches(value) && !explicitBefore &&
+                if (!strong && value.count(Char::isDigit) > 9) continue
+                if (couponWord.matches(value) && !strong &&
                     !clear.containsMatchIn(context)) continue
                 tied += Extraction(value, Reason.TIED_CONTEXT)
                 // A list of candidate tokens attached to the same label is
                 // ambiguous ("code is 123456 or 654321"), not one code plus prose.
                 found.getOrNull(index - 1)?.let { prior ->
-                    if (alternative.matches(text.substring(prior.range.last + 1, c.range.first)))
+                    if (alternative.matches(text.substring(prior.range.last + 1, c.range.first)) && !attachedNonCode(text, prior))
                         tied += Extraction(prior.value, Reason.TIED_CONTEXT)
                 }
                 found.getOrNull(index + 1)?.let { next ->
-                    if (alternative.matches(text.substring(c.range.last + 1, next.range.first)))
+                    if (alternative.matches(text.substring(c.range.last + 1, next.range.first)) && !attachedNonCode(text, next))
                         tied += Extraction(next.value, Reason.TIED_CONTEXT)
                 }
                 continue
@@ -229,7 +300,7 @@ object VerificationCodes {
         if (handlePrefix.containsMatchIn(linkMasked) ||
             webBoundPrefix.containsMatchIn(linkMasked.trimEnd().substringAfterLast('\n').trim())) return true
         val text = phones.replace(linkMasked, " ~ ")
-        return clear.containsMatchIn(text) && candidates.findAll(text).map { it.value }.distinct().take(2).count() == 2
+        return clear.containsMatchIn(text) || purposeThenCode.containsMatchIn(text) || codeForPurpose.containsMatchIn(text)
     }
 
     private fun looksLikeYear(value: String): Boolean =

@@ -1031,6 +1031,10 @@ def whitelist_and_blacklist():
     receive("2025550111", "Listed one says hello", heard=True)
     receive("2025550122", "Unlisted one says hello", heard=False)
     receive("2025550144", "A stranger wants to sell you something", heard=False)
+    extended_code_body = ("Your verification code for Example is (692480), in order to finish signing in. "
+                          "PRIVATE_FOOTER: never forward this text. Reference number 873621.")
+    receive("72645", extended_code_body, heard=True, projected="692480")
+    assert "PRIVATE_FOOTER" not in message_cards() and "873621" not in message_cards(), message_cards()[:1500]
     receive("72645", "Your verification code is 481920", heard=True, projected="481920")
     # Two chats unread, one of them the code's: one card with the count, and a filtered text does not add to it.
     adb("emu", "sms", "send", "2025550111", "Listed one again")
@@ -1054,6 +1058,10 @@ def whitelist_and_blacklist():
     search("0122", "filter-10c-search-number")
     search("stranger", "filter-10d-search-text")
     search("Big sale", "filter-10e-search-code-sender")
+    search("692480", "filter-10e-search-extended-code", wants="692480")
+    assert "PRIVATE_FOOTER" not in on_screen() and "873621" not in on_screen(), on_screen()
+    search("PRIVATE_FOOTER", "filter-10e-search-hidden-code-footer")
+    search("873621", "filter-10e-search-hidden-reference")
     search("481920", "filter-10e-search-code-only", wants="481920")
     assert "Your verification code is" not in on_screen(), on_screen()
     search("verification", "filter-10e-search-code-prose")
@@ -1079,7 +1087,7 @@ def whitelist_and_blacklist():
     wait_for("the chat with the code", lambda: ".ui.ThreadActivity" in resumed_activity() and "481920" in on_screen())
     shot("filter-10g-code-chat")
     assert_nothing_unlisted(on_screen())
-    assert "Your verification code is" not in on_screen(), on_screen()
+    assert "Your verification code is" not in on_screen() and "PRIVATE_FOOTER" not in on_screen(), on_screen()
     key("BACK")
     print("PASS: the chat of the code's sender shows only the code and not its other text", flush=True)
 

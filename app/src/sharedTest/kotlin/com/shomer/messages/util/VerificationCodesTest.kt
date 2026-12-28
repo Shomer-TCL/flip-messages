@@ -181,4 +181,127 @@ class VerificationCodesTest {
         assertFalse(VerificationCodes.shouldSuppressAutoReply("Order 482913 shipped; ref 765432."))
     }
 
+
+    @Test fun extendedVerificationMessageFormats() {
+        val cases = listOf(
+            "Your verification code for Example is 012345" to "012345",
+            "Your verification code is (012345). Private text" to "012345",
+            "Your verification code: [012345]. Private text" to "012345",
+            "Use the following code to verify your account: 012345" to "012345",
+            "To verify your phone number, use 012345." to "012345",
+            "To sign in to Example, enter 012345." to "012345",
+            "Use 012345 as your verification code." to "012345",
+            "Enter 012345 as your one-time password." to "012345",
+            "Your verification code is 012345, in order to finish signing in." to "012345",
+            "Your OTP is 012345 for order 876543." to "012345",
+            "Your OTP for signing in is 012345." to "012345",
+            "Verification code for your account: 012345." to "012345",
+            "Your code for Example is: 012345." to "012345",
+            "Your code to confirm your phone number is 012345." to "012345",
+            "Your code is 012345 - it expires in 5 minutes." to "012345",
+            "Verification code:\n(012345)\nThis is your login code." to "012345",
+            "Your verification code is: 01-23-45." to "01-23-45",
+            "One-time password: 01 23 45." to "01 23 45",
+            "Your verification code is 123-456-789." to "123-456-789",
+            "Your login code is 0000001234." to "0000001234",
+            "Your verification code is: #012345." to "012345",
+            "Verify your account with 012345." to "012345",
+            "To complete verification enter this code 012345." to "012345",
+            "Your security code is 012345; order number 987654." to "012345",
+            "Your password reset code is 012345." to "012345",
+            "Your authentication code is 012345 for the transaction." to "012345",
+            "Your 6-digit code is 012345. Use it to confirm." to "012345",
+            "Your verification code for signing in is 012345 and will expire shortly." to "012345",
+            "Your one time password for secure login is 012345." to "012345",
+            "Enter the code below to verify your email:\n012345" to "012345",
+            "Your verification number is 012345. You have 10 minutes." to "012345",
+            "Your 2FA is 012345." to "012345",
+            "Your security PIN for the transfer is 012345." to "012345",
+            "Your login PIN: (012345)." to "012345",
+            "Google verification code: G-012345." to "G-012345",
+            "Your login code is 012345, use it to reset your password." to "012345",
+            "Your login code is 012345. Visit example.test/123456." to "012345",
+            "Your verification code is 012345 and your reference is 987654." to "012345",
+            "קוד האימות שלך לכניסה הוא 012345" to "012345",
+            "קוד לאימות מספר הטלפון: 012345" to "012345",
+            "הקוד לאימות מספר הטלפון הוא 012345" to "012345",
+            "קוד לאישור הפעולה: 012345" to "012345",
+            "הקוד לביצוע הפעולה הוא 012345" to "012345",
+            "קוד כניסה חד פעמי: 012345" to "012345",
+            "דיין קאָד איז 012345" to "012345",
+            "Your code is 012345 — do not share." to "012345",
+            "Your passcode is 012345. Private text with order 654321" to "012345",
+            "Your OTP is 012345 for order number 876543." to "012345",
+            "The verification code is 012345 and 876543 is your reference number." to "012345",
+            "Use 012345 as the code to verify your account." to "012345",
+            "Your verification code is 012345. Please call +1 800 555 1234 for help." to "012345",
+            "Please enter the following code to authenticate: 012345" to "012345",
+            "Código de verificación para Example: 012345" to "012345",
+            "Votre code de vérification pour Example est 012345" to "012345",
+            "Votre code de vérification est : (012345)" to "012345",
+            "Your verification code is ٠١٢٣٤٥, valid for 5 minutes." to "٠١٢٣٤٥",
+            "Your verification code is ０１２３４５. Do not share." to "０１２３４５",
+            "Your verification code is 012345. Google tracking ticket G-654321." to "012345"
+        )
+        for ((body, expected) in cases) {
+            assertEquals(body, expected, VerificationCodes.extract(body)?.token)
+            assertTrue(body, VerificationCodes.shouldSuppressAutoReply(body))
+        }
+    }
+
+    @Test fun embeddedCodesAcrossLongBodiesAndDelimiters() {
+        val labels = listOf(
+            "Your verification code is ",
+            "Your verification code for Example is ",
+            "Your security PIN: ",
+            "Use the following code to verify your email: ",
+            "To sign in to Example, enter ",
+            "Your one-time password for secure login is ",
+            "קוד האימות שלך לכניסה הוא ",
+            "دخول. رمز التحقق هو "
+        )
+        val tokens = listOf("001234", "0012", "00123456", "001-234", "00 12 34", "A1B2C3", "٠٠١٢٣٤")
+        val wrappers = listOf("" to "", "(" to ")", "[" to "]", "\"" to "\"")
+        val remainder = ". Private content must stay hidden. Reference number 987654. Call 800-555-1234. " +
+            "This is a longer synthetic multipart-length text with unrelated words and no extra verification code."
+        for (label in labels) for (token in tokens) for ((open, close) in wrappers) {
+            val body = "Example service notification. " + label + open + token + close + remainder
+            assertEquals(body, token, VerificationCodes.extract(body)?.token)
+        }
+    }
+
+    @Test fun expandedRecognitionStillRejectsNonCodesAndAmbiguity() {
+        val cases = listOf(
+            "Your order confirmation code is (123456).",
+            "Your tracking verification code is 123456.",
+            "Your door access code is 123456.",
+            "For the door, your code is 123456.",
+            "Use the following coupon code to purchase: 123456.",
+            "Your code for the gate is: 123456.",
+            "Your promo code for this order is 123456.",
+            "Your product activation code is not a verification code. Order #123456.",
+            "The security code was changed on 12/23/2026.",
+            "Your OTP was changed at 123456.",
+            "We never ask for your verification code. Account number 123456.",
+            "Verification code: 123456 or 654321",
+            "Your verification code for Example is 123456. Your OTP is 654321.",
+            "Your verification code is 123456 and 654321",
+            "012345 or 654321 is your verification code.",
+            "Your verification code is 12345678901.",
+            "Your verification code is 123456-789012",
+            "Your verification code is 123456.abc",
+            "Your verification code is https://example.test/123456",
+            "Your code is 7185551234.",
+            "Use 123456 to order dinner.",
+            "Your verification code is 123456 hours.",
+            "123456 is your order confirmation code.",
+            "Your code for discount is 123456.",
+            "Your code for the building is 123456.",
+            "Your login code is 123456. Your security code is 654321.",
+            "Your verification code is 123456. " + "x".repeat(4100)
+        )
+        for (body in cases) assertNull(body.take(150), VerificationCodes.extract(body))
+        assertTrue(VerificationCodes.shouldSuppressAutoReply("Your verification code was not delivered. Request a new one."))
+    }
+
 }

@@ -17,11 +17,13 @@ class OtpProjectionDbTest {
                 snippet = "private cached preview", draft = "private draft", unreadCount = 7, snippetDate = 99
             ))
             val token = "A7B912"
-            val raw = "Your login code is $token. Private remainder"
+            val raw = "Your verification code for Example is ($token). Private remainder with order 987654."
+            val extracted = checkNotNull(com.shomer.messages.util.VerificationCodes.extract(raw)).token
+            assertEquals(token, extracted)
             val incoming = db.messages().insert(MessageEntity(
                 convoId = chat, address = "test-private", body = raw, date = 10, isMine = false,
                 read = false, status = MsgStatus.RECEIVED, isMms = true, filterPass = true,
-                filterCode = token, deliveryDebug = "private diagnostic", mmsIncomplete = true
+                filterCode = extracted, deliveryDebug = "private diagnostic", mmsIncomplete = true
             ))
             val previous = db.messages().insert(MessageEntity(
                 convoId = chat, address = "test-private", body = "Unrelated old incoming", date = 20,
