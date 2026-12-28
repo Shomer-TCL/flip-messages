@@ -928,7 +928,11 @@ def hide_conversation_roundtrip():
     assert_hide_beside_archive(pop_up())
     dpad_to("Hide conversation", exact=True)
     wait_for("the hide confirmation", lambda: "Hide this conversation?" in on_screen())
-    dpad_to("Cancel", exact=True)
+    # Confirmation buttons are horizontal. The physical Back key is an
+    # independent cancel action; prove dismissal before reopening the list.
+    key("BACK")
+    wait_for("hide confirmation dismissed by Back", lambda:
+        ".ui.MainActivity" in resumed_activity() and "Hide this conversation?" not in on_screen())
     shown = list_texts()
     assert suffix in shown and body in shown, "Cancel hid the chat: " + shown
 
@@ -2101,11 +2105,21 @@ def a_settings_file():
     # The parent list also has a Restore row. Do not accept it as the
     # confirmation button; wait until the chosen file's confirmation exists.
     note("Put back the settings from")
-    dpad_to("Restore", exact=True)
+    dpad_to("Restore", exact=True, press=False)
+    assert "Put back the settings from" in on_screen(), "Restore focus lost the exact file confirmation"
+    key("DPAD_CENTER")
     def protected_restore_feedback():
         shown = on_screen()
         return "blacklist" in shown and "left unchanged" in shown
-    wait_for("completed settings restore with protected options notice", protected_restore_feedback, seconds=60)
+    try:
+        wait_for("completed settings restore with protected options notice", protected_restore_feedback, seconds=60)
+    except AssertionError:
+        # Separate a failed restore from a missing acknowledgement; never
+        # replace the required protected-options notice with a disk-only check.
+        state = ET.fromstring(list_file())
+        print("restore durable theme/mode:", [(n.get("name"), n.text) for n in state
+              if n.get("name") in ("theme", "chat_filter_mode")], flush=True)
+        raise
     shot("password-13-settings-file-restored")
     print("after restoring the settings file:", on_screen(), flush=True)
     assert '"chat_filter_mode">whitelist' in list_file(), "a settings file turned the whitelist off"
