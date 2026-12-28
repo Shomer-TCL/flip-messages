@@ -51,11 +51,49 @@ row 2 group_membership "--bind data1:i:$group"; row 4 group_membership "--bind d
 now=$(adb shell date +%s)
 call() { adb shell "content insert --uri content://call_log/calls --bind number:s:$1 --bind presentation:i:1 --bind type:i:$2 --bind date:l:$(( (now - $3 * 60) * 1000 )) --bind duration:i:20 --bind new:i:0 --bind is_read:i:1"; }
 call 2025550102 1 5; call 2025550199 2 40; call 2025550104 2 60
-adb shell am start -W -n com.shomer.messages/.ui.MainActivity; sleep 6
-adb shell am force-stop com.shomer.messages; sleep 2
+# Complete the real fresh-install onboarding before any cross-app Back assertions.
+# AOSP lacks the TCL physical key layout; the app legitimately offers Skip/Back
+# on the first-install capture wizard. The normal default mapping is 1/2.
+adb shell dumpsys deviceidle whitelist +com.shomer.messages
 prefs=/data/data/com.shomer.messages/shared_prefs/com.shomer.messages_preferences.xml
-adb shell "sed -i 's#</map>#<string name=\"softkey_mode\">always</string></map>#' $prefs; grep softkey_mode $prefs"
-adb shell am start -W -n com.shomer.messages/.ui.MainActivity; sleep 6
+adb shell am start -W -n com.shomer.messages/.ui.MainActivity
+setup_done() { adb shell cat "$prefs" 2>/dev/null | grep -q 'name="softkey_setup_done" value="true"'; }
+for ((try=0; try<40; try++)); do
+  if setup_done; then break; fi
+  focus="$(adb shell dumpsys window | grep 'mCurrentFocus' | tail -1 || true)"
+  if [[ "$focus" == *com.shomer.messages*SoftkeyConfigActivity* ]]; then
+    adb shell input keyevent KEYCODE_BACK
+  fi
+  sleep 1
+done
+setup_done || { echo "Fresh-install softkey onboarding was not completed"; exit 1; }
+adb shell am force-stop com.shomer.messages
+# Keep the existing synthetic emulator bar override, but avoid duplicate XML keys.
+adb shell cat "$prefs" > "$RUNNER_TEMP/message-key-prefs.xml"
+python3 - "$RUNNER_TEMP/message-key-prefs.xml" <<'PREFS'
+import sys
+import xml.etree.ElementTree as ET
+p=sys.argv[1]
+root=ET.parse(p).getroot()
+assert root.tag=="map" and any(e.tag=="boolean" and e.get("name")=="softkey_setup_done" and e.get("value")=="true" for e in root)
+for e in list(root):
+    if e.get("name")=="softkey_mode": root.remove(e)
+ET.SubElement(root,"string",{"name":"softkey_mode"}).text="always"
+ET.ElementTree(root).write(p,encoding="utf-8",xml_declaration=True)
+PREFS
+adb push "$RUNNER_TEMP/message-key-prefs.xml" /data/local/tmp/message-key-prefs.xml >/dev/null
+adb shell "cat /data/local/tmp/message-key-prefs.xml > $prefs"
+adb shell am start -W -n com.shomer.messages/.ui.MainActivity
+# Confirm the actual default SMS conversation list is visible before injecting test texts.
+for ((try=0; try<30; try++)); do
+  focus="$(adb shell dumpsys window | grep 'mCurrentFocus' | tail -1 || true)"
+  if [[ "$focus" == *com.shomer.messages*MainActivity* ]]; then
+    adb shell 'rm -f /sdcard/message-key-ready.xml; uiautomator dump /sdcard/message-key-ready.xml >/dev/null 2>&1' || true
+    if adb shell cat /sdcard/message-key-ready.xml 2>/dev/null | grep -q 'com.shomer.messages:id/convoList'; then break; fi
+  fi
+  sleep 1
+done
+(( try < 30 )) || { echo "Messages conversation list never became ready"; exit 1; }
 for text in One Two Three Four Five Six Seven Eight; do adb emu sms send 2025550102 "$text unread"; sleep 1; done
 sleep 3
 python3 "$here/message_key.py" "$out"

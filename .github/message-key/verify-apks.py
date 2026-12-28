@@ -14,8 +14,8 @@ MAX_APK = 100 * 1024 * 1024
 
 
 def verified(root, output, environ=os.environ):
-    run_id = int(environ["GITHUB_RUN_ID"])
-    current_attempt = int(environ["GITHUB_RUN_ATTEMPT"])
+    run_id = int(environ.get("APK_RUN_ID") or environ["GITHUB_RUN_ID"])
+    current_attempt = int(environ.get("APK_RUN_ATTEMPT") or environ["GITHUB_RUN_ATTEMPT"])
     selections = {}
     candidates = {}
     for path in root.iterdir():
@@ -24,7 +24,7 @@ def verified(root, output, environ=os.environ):
             raise ValueError("Unexpected same-run artifact directory")
         candidates.setdefault(m[1], []).append((int(m[3]), path))
     for role, (repo, env) in ROLES.items():
-        commit = environ[env]
+        commit = (environ.get("APK_RECIPE_SHA") or environ[env]) if role == "messages" else environ[env]
         if not re.fullmatch(r"[0-9a-f]{40}", commit) or not candidates.get(role):
             raise ValueError(f"{role}: missing frozen ref or build")
         # On a failed-job rerun, previous successful build artifacts are still valid.

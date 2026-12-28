@@ -4,6 +4,19 @@ name: Messages key
 # Contacts. Nothing is released. Three independent builds; one cohesive emulator.
 on:
   workflow_dispatch:
+    inputs:
+      reuse_failed_run:
+        description: "Optional fixture-only retest: exact failed picture run ID (no APK rebuild)"
+        required: false
+        default: ''
+      reuse_phone_sha:
+        description: "For reuse only: exact original frozen Phone commit SHA"
+        required: false
+        default: ''
+      reuse_contacts_sha:
+        description: "For reuse only: exact original frozen Contacts commit SHA"
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -17,11 +30,46 @@ jobs:
     outputs:
       phone: ${{ steps.refs.outputs.phone }}
       contacts: ${{ steps.refs.outputs.contacts }}
+      input_run: ${{ steps.refs.outputs.input_run }}
+      input_attempt: ${{ steps.refs.outputs.input_attempt }}
+      input_recipe: ${{ steps.refs.outputs.input_recipe }}
     steps:
-      - name: Resolve each public main once
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: inputs.reuse_failed_run != ''
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Resolve exact revisions or verify a previous failed picture run
         id: refs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIOR: ${{ inputs.reuse_failed_run }}
+          PHONE: ${{ inputs.reuse_phone_sha }}
+          CONTACTS: ${{ inputs.reuse_contacts_sha }}
         run: |
           set -euo pipefail
+          if [[ -n "$PRIOR" ]]; then
+            [[ "$PRIOR" =~ ^[1-9][0-9]*$ && "$PHONE" =~ ^[0-9a-f]{40}$ && "$CONTACTS" =~ ^[0-9a-f]{40}$ ]]
+            prior=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR")
+            jq -e '.status=="completed" and .conclusion=="failure" and .event=="workflow_dispatch" and (.path|split("@")[0])==".github/workflows/message-key.yml"' <<< "$prior" >/dev/null
+            base=$(jq -r .head_sha <<< "$prior")
+            attempt=$(jq -r .run_attempt <<< "$prior")
+            [[ "$base" =~ ^[0-9a-f]{40}$ && "$attempt" =~ ^[1-9][0-9]*$ ]]
+            git merge-base --is-ancestor "$base" "$GITHUB_SHA"
+            while IFS= read -r changed; do
+              case "$changed" in
+                .github/workflows/message-key.yml|.github/message-key/run.sh|.github/message-key/message_key.py|.github/message-key/verify-apks.py) ;;
+                *) echo "APK reuse denied: changed $changed" >&2; exit 1 ;;
+              esac
+            done < <(git diff --name-only "$base" "$GITHUB_SHA")
+            jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR/attempts/$attempt/jobs?per_page=100")
+            jq -e '[.jobs[] | select(.name|startswith("Build test input / ")) | {name, conclusion}] | sort_by(.name)==[{"name":"Build test input / contacts","conclusion":"success"},{"name":"Build test input / messages","conclusion":"success"},{"name":"Build test input / phone","conclusion":"success"}]' <<< "$jobs" >/dev/null
+            jq -e '[.jobs[] | select(.name=="pictures") | .conclusion]==["failure"]' <<< "$jobs" >/dev/null
+            printf 'phone=%s\ncontacts=%s\ninput_run=%s\ninput_attempt=%s\ninput_recipe=%s\n' "$PHONE" "$CONTACTS" "$PRIOR" "$attempt" "$base" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ -z "$PHONE" && -z "$CONTACTS" ]]
+          printf 'input_run=%s\ninput_recipe=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
           for item in phone:DumberKit-Phone contacts:DumberKit-Contacts; do
             role="${item%%:*}"
             repo="${item#*:}"
@@ -34,6 +82,7 @@ jobs:
   build:
     name: Build test input / ${{ matrix.role }}
     needs: resolve
+    if: inputs.reuse_failed_run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -169,6 +218,7 @@ jobs:
     name: pictures
     runs-on: ubuntu-24.04
     needs: [resolve, build]
+    if: always() && needs.resolve.result == 'success' && (needs.build.result == 'success' || (inputs.reuse_failed_run != '' && needs.build.result == 'skipped'))
     timeout-minutes: 60
     env:
       ANDROID_SERIAL: emulator-5554
@@ -193,10 +243,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PHONE_REF: ${{ needs.resolve.outputs.phone }}
           CONTACTS_REF: ${{ needs.resolve.outputs.contacts }}
+          APK_RUN_ID: ${{ needs.resolve.outputs.input_run }}
+          APK_RUN_ATTEMPT: ${{ needs.resolve.outputs.input_attempt }}
+          APK_RECIPE_SHA: ${{ needs.resolve.outputs.input_recipe }}
         run: |
           set -euo pipefail
+          [[ "$APK_RUN_ID" =~ ^[1-9][0-9]*$ && "$APK_RECIPE_SHA" =~ ^[0-9a-f]{40}$ ]]
           mkdir -p "$RUNNER_TEMP/message-key-builds"
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern "message-key-build-*" --dir "$RUNNER_TEMP/message-key-builds"
+          gh run download "$APK_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern "message-key-build-*" --dir "$RUNNER_TEMP/message-key-builds"
           python3 -B messages/.github/message-key/verify-apks.py "$RUNNER_TEMP/message-key-builds" "$RUNNER_TEMP/message-key-verified"
       - name: Sign all three exact test copies with one disposable key
         run: |
@@ -253,4 +307,7 @@ jobs:
           RESOLVE: ${{ needs.resolve.result }}
           BUILD: ${{ needs.build.result }}
           PICTURES: ${{ needs.pictures.result }}
-        run: test "$RESOLVE" = success && test "$BUILD" = success && test "$PICTURES" = success
+          REUSE: ${{ inputs.reuse_failed_run }}
+        run: |
+          test "$RESOLVE" = success && test "$PICTURES" = success
+          if [[ -n "$REUSE" ]]; then test "$BUILD" = skipped; else test "$BUILD" = success; fi

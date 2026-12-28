@@ -66,16 +66,30 @@ def pick(word):
     key('DPAD_CENTER'); time.sleep(2)
 def shows(yes,no=''): t=texts(tree()); return any(yes in x for x in t) and not (no and any(no in x for x in t))
 def tab(yes,no=''):
-    for _ in range(4):
-        if shows(yes,no): return
+    # Contacts arrows move within a grid row until its edge; if restored to its
+    # toolbar, Right moves between toolbar buttons rather than switching tabs.
+    # Enter the visible list/pager first, then allow a bounded full tab walk.
+    if shows(yes,no): return True
+    key('DPAD_DOWN')
+    for _ in range(18):
+        if shows(yes,no): return True
         key('DPAD_RIGHT'); time.sleep(1.5)
-    bad.append('tab '+yes); print('TAB NOT FOUND',yes)
+    bad.append('tab '+yes); print('TAB NOT FOUND',yes); return False
 def phone_nothing(): start(phone); key('DPAD_UP','DPAD_UP','DPAD_UP'); pic('phone-nothing-picked-before'); print(focused()); sh('input keyevent 65'); at('phone-nothing-picked',MSG+'/MainActivity')
 def phone_menu(): start(phone); goto('Berel'); key('MENU'); pic('phone-menu-open-before'); sh('input keyevent 65'); at('phone-menu-open',MSG+'/MainActivity')
 def phone_favorites():
     start(phone); key('MENU'); pick('Favorites'); check('favorites-page',shows('Berel','Aaron'),texts(tree())); goto('Berel'); press('phone-favorites-row','Berel')
-def groups_tab(): start(people); tab('Family'); goto('Family'); pic('contacts-groups-tab-before'); sh('input keyevent 65'); at('contacts-groups-tab',MSG+'/MainActivity')
-def contacts_search(): start(people); tab('Chaim'); key('SEARCH'); sh('input text dov'); time.sleep(2); goto('Dovid'); press('contacts-search-row','Dovid')
+def groups_tab():
+    start(people)
+    if not tab('Family') or not goto('Family'):
+        raise AssertionError('Synthetic Family group not reached; refusing unrelated Messages-key press')
+    pic('contacts-groups-tab-before'); sh('input keyevent 65'); at('contacts-groups-tab',MSG+'/MainActivity')
+def contacts_search():
+    start(people)
+    if not tab('Chaim'): raise AssertionError('Synthetic Contacts tab not reached')
+    key('SEARCH'); sh('input text dov'); time.sleep(2)
+    if not goto('Dovid'): raise AssertionError('Synthetic search result not focused')
+    press('contacts-search-row','Dovid')
 def editing():
     start(f'-a android.intent.action.INSERT -t vnd.android.cursor.dir/contact -p {CO}'); sh('input text Nathan'); time.sleep(1); pic('contact-editing-before')
     sh('input keyevent 65'); at('contact-editing',MSG+'/MainActivity')
