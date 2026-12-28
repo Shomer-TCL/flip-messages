@@ -62,10 +62,10 @@ object VerificationCodes {
         W + "(?:" +
             "verif(?:ication|y|ying)?[ -](?:code|pin|number|passcode)s?|(?:code|pin) (?:to|for) verif\\w*|" +
             "(?:security|authentication|authorization|auth|activation|validation|log-?in|sign-?in|sign-?on|" +
-            "access|confirmation|identification|2fa|two[- ]factor|two[- ]step|2-step|registration) (?:code|pin|passcode)|" +
+            "access|confirmation|identification|identity|2fa|two[- ]factor|two[- ]step|2-step|registration) (?:code|pin|passcode)|" +
             "one[- ]time[- ](?:\\w+ )?(?:code|pin|password|passcode|passkey)|otp|passcode|2fa code|" +
             "temporary (?:code|pin|password|passcode)|(?:password reset|identity verification|device verification|transaction verification|phone verification|email verification) (?:code|pin)|2fa|" +
-            "[הבל]?קוד (?:ה?אימות|ה?אבטחה|ה?גישה|ה?כניסה|ה?זיהוי|ה?התחברות|ה?הפעלה|חד[- ]?פעמי|ה?סודי|לאימות|לאישור|לזיהוי|להתחברות|לכניסה|לביצוע)(?: חד[- ]?פעמי)?|" +
+            "[הבל]?קוד (?:ה?אימות|ה?אבטחה|ה?גישה|ה?כניסה|ה?זיהוי|ה?הזדהות|ה?אישור|ה?התחברות|ה?הפעלה|חד[- ]?פעמי|ה?סודי|לאימות|לאישור|לזיהוי|להתחברות|לכניסה|לביצוע)(?: חד[- ]?פעמי)?|" +
             "[הבל]?סיסמ[הא](?: ה?זמנית)? ?ה?חד[- ]?פעמית|סיסמ[הא] זמנית|" +
             "קא\\p{M}*ד (?:צו|פאר) (?:באשטעטיגן|וועריפיצירן)|וועריפיקאציע קאד|באשטעטיגונגס? קאד|באשטעטיגונגס? קאָד|" +
             "c[oó]digo de (?:verificaci[oó]n|seguridad|acceso|confirmaci[oó]n|autenticaci[oó]n)|" +
@@ -102,6 +102,12 @@ object VerificationCodes {
         "$LOOSE(?:[ \\t]+(?:שלך|שלכם|דיין))?[ \\t]+$PURPOSE(?:[ \\t]+$PURPOSE_WORD){0,8}[ \\t]*$IS$OPEN$",
         RegexOption.IGNORE_CASE
     )
+    private val securityWarningAfterCode = Regex(
+        "^$CLOSE[.!,:;–—-]?[ \\t\\r\\n]*(?:please[ \\t]+)?(?:do not|don['’]t|never)[ \\t]+" +
+            "(?:share|disclose|forward|give|send)[ \\t]+(?:(?:anyone|anybody)[ \\t]+)?(?:this|the|your)[ \\t]+" +
+            "(?:verification[ \\t]+|security[ \\t]+|one[- ]time[ \\t]+)?(?:code|pin|otp|passcode|password)" + E,
+        RegexOption.IGNORE_CASE
+    )
     private val enterThis = Regex(
         W + "(?:use|enter|type|input|הזן|הזינו|הקלד|הקלידו)(?: the)?(?: code| pin)?$OPEN$", RegexOption.IGNORE_CASE)
     private const val VERIFY_ACTION = "(?:verif(?:y|ying|ication)|authenticat(?:e|ing|ion)|log(?:ging)?[ -]?in|sign(?:ing)?[ -]?(?:in|up|on)|" +
@@ -109,6 +115,10 @@ object VerificationCodes {
         "activat(?:e|ing|ion)|לאימות|להתחברות|לכניסה|לאישור)"
     private val toLogIn = Regex(
         "^$CLOSE(?:to[ \\t]+)?$VERIFY_ACTION" + E, RegexOption.IGNORE_CASE)
+    private val afterCodePurpose = Regex(
+        "^$CLOSE[, \\t]*(?:in[ \\t]+order[ \\t]+to|to)[ \\t]+(?:(?:finish|complete|continue)[ \\t]+)?$VERIFY_ACTION" + E,
+        RegexOption.IGNORE_CASE
+    )
     private val purposeThenCode = Regex(
         W + "(?:to[ \\t]+)?$VERIFY_ACTION(?:[ \\t]+$PURPOSE_WORD){0,10}[ \\t]*[,;:]?[ \\t]+" +
             "(?:please[ \\t]+)?(?:use|enter|type|input|with)(?:[ \\t]+(?:the|this|following|code|pin|passcode)){0,4}$OPEN$",
@@ -233,9 +243,12 @@ object VerificationCodes {
                         clearSuffix.matches(it) || qualifiedSuffix.matches(it)
                     }
             }
+            val isolatedBefore = before.substringAfterLast('\n').trim().removePrefix("<#>").trim()
             val strong = explicitBefore || explicitAfter.containsMatchIn(after.take(NEAR)) ||
+                (isolatedBefore.all { it in "[({#\"'«*" } && securityWarningAfterCode.containsMatchIn(after.take(NEAR))) ||
                 purposeThenCode.containsMatchIn(before.takeLast(NEAR)) ||
                 codeForPurpose.containsMatchIn(before.takeLast(NEAR)) ||
+                (looseThenCode.containsMatchIn(before.takeLast(NEAR)) && afterCodePurpose.containsMatchIn(after.take(NEAR))) ||
                 (enterThis.containsMatchIn(before.takeLast(70)) && toLogIn.containsMatchIn(after.take(NEAR)))
             if (nonAuthBefore(localBefore) || nonAuthAfter.containsMatchIn(after.take(NEAR)) || shopping.containsMatchIn(context) ||
                 adjacentStreetOrUnits.containsMatchIn(after) ||

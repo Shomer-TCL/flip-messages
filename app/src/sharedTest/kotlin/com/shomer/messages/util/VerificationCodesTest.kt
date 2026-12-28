@@ -241,7 +241,13 @@ class VerificationCodesTest {
             "Votre code de vérification est : (012345)" to "012345",
             "Your verification code is ٠١٢٣٤٥, valid for 5 minutes." to "٠١٢٣٤٥",
             "Your verification code is ０１２３４５. Do not share." to "０１２３４５",
-            "Your verification code is 012345. Google tracking ticket G-654321." to "012345"
+            "Your verification code is 012345. Google tracking ticket G-654321." to "012345",
+            "Your code is [012345], in order to finish signing in." to "012345",
+            "To sign in, enter (012345). Never share it." to "012345",
+            "012345. Do not share this code with anyone." to "012345",
+            "Example service.\n(012345)\nNever share this verification code." to "012345",
+            "קוד ההזדהות שלך הוא 012345" to "012345",
+            "קוד אישור: 012345" to "012345"
         )
         for ((body, expected) in cases) {
             assertEquals(body, expected, VerificationCodes.extract(body)?.token)
@@ -282,6 +288,8 @@ class VerificationCodesTest {
             "Your product activation code is not a verification code. Order #123456.",
             "The security code was changed on 12/23/2026.",
             "Your OTP was changed at 123456.",
+            "Order number 123456. Never share this code.",
+            "Your bank balance is 123456. We never ask for your security code.",
             "We never ask for your verification code. Account number 123456.",
             "Verification code: 123456 or 654321",
             "Your verification code for Example is 123456. Your OTP is 654321.",
