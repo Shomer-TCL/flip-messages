@@ -265,7 +265,7 @@ def run_shard(shard):
     assert_installed()
     hide_soft_keyboard()
     started = time.monotonic()
-    if shard == "native":
+    if shard == "auto-reply":
         auto_reply_delivery()
     elif shard == "launch":
         draft_entry()
@@ -321,7 +321,7 @@ def run_shard(shard):
 AUTO_NUMBERS = {"removed": "2025550111", "normal": "2025550144",
                 "blacklisted": "2025550122", "schedule": "2025550133",
                 "cancel": "2025550155", "disable": "2025550166",
-                "asleep": "2025550177"}
+                "asleep": "2025550177", "evicted": "2025550188"}
 AUTO_NORMAL = "SyntheticAutoNormal"
 AUTO_BLOCKED = "SyntheticAutoBlocked"
 AUTO_SCHEDULED = "SyntheticAutoScheduled"
@@ -482,6 +482,99 @@ def assert_auto_silent(number, description):
     print("PASS:", description, "no Room queue or platform outgoing row", flush=True)
 
 
+def app_pid():
+    pids = shell(f"pidof {PACKAGE} || true").split()
+    # This test addresses exactly the app's main process, never another UID
+    # or a similarly prefixed process. Multiple identities are ambiguous.
+    assert not pids or len(pids) == 1 and pids[0].isdigit(), pids
+    return int(pids[0]) if pids else None
+
+
+def exact_auto_source(number, body):
+    rows = room_snapshot("""
+        SELECT id, convoId, subId FROM messages WHERE isMine=0 AND body=?
+        AND replace(replace(address,'+',''),' ','') LIKE ?
+    """, (body, "%" + number))
+    assert len(rows) <= 1, "duplicate exact inbound source"
+    return rows[0] if rows else None
+
+
+def opaque_ticket(source_id, convo_id):
+    path = f"/data/data/{PACKAGE}/shared_prefs/auto_reply_tickets.xml"
+    raw = shell(f"if test -f {path}; then cat {path}; fi")
+    if not raw:
+        return None
+    node = ET.fromstring(raw).find(f"./string[@name='source_{source_id}']")
+    if node is None:
+        return None
+    fields = node.text.split(":")
+    assert len(fields) == 10, "unexpected auto-reply ticket schema"
+    assert re.fullmatch(r"[0-9a-f-]{36}", fields[0]), "ticket nonce missing"
+    assert int(fields[1]) == source_id and int(fields[2]) == convo_id
+    assert re.fullmatch(r"[0-9a-f]{64}", fields[3]) and re.fullmatch(r"[0-9a-f]{64}", fields[4])
+    assert fields[5] == "0" and all(re.fullmatch(r"-?\d+", f) for f in fields[6:]), "not an ordinary opaque ticket"
+    assert int(fields[7]) == 15_000, "wrong test delay"
+    return int(fields[6]) + int(fields[7])
+
+
+def delayed_reply_survives_eviction():
+    """A non-force-stop process loss must leave the exact private alarm able
+    to wake the app once. No activity launch or artificial due broadcast
+    after eviction; the Android alarm must be the admission path."""
+    assert_auto_emulator()
+    set_auto_fixture(ar_delay_seconds="15")
+    number, text = AUTO_NUMBERS["evicted"], "SyntheticEvictedDelay"
+    key("HOME")
+    wait_for("app backgrounded before eviction", lambda: PACKAGE not in resumed_activity())
+    old_pid = wait_for("live original app process", app_pid)
+    adb("emu", "sms", "send", number, text)
+    receiving_line = incoming_line(number, text)
+    source_id, convo_id, source_line = wait_for("exact source in Room before eviction",
+                                               lambda: exact_auto_source(number, text))
+    assert receiving_line == source_line and source_line >= 0
+    due = wait_for("durable private opaque ticket for exact source",
+                   lambda: opaque_ticket(source_id, convo_id), seconds=6)
+    # The alarm is registered immediately after synchronous ticket commit.
+    # Avoid relying on hidden PendingIntent formatting across AOSP releases.
+    wait_for("system alarm knows the auto-reply receiver action",
+             lambda: "com.shomer.messages.AUTO_REPLY_DUE" in shell("dumpsys", "alarm"), seconds=4)
+    assert not room_auto_rows(number), "reply queued before its delayed ticket was due"
+    def before_due():
+        uptime = float(shell("cat", "/proc/uptime").split()[0])
+        return int(uptime * 1000) < due - 1500
+    assert before_due(), "CI too slow to isolate process eviction before the due alarm"
+    assert app_pid() == old_pid, "original app process changed before the controlled eviction"
+
+    # Normal ActivityManager kill is preferable, but a recent receiver/
+    # bounded wake lock can make the process temporarily non-killable by AM.
+    # On this disposable, guarded qemu only, follow up with an exact PID TERM.
+    shell("am", "kill", PACKAGE)
+    for _ in range(3):
+        if app_pid() != old_pid:
+            break
+        time.sleep(.15)
+    if app_pid() == old_pid:
+        assert_auto_emulator()
+        cmdline = shell("cat", f"/proc/{old_pid}/cmdline").split("\x00", 1)[0]
+        assert cmdline == PACKAGE and app_pid() == old_pid, "refuse to signal a non-exact app PID"
+        assert before_due(), "CI too slow to evict safely before the theoretical due time"
+        shell("kill", "-TERM", str(old_pid))
+    wait_for("old process disappeared without force-stop", lambda: app_pid() != old_pid, seconds=4)
+    assert before_due(), "old process did not exit before the alarm could fire"
+    assert opaque_ticket(source_id, convo_id) == due, "one-shot ticket was lost before the alarm"
+    assert not room_auto_rows(number), "old process handed off before the eviction"
+    # No launcher(), app activity, or receiver invocation from this point.
+    new_pid = wait_for("system wakes a new app process", lambda: (p if (p := app_pid()) and p != old_pid else None),
+                       seconds=35)
+    assert new_pid != old_pid
+    expect_auto_reply("delayed reply survives exact process eviction", number, text, AUTO_SCHEDULED, blocked=False)
+    wait_for("single-use ticket consumed", lambda: opaque_ticket(source_id, convo_id) is None, seconds=5)
+    time.sleep(2)
+    assert len(room_auto_rows(number)) == 1, "private alarm after eviction dispatched twice"
+    print("PASS: alarm restarted process", old_pid, "->", new_pid,
+          "and consumed the exact private one-use ticket", flush=True)
+
+
 def auto_reply_delivery():
     # Check the virtual-device identity before changing the SMS role or rooting.
     assert_auto_emulator(root_required=False)
@@ -493,7 +586,7 @@ def auto_reply_delivery():
     # cannot consume the auto-reply ledger because both channels default off.
     key("HOME")
     receive(AUTO_NUMBERS["removed"], "SyntheticPreviouslyListed", heard=True)
-    set_auto_fixture(ar_enabled=True, ar_message=AUTO_NORMAL, ar_mode="always",
+    set_auto_fixture(ar_enabled=False, ar_message=AUTO_NORMAL, ar_mode="always",
                      ar_frequency="every", ar_delay_seconds="1",
                      ar_blocked_enabled=True, ar_blocked_message=AUTO_BLOCKED,
                      ar_blocked_frequency="every", ar_blocked_delay_seconds="1",
@@ -509,8 +602,11 @@ def auto_reply_delivery():
     wait_for("removed whitelist entry stored", lambda: not removed_is_listed())
     key("HOME")
     receive(AUTO_NUMBERS["removed"], "SyntheticAfterRemoval", heard=False)
-    expect_auto_reply("removed-whitelist chat uses blocked auto-reply", AUTO_NUMBERS["removed"],
+    expect_auto_reply("removed-whitelist chat uses blocked auto-reply with normal channel disabled", AUTO_NUMBERS["removed"],
                       "SyntheticAfterRemoval", AUTO_BLOCKED, blocked=True)
+    # Now enable the separate normal channel for its own proof; the blocked-only
+    # case above exactly matches the owner's reported everyday setup.
+    set_auto_fixture(ar_enabled=True)
     receive(AUTO_NUMBERS["normal"], "SyntheticStillWhitelisted", heard=True)
     expect_auto_reply("still-whitelisted chat uses normal auto-reply", AUTO_NUMBERS["normal"],
                       "SyntheticStillWhitelisted", AUTO_NORMAL, blocked=False)
@@ -581,7 +677,8 @@ def auto_reply_delivery():
     finally:
         key("WAKEUP")
         shell("wm", "dismiss-keyguard")
-    print("PASS: native Android 11 auto-reply receive/route/schedule/cancellation/background transport regression", flush=True)
+    delayed_reply_survives_eviction()
+    print("PASS: native Android 11 auto-reply receive/route/schedule/cancellation/background/eviction transport regression", flush=True)
 
 
 def resumed_activity():

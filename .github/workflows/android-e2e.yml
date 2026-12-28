@@ -93,9 +93,9 @@ jobs:
     timeout-minutes: 25
     strategy:
       fail-fast: false
-      max-parallel: 14
+      max-parallel: 15
       matrix:
-        shard: ${{ fromJSON(inputs.only_the_keys && '["quick-keys"]' || inputs.only_the_last_parts && '["quick-last"]' || '["native","launch","reopen","menu","keys","password-initial","password-changes","password-lockout","keywords","schedules","whitelist-projection","whitelist-restoration","blacklist","backup"]') }}
+        shard: ${{ fromJSON(inputs.only_the_keys && '["quick-keys"]' || inputs.only_the_last_parts && '["quick-last"]' || '["native","auto-reply","launch","reopen","menu","keys","password-initial","password-changes","password-lockout","keywords","schedules","whitelist-projection","whitelist-restoration","blacklist","backup"]') }}
     env:
       ANDROID_SERIAL: emulator-5554
       SHOMER_SMOKE_SHARD: ${{ matrix.shard }}

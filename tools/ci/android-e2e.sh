@@ -112,7 +112,13 @@ adb shell am instrument -w -e class com.shomer.messages.data.AutoReplyAdmissionD
   com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/auto-reply-admission.txt"
 grep -q '^OK (1 test)' "$RUNNER_TEMP/auto-reply-admission.txt"
 echo "PASS: real Room auto-reply ignores pending future schedules, not new actual traffic"
+adb shell am instrument -w -e class com.shomer.messages.util.AutoReplyDecisionTest \
+  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/auto-reply-decision.txt"
+grep -q '^OK (3 tests)' "$RUNNER_TEMP/auto-reply-decision.txt"
+echo "PASS: real Android preference rules enforce independent blocked and normal auto-replies"
 adb uninstall com.shomer.messages.debug.test
 fi
-python3 tools/ci/android_smoke.py
+if [[ "$shard" != native ]]; then
+  python3 tools/ci/android_smoke.py
+fi
 echo "PASS: Android 11 shard ${shard:-serial}"

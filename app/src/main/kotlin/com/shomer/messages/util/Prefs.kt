@@ -539,6 +539,16 @@ class Prefs(context: Context) {
         sp.edit().putString("quick_replies", arr.toString()).apply()
     }
 
+    internal fun autoReplyClock(): AutoReplyClock.Sample {
+        // Some API 23 ROMs do not expose boot_count. A process-unique fallback
+        // is conservative: process death then cannot reuse a monotonic anchor.
+        val boot = runCatching {
+            android.provider.Settings.Global.getInt(appContext.contentResolver, "boot_count", -1)
+        }.getOrNull()
+        return AutoReplyClock.sample(System.currentTimeMillis(),
+            android.os.SystemClock.elapsedRealtime(), boot)
+    }
+
     // ---- auto-reply ----
     var arEnabled: Boolean
         get() = sp.getBoolean("ar_enabled", false)
