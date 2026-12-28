@@ -239,8 +239,19 @@ def backup_fixture():
     for turn in range(3):
         receive("2025550111", f"Listed one says {turn}", heard=True)
         receive("2025550122", f"Unlisted one says {turn}", heard=True)
-    save_settings_file()  # Original file records OFF; then protect the live whitelist.
+    # OFF is initially a default, not a stored preference. Exercise the same
+    # actual ON -> OFF -> save -> ON transition as the serial walk so the
+    # backup genuinely contains an explicit conflicting OFF setting.
     basic_whitelist()
+    filter_screen()
+    dpad_to("Which chats to show")
+    dpad_to("All chats (off)")
+    wait_for("persisted filter off", lambda: '"chat_filter_mode">off' in list_file())
+    save_settings_file()
+    filter_screen()
+    dpad_to("Which chats to show")
+    dpad_to("Only the whitelist")
+    wait_for("persisted whitelist", lambda: '"chat_filter_mode">whitelist' in list_file())
     each_on_its_own(the_chats_own_menu, a_settings_file, clearing_the_data)
 
 
@@ -254,7 +265,9 @@ def run_shard(shard):
         green_key_stays_in_messages()
         back_after_notifications()
     elif shard == "reopen":
-        become_the_sms_app()
+        # clear_cards explicitly invokes a non-exported receiver; root is
+        # essential only on this disposable emulator, never on a real phone.
+        fresh_rooted_sms()
         key("HOME")
         for turn, number in enumerate(("2025550111", "2025550122", "2025550111", "2025550133", "2025550111")):
             receive(number, f"SyntheticReopen{turn}", heard=True)
@@ -1187,8 +1200,11 @@ def scheduled_reply_editor():
     dpad_to("Repeat: Monthly", press=False, first="DPAD_UP")
     dpad_to("Reply message")
     shell("input", "text", fixture)
-    dpad_to("OK")
-    note("Reply message: " + fixture)
+    wait_for("typed schedule message in its native editor", lambda:
+             any(n.get("class", "").endswith("EditText") and n.get("text") == fixture
+                 for n in screen_nodes()))
+    dpad_to("OK", exact=True)
+    dpad_to("Reply message: " + fixture, press=False)
     dpad_to("Save")
     wait_for("saved monthly schedule", lambda: fixture in on_screen() and "Monthly" in on_screen())
     # Close the manager and re-enter settings: the schedule is persisted, not
