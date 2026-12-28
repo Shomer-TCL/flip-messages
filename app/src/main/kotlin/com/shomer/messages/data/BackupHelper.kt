@@ -151,14 +151,14 @@ object BackupHelper {
     }
 
     /** Applies a picked settings file (.json, or a backup .zip with settings inside). */
-    fun restoreSettings(context: Context, uri: Uri): Outcome {
+    fun restoreSettings(context: Context, uri: Uri, deferAppearanceRefresh: Boolean = false): Outcome {
         if (!restoreGate.enter()) return Outcome(false, context.getString(
             com.shomer.messages.R.string.restore_already_running))
         return try {
             val parsed = com.shomer.messages.util.SettingsBackup.readFromUri(context, uri)
                 ?: return Outcome(false, context.getString(
                     com.shomer.messages.R.string.err_not_settings_file))
-            val result = com.shomer.messages.util.SettingsBackup.apply(context, parsed)
+            val result = com.shomer.messages.util.SettingsBackup.apply(context, parsed, deferAppearanceRefresh)
             val note = if (result.protected > 0) context.getString(
                 if (result.applied > 0) com.shomer.messages.R.string.restore_settings_applied_safe
                 else com.shomer.messages.R.string.restore_settings_only_protected

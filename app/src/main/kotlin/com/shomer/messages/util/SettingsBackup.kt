@@ -183,7 +183,7 @@ object SettingsBackup {
     /** Validate everything before editing. If Android's disk commit fails, restore the local view. */
     data class ApplyResult(val applied: Int, val protected: Int)
 
-    fun apply(context: Context, parsed: Parsed): ApplyResult {
+    fun apply(context: Context, parsed: Parsed, deferAppearanceRefresh: Boolean = false): ApplyResult {
         val prefs = sp(context)
         val old = prefs.all
         val changes = LinkedHashMap<String, Any>()
@@ -226,12 +226,26 @@ object SettingsBackup {
         if (changes.keys.any { it.startsWith("chat_filter") || it.endsWith("list") }) {
             runCatching { com.shomer.messages.data.Repo.get(context).applyChatFilterSoon() }
         }
-        val theme = runCatching { Prefs.get(context).theme }.getOrDefault("system")
+        // A settings-file restore has its own foreground result dialog. Let
+        // that caller finish the notice before a theme refresh recreates it.
+        // Full-message restores keep their existing immediate refresh path.
+        if (!deferAppearanceRefresh) refreshAppearance(context)
+        return ApplyResult(changes.size, protected)
+    }
+
+    /** Apply the current persisted appearance on the main thread. Read the
+     * current values at delivery, not a stale restore snapshot. */
+    fun refreshAppearance(context: Context, rebuildFront: Boolean = false) {
+        val app = context.applicationContext
         android.os.Handler(android.os.Looper.getMainLooper()).post {
+            val theme = runCatching { Prefs.get(app).theme }.getOrDefault("system")
             com.shomer.messages.ui.ThemeUtils.bumpThemeGeneration()
             runCatching { com.shomer.messages.ui.ThemeUtils.applyNightModeValue(theme) }
+            if (rebuildFront) {
+                (com.shomer.messages.ui.ThemeUtils.frontActivity?.get() as? com.shomer.messages.ui.BaseActivity)
+                    ?.rebuildIfThemeChanged()
+            }
         }
-        return ApplyResult(changes.size, protected)
     }
 
     /** Reads settings from a picked file: a settings .json, or a message

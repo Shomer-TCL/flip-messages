@@ -248,6 +248,9 @@ def backup_fixture():
     dpad_to("All chats (off)")
     wait_for("persisted filter off", lambda: '"chat_filter_mode">off' in list_file())
     save_settings_file()
+    # Test a real appearance difference, not merely reapplying defaults.
+    app_settings("Appearance", "Theme", "Shomer Dark")
+    wait_for("changed theme before restoring the file", lambda: '"theme">shomer' in list_file())
     filter_screen()
     dpad_to("Which chats to show")
     dpad_to("Only the whitelist")
@@ -1672,6 +1675,16 @@ def a_settings_file():
     print("after restoring the settings file:", on_screen(), flush=True)
     assert '"chat_filter_mode">whitelist' in list_file(), "a settings file turned the whitelist off"
     assert whitelisted() == listed, f"a settings file changed the whitelist: {listed} -> {whitelisted()}"
+    # The appearance setting is restored durably while the protected-settings
+    # notice stays on screen; acknowledge it before the activity redraws.
+    import json
+    saved_theme = json.loads(saved)["prefs"].get("theme", {}).get("v")
+    if saved_theme is not None:
+        assert f'"theme">{saved_theme}<' in list_file(), "saved appearance was not restored"
+    dpad_to("OK", exact=True)
+    if saved_theme is not None:
+        wait_for("saved theme stays applied after acknowledgement",
+                 lambda: f'"theme">{saved_theme}<' in list_file())
     for picker in pickers:
         shell("pm", "enable", picker)
     print("PASS: a settings file that says 'off' does not turn the whitelist off", flush=True)

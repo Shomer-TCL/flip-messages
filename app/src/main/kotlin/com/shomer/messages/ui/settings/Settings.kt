@@ -1176,21 +1176,53 @@ class SettingsActivity : BaseActivity() {
 
         private fun restoreSettingsFrom(uri: android.net.Uri) {
             val ctx = requireContext().applicationContext
+            val act = requireActivity()
             lifecycleScope.launch {
-                val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    com.shomer.messages.data.BackupHelper.restoreSettings(ctx, uri)
-                }
-                if (!isAdded) return@launch
-                val act = requireActivity()
-                DsmsAlertBuilder(act)
-                    .setMessage(out.message ?: getString(
-                        if (out.ok) R.string.settings_restored else R.string.err_unknown))
-                    .setPositiveButton(android.R.string.ok, null)
-                    .setOnDismissListener {
-                        // rebuild the screen so theme / sizes / keys take effect
-                        if (out.settingsApplied && !act.isFinishing) act.recreate()
+                // If the user leaves after the durable restore began, still
+                // apply its appearance. The saved settings must not depend on
+                // a now-destroyed result dialog or a cancelled fragment scope.
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        com.shomer.messages.data.BackupHelper.restoreSettings(
+                            ctx, uri, deferAppearanceRefresh = true)
                     }
-                    .show()
+                    var refreshed = false
+                    fun refreshOnce() {
+                        if (out.settingsApplied && !refreshed) {
+                            refreshed = true
+                            com.shomer.messages.util.SettingsBackup.refreshAppearance(ctx, rebuildFront = true)
+                        }
+                    }
+                    if (!isAdded || act.isFinishing || act.isDestroyed ||
+                        !act.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                        refreshOnce()
+                        return@withContext
+                    }
+                    // Refreshing theme generation before this notice is drawn
+                    // can recreate the Settings activity and cancel the dialog.
+                    // Apply only after acknowledgement/dismissal or destruction.
+                    val observer = object : androidx.lifecycle.DefaultLifecycleObserver {
+                        override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) {
+                            refreshOnce()
+                        }
+                    }
+                    act.lifecycle.addObserver(observer)
+                    try {
+                        DsmsAlertBuilder(act)
+                            .setMessage(out.message ?: act.getString(
+                                if (out.ok) R.string.settings_restored else R.string.err_unknown))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .setOnDismissListener {
+                                act.lifecycle.removeObserver(observer)
+                                refreshOnce()
+                            }
+                            .show()
+                    } catch (e: RuntimeException) {
+                        act.lifecycle.removeObserver(observer)
+                        refreshOnce()
+                        throw e
+                    }
+                }
             }
         }
 
