@@ -1183,50 +1183,59 @@ class SettingsActivity : BaseActivity() {
 
         private fun restoreSettingsFrom(uri: android.net.Uri) {
             val ctx = requireContext().applicationContext
-            val act = requireActivity()
-            lifecycleScope.launch {
-                // If the user leaves after the durable restore began, still
-                // apply its appearance. The saved settings must not depend on
-                // a now-destroyed result dialog or a cancelled fragment scope.
+            val act = requireActivity() as BaseActivity
+            // Acquire synchronously, while the confirmation still owns its
+            // window. The IO commit changes Prefs.theme immediately; the
+            // confirmation's return of focus can otherwise recreate this
+            // activity even without a ThemeUtils generation bump.
+            val releaseAppearance = act.deferAppearanceRebuild()
+            var out: BackupHelper.Outcome? = null
+            var refreshed = false
+            var ownerDestroyed = false
+            fun finishNotice() {
+                if (out?.settingsApplied == true && !refreshed) {
+                    refreshed = true
+                    // Queue the generation update before the final hold's
+                    // rebuild check, so acknowledgement triggers one redraw.
+                    com.shomer.messages.util.SettingsBackup.refreshAppearance(ctx, rebuildFront = true)
+                }
+                releaseAppearance()
+            }
+            val observer = object : androidx.lifecycle.DefaultLifecycleObserver {
+                override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) {
+                    ownerDestroyed = true
+                    finishNotice()
+                }
+            }
+            act.lifecycle.addObserver(observer)
+            // Start the existing non-cancellable durable work before handing
+            // control back to the dismissing confirmation window.
+            lifecycleScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                    val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        com.shomer.messages.data.BackupHelper.restoreSettings(
-                            ctx, uri, deferAppearanceRefresh = true)
-                    }
-                    var refreshed = false
-                    fun refreshOnce() {
-                        if (out.settingsApplied && !refreshed) {
-                            refreshed = true
-                            com.shomer.messages.util.SettingsBackup.refreshAppearance(ctx, rebuildFront = true)
-                        }
-                    }
-                    if (!isAdded || act.isFinishing || act.isDestroyed ||
-                        !act.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
-                        refreshOnce()
-                        return@withContext
-                    }
-                    // Refreshing theme generation before this notice is drawn
-                    // can recreate the Settings activity and cancel the dialog.
-                    // Apply only after acknowledgement/dismissal or destruction.
-                    val observer = object : androidx.lifecycle.DefaultLifecycleObserver {
-                        override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) {
-                            refreshOnce()
-                        }
-                    }
-                    act.lifecycle.addObserver(observer)
                     try {
+                        val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            BackupHelper.restoreSettings(ctx, uri, deferAppearanceRefresh = true)
+                        }
+                        out = result
+                        if (ownerDestroyed || !isAdded || act.isFinishing || act.isDestroyed ||
+                            !act.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                            act.lifecycle.removeObserver(observer)
+                            finishNotice()
+                            return@withContext
+                        }
                         DsmsAlertBuilder(act)
-                            .setMessage(out.message ?: act.getString(
-                                if (out.ok) R.string.settings_restored else R.string.err_unknown))
+                            .setMessage(result.message ?: act.getString(
+                                if (result.ok) R.string.settings_restored else R.string.err_unknown))
+                            .setCancelable(false)
                             .setPositiveButton(android.R.string.ok, null)
                             .setOnDismissListener {
                                 act.lifecycle.removeObserver(observer)
-                                refreshOnce()
+                                finishNotice()
                             }
                             .show()
-                    } catch (e: RuntimeException) {
+                    } catch (e: Throwable) {
                         act.lifecycle.removeObserver(observer)
-                        refreshOnce()
+                        finishNotice()
                         throw e
                     }
                 }

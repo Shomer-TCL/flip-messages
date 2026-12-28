@@ -67,7 +67,7 @@ jobs:
           done < <(git diff --name-only "$base" "$GITHUB_SHA")
           jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR/jobs?per_page=100")
           jq -e '[.jobs[] | select(.name=="Build shared APKs and all unit tests") | .conclusion]==["success"]' <<< "$jobs" >/dev/null
-          expected='["auto-reply","backup","blacklist","keys","keywords","launch","menu","native","password-changes","password-initial","password-lockout","reopen","schedules","whitelist-projection","whitelist-restoration"]'
+          expected='["auto-reply","backup","blacklist","hide","keys","keywords","launch","menu","native","password-changes","password-initial","password-lockout","reopen","schedules","whitelist-projection","whitelist-restoration"]'
           jq -e --argjson expected "$expected" '[.jobs[] | select(.name|startswith("Android 11 / ")) | .name|sub("^Android 11 / ";"")] | sort == ($expected|sort)' <<< "$jobs" >/dev/null
           jq -e '[.jobs[]|select(.name|startswith("Android 11 / "))|.conclusion]|all(.=="success" or .=="failure")' <<< "$jobs" >/dev/null
           shards=$(jq -c '[.jobs[]|select((.name|startswith("Android 11 / ")) and .conclusion=="failure")|.name|sub("^Android 11 / ";"")]' <<< "$jobs")
@@ -147,9 +147,9 @@ jobs:
     timeout-minutes: 25
     strategy:
       fail-fast: false
-      max-parallel: 15
+      max-parallel: 16
       matrix:
-        shard: ${{ fromJSON(needs.build.outputs.retry_shards || (inputs.only_the_keys && '["quick-keys"]' || inputs.only_the_last_parts && '["quick-last"]' || '["native","auto-reply","launch","reopen","menu","keys","password-initial","password-changes","password-lockout","keywords","schedules","whitelist-projection","whitelist-restoration","blacklist","backup"]')) }}
+        shard: ${{ fromJSON(needs.build.outputs.retry_shards || (inputs.only_the_keys && '["quick-keys"]' || inputs.only_the_last_parts && '["quick-last"]' || '["native","auto-reply","launch","reopen","menu","hide","keys","password-initial","password-changes","password-lockout","keywords","schedules","whitelist-projection","whitelist-restoration","blacklist","backup"]')) }}
     env:
       ANDROID_SERIAL: emulator-5554
       SHOMER_SMOKE_SHARD: ${{ matrix.shard }}

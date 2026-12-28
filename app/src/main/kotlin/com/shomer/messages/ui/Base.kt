@@ -602,12 +602,21 @@ abstract class BaseActivity : AppCompatActivity() {
     protected open val followsTheme: Boolean get() = true
     private var builtNight = false
     private var rebuilding = false
+    private val appearanceDeferral = AppearanceDeferral {
+        if (!isFinishing && !isDestroyed) window.decorView.post { rebuildIfThemeChanged() }
+    }
+
+    /** A durable settings restore changes the live preference before its result
+     * modal can be shown. Retain this activity across that focus gap, then
+     * re-check the latest appearance once its exact owner releases the hold. */
+    @androidx.annotation.MainThread
+    internal fun deferAppearanceRebuild(): () -> Unit = appearanceDeferral.acquire()
 
     /** The phone went dark or light, or another theme was picked: draw this screen anew. It waits
      *  while a pop-up is open over the screen or a voice note is being recorded, so that neither
      *  the typing in a pop-up nor the recording is lost; the screen's own text is saved by it. */
     fun rebuildIfThemeChanged() {
-        if (rebuilding || !followsTheme || isFinishing || isDestroyed || builtThemeGeneration == -1) return
+        if (appearanceDeferral.active || rebuilding || !followsTheme || isFinishing || isDestroyed || builtThemeGeneration == -1) return
         if (builtThemeGeneration == ThemeUtils.themeGeneration && builtNight == ThemeUtils.wantsNight(this)) return
         if (VoiceCapture.live) { window.decorView.postDelayed({ rebuildIfThemeChanged() }, 500); return }
         if (!hasWindowFocus()) return
@@ -701,7 +710,7 @@ abstract class BaseActivity : AppCompatActivity() {
         com.shomer.messages.util.ClipboardGuard.onActivityStarted()
         // theme or accent changed while this screen was in the background:
         // rebuild it now so it can't show a mix of old and new colors
-        if (followsTheme && !rebuilding && builtThemeGeneration != -1 && !VoiceCapture.live &&
+        if (!appearanceDeferral.active && followsTheme && !rebuilding && builtThemeGeneration != -1 && !VoiceCapture.live &&
             (builtThemeGeneration != ThemeUtils.themeGeneration || builtNight != ThemeUtils.wantsNight(this))) {
             rebuilding = true
             recreate()

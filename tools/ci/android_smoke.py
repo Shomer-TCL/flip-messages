@@ -281,7 +281,9 @@ def run_shard(shard):
             receive(number, f"SyntheticReopen{turn}", heard=True)
         list_opens_every_time()
     elif shard == "menu":
-        keys_fixture(chat_list_soft_keys, the_menu_in_a_chat, hide_conversation_roundtrip)
+        keys_fixture(chat_list_soft_keys, the_menu_in_a_chat)
+    elif shard == "hide":
+        keys_fixture(hide_conversation_roundtrip)
     elif shard == "keys":
         keys_fixture(short_and_long_ok, pasting_from_the_menu, a_new_message, ok_with_the_shomer_keyboard)
     elif shard in ("password-initial", "password-changes", "password-lockout", "keywords", "schedules"):
