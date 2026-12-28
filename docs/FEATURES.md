@@ -19,7 +19,7 @@
 | Picture viewer + zoom | `ui/MediaViewerActivity.kt` |
 | Save to gallery/Downloads/SD | `ui/Saver.kt` (+ MMS settings switch) |
 | Scheduled send, locked messages, recycle bin | `Repo` (alarms), entity flags |
-| Blocked keywords (modes, numbers, case) | `KeywordEntity`, Advanced settings |
+| Blocked keywords (modes, numbers, case) | `KeywordEntity`, Settings → Whitelist and blacklist (password-protected) |
 | Backup/restore | `data/BackupHelper.kt` (see BACKUP-FORMAT) |
 | Diagnostics ring buffer | `util/DiagLog` (Settings → export log) |
 

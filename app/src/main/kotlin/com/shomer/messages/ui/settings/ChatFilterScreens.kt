@@ -36,6 +36,10 @@ abstract class LockedListActivity : SimpleListActivity() {
 
     abstract fun loadUnlocked()
 
+    /** Protected operations and late callbacks must belong to a live unlocked screen. */
+    protected fun hasUnlockedScreen(): Boolean =
+        unlocked && this in shown && !isFinishing && !isDestroyed
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         open += this
@@ -50,13 +54,14 @@ abstract class LockedListActivity : SimpleListActivity() {
 
     final override fun load() {
         if (isFinishing || this !in shown) return
-        if (unlocked) {
+        if (hasUnlockedScreen()) {
             binding.root.visibility = View.VISIBLE
             loadUnlocked()
         } else if (!asking) {
             asking = true
             ChatFilterPassword.ask(this, onCancel = { finish() }) {
                 asking = false
+                if (isFinishing || isDestroyed || this !in shown) return@ask
                 unlocked = true
                 load()
             }
@@ -90,7 +95,7 @@ abstract class LockedListActivity : SimpleListActivity() {
 /** Whitelist / blacklist of chats: mode, the two lists, the switches and what was left out. */
 class ChatFilterActivity : LockedListActivity() {
 
-    private enum class Row { MODE, WHITELIST, BLACKLIST, CODES, CONTACTS, FILTERED, PASSWORD }
+    private enum class Row { MODE, WHITELIST, BLACKLIST, KEYWORDS, CODES, CONTACTS, FILTERED, PASSWORD }
 
     private val adapter = RowAdapter<Row>(::open)
 
@@ -112,6 +117,7 @@ class ChatFilterActivity : LockedListActivity() {
                 if (mode == ChatFilter.WHITELIST) getString(R.string.cf_mode_whitelist_sub) else getString(modeLabel(mode)))
             rows += BoundSettingsRow(Row.WHITELIST, getString(R.string.cf_whitelist), chats(prefs.chatWhitelist.size))
             rows += BoundSettingsRow(Row.BLACKLIST, getString(R.string.cf_blacklist), chats(prefs.chatBlacklist.size))
+            rows += BoundSettingsRow(Row.KEYWORDS, getString(R.string.keywords_title), getString(R.string.cf_keywords_sub))
             if (mode == ChatFilter.WHITELIST) {
                 rows += BoundSettingsRow(Row.CODES, getString(R.string.cf_codes),
                     onOff(prefs.chatFilterCodes, R.string.cf_codes_sub))
@@ -142,10 +148,12 @@ class ChatFilterActivity : LockedListActivity() {
     }
 
     private fun open(row: Row) {
+        if (!hasUnlockedScreen()) return
         when (row) {
             Row.MODE -> pickMode()
             Row.WHITELIST, Row.BLACKLIST -> startActivity(Intent(this, ChatFilterListActivity::class.java)
                 .putExtra(ChatFilterListActivity.EXTRA_WHITELIST, row == Row.WHITELIST))
+            Row.KEYWORDS -> startActivity(Intent(this, KeywordsActivity::class.java))
             Row.CODES -> edit { repo.toggleChatFilterCodes() }
             Row.CONTACTS -> edit { repo.toggleChatFilterContacts() }
             Row.FILTERED -> startActivity(Intent(this, FilteredChatsActivity::class.java))

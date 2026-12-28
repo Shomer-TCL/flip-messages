@@ -162,6 +162,7 @@ def main():
     time.sleep(3)
     the_keys()
     whitelist_password()
+    protected_keywords()
     whitelist_and_blacklist()
     each_on_its_own(the_chats_own_menu, a_settings_file, clearing_the_data)
 
@@ -697,7 +698,8 @@ def dpad_to(text, press=True):
 PASSWORD = "2580"
 ASKS = "Whitelist password"
 # Words that are on the locked screens themselves, never on the pop-up in front of them.
-INSIDE = ("Which chats to show", "Add a number or contact", "Change password", "Nothing here")
+INSIDE = ("Which chats to show", "Add a number or contact", "Change password",
+          "Nothing here", "Blocked keywords", "Add keyword")
 
 
 def open_filter_screen(name="ChatFilterActivity", *extras):
@@ -881,6 +883,64 @@ def whitelist_password():
     log = adb("logcat", "-d")
     assert "shomer7" not in "".join(l for l in log.splitlines(True) if "input" not in l), "the password is in the log"
     print("PASS: the app's files hold only a salted hash, and the log holds no password", flush=True)
+
+
+def protected_keywords():
+    """Keyword management uses the same password, not the old unprotected list."""
+    keyword = "SyntheticProtectedKeyword"
+    app_settings("Blocked & hidden")
+    # Both remaining items fit on the Flip 2; the old rule editor is gone.
+    shown = on_screen()
+    assert "Blocked words" not in shown and "Blocked keywords" not in shown, shown
+
+    app_settings("Whitelist and blacklist")
+    asked()
+    type_password(PASSWORD)
+    note("Which chats to show")
+    dpad_to("Blocked keywords")
+    wait_for("keyword editor inside the unlocked group",
+             lambda: "KeywordsActivity" in resumed_activity() and "Add keyword" in on_screen())
+    assert ASKS not in on_screen(), "a second password was required inside the same protected group"
+    assert keyword not in on_screen(), "the synthetic rule must not exist before this test"
+    added = False
+    try:
+        dpad_to("Add keyword")
+        shell("input", "text", keyword)
+        dpad_to("Add")
+        added = True
+        note(keyword)
+        dpad_to(keyword)
+        dpad_to("Case sensitive: off")
+        wait_for("changed keyword case option", lambda: keyword in on_screen() and "Aa" in on_screen())
+
+        # Root can explicitly start a non-exported activity in this disposable
+        # emulator; even this route must not reveal its rule without the password.
+        open_filter_screen("KeywordsActivity")
+        asked()
+        assert keyword not in on_screen(), "the rule appeared before authentication"
+        type_password("9999")
+        note("Wrong password")
+        assert keyword not in on_screen(), "an incorrect password revealed the rule"
+        key("BACK")
+        wait_for("keyword screen closed", lambda: "KeywordsActivity" not in resumed_activity())
+        filter_screen("KeywordsActivity")
+        note(keyword)
+        assert "Aa" in on_screen(), "the authenticated rule did not retain its setting"
+    finally:
+        if added:
+            # Remove exactly our fixture and leave the original filter mode and
+            # rules unchanged for the remaining smoke suite.
+            if "KeywordsActivity" not in resumed_activity() or keyword not in on_screen():
+                filter_screen("KeywordsActivity")
+            if keyword in on_screen():
+                dpad_to(keyword)
+                dpad_to("Remove")
+                note("Remove keyword")
+                dpad_to("Remove")
+                wait_for("synthetic keyword removed", lambda:
+                         "KeywordsActivity" in resumed_activity() and "Add keyword" in on_screen()
+                         and keyword not in on_screen())
+    print("PASS: blocked keywords are password-protected; normal add/edit/remove and direct launch work", flush=True)
 
 
 def change_with_digits():

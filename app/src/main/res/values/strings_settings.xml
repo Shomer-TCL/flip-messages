@@ -48,7 +48,7 @@
     <string name="st_softkeys_dpad_sum">Arrows can move onto the bar</string>
 
     <string name="st_blocked">Blocked &amp; hidden</string>
-    <string name="st_blocked_sum">Blocked messages, words, hidden chats</string>
+    <string name="st_blocked_sum">Blocked messages and hidden chats</string>
     <string name="st_blocked_words">Blocked words</string>
     <string name="st_hidden_chats">Hidden chats</string>
 
@@ -99,7 +99,7 @@
 
     <!-- whitelist / blacklist of chats -->
     <string name="cf_title">Whitelist and blacklist</string>
-    <string name="cf_summary">Choose which chats show up and ring</string>
+    <string name="cf_summary">Choose allowed chats and blocked keywords</string>
     <string name="cf_mode">Which chats to show</string>
     <string name="cf_mode_off">All chats (off)</string>
     <string name="cf_mode_whitelist">Only the whitelist</string>
@@ -107,6 +107,7 @@
     <string name="cf_mode_blacklist">All but the blacklist</string>
     <string name="cf_whitelist">Whitelist</string>
     <string name="cf_blacklist">Blacklist</string>
+    <string name="cf_keywords_sub">Choose which words to block</string>
     <string name="cf_filtered">Filtered chats</string>
     <string name="cf_codes">Allow verification codes</string>
     <string name="cf_codes_sub">login codes from any number still show and ring</string>

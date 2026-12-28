@@ -30,7 +30,7 @@ object NumberListPicker {
         titleRes: Int,
         initial: List<String>,
         onDone: (List<String>) -> Unit
-    ) {
+    ): android.app.AlertDialog {
         val dp = { v: Int -> (v * activity.resources.displayMetrics.density).toInt() }
         val chosen = ArrayList(initial.filter { it.isNotBlank() })
         var contacts: List<ContactsHelper.Contact> = emptyList()
@@ -214,5 +214,6 @@ object NumberListPicker {
             for ((number, view) in chosenLabels) view.text = labelFor(number)
             refreshSuggestions(input.text?.toString().orEmpty(), contactsJustLoaded = true)
         }
+        return dialog
     }
 }

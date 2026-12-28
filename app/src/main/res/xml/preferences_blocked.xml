@@ -9,10 +9,6 @@
         android:title="@string/open_blocked_pref" />
     <Preference
         app:iconSpaceReserved="false"
-        android:key="open_keywords"
-        android:title="@string/st_blocked_words" />
-    <Preference
-        app:iconSpaceReserved="false"
         android:key="open_hidden"
         android:title="@string/st_hidden_chats" />
     <Preference

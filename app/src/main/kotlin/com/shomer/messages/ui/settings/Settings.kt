@@ -7,7 +7,6 @@ import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.EditText
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
@@ -20,7 +19,6 @@ import com.shomer.messages.data.BackupHelper
 import com.shomer.messages.data.BinRow
 import com.shomer.messages.data.ChangeBus
 import com.shomer.messages.data.ConversationEntity
-import com.shomer.messages.data.KeywordEntity
 import com.shomer.messages.data.Repo
 import com.shomer.messages.databinding.ActivityListBinding
 import com.shomer.messages.databinding.ItemSuggestionBinding
@@ -150,7 +148,6 @@ class SettingsActivity : BaseActivity() {
             findPreference<Preference>("open_storage")?.summary = "SIM messages, saved files and retention"
 
 
-            find("open_keywords") { startActivity(Intent(requireContext(), KeywordsActivity::class.java)) }
             find("open_blocked") { startActivity(Intent(requireContext(), BlockedMessagesActivity::class.java)) }
             find("open_sim_messages") { startActivity(Intent(requireContext(), com.shomer.messages.ui.SimMessagesActivity::class.java)) }
             find("open_bin") { startActivity(Intent(requireContext(), RecycleBinActivity::class.java)) }
@@ -1330,126 +1327,6 @@ internal class RowAdapter<T : Any>(
         holder.itemView.setOnClickListener(null)
         holder.itemView.onFocusChangeListener = null
         super.onViewRecycled(holder)
-    }
-}
-
-// ============================== Keywords ==============================
-
-class KeywordsActivity : SimpleListActivity() {
-
-    private val adapter = RowAdapter<KeywordEntity>(::keywordOptions)
-
-    override fun titleRes(): Int = R.string.keywords_title
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        binding.list.adapter = adapter
-        binding.btnAction.visibility = View.VISIBLE
-        binding.btnAction.setText(R.string.add_keyword)
-        binding.btnAction.setOnClickListener { addKeyword() }
-    }
-
-    override fun load() {
-        lifecycleScope.launch {
-            val items = repo.db.keywords().all()
-            adapter.submit(items.map { BoundSettingsRow(it, it.keyword, keywordSubtitle(it)) })
-            setEmpty(items.isEmpty())
-        }
-    }
-
-    private fun addKeyword() {
-        val input = EditText(this)
-        DsmsAlertBuilder(this)
-            .setTitle(R.string.add_keyword)
-            .setView(input)
-            .setPositiveButton(R.string.add) { _, _ ->
-                val k = input.text?.toString()?.trim().orEmpty()
-                if (k.isNotBlank()) {
-                    lifecycleScope.launch {
-                        repo.db.keywords().insert(KeywordEntity(keyword = k))
-                        load()
-                    }
-                }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-    }
-
-    private fun keywordSubtitle(k: KeywordEntity): String {
-        val numberCount = k.numbers.split(',', ';', '\n')
-            .map { it.trim() }.count { it.isNotBlank() }
-        val mode = when (k.mode) {
-            1 -> getString(R.string.kw_sub_non_contacts)
-            3 -> getString(R.string.kw_sub_only, numberCount)
-            else -> getString(R.string.kw_sub_everyone) // 0 and legacy 2
-        }
-        val withAllow = if (k.mode != 3 && numberCount > 0)
-            "$mode \u00B7 " + getString(R.string.kw_sub_allows, numberCount)
-        else mode
-        return if (k.caseSensitive) "$withAllow \u00B7 Aa" else withAllow
-    }
-
-    private fun keywordOptions(k: KeywordEntity) {
-        val caseLabel = getString(
-            if (k.caseSensitive) R.string.kw_case_on else R.string.kw_case_off
-        )
-        val options = arrayOf(
-            getString(R.string.kw_mode_everyone),
-            getString(R.string.kw_mode_non_contacts),
-            getString(R.string.kw_mode_only),
-            getString(R.string.kw_mode_except),
-            caseLabel,
-            getString(R.string.remove)
-        )
-        DsmsAlertBuilder(this)
-            .setTitle(k.keyword)
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> saveKeyword(k.copy(mode = 0))
-                    1 -> saveKeyword(k.copy(mode = 1))
-                    2 -> pickNumbers(k, 3)
-                    3 -> {
-                        // ALLOWED numbers: an exception layered on the current
-                        // mode (block-everyone or block-non-contacts stays);
-                        // from block-specific mode, block-everyone is the base
-                        val base = if (k.mode == 3) 0 else k.mode
-                        pickNumbers(k, base)
-                    }
-                    4 -> saveKeyword(k.copy(caseSensitive = !k.caseSensitive))
-                    5 -> confirmRemove(k)
-                }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-    }
-
-    private fun pickNumbers(k: KeywordEntity, mode: Int) {
-        val current = k.numbers.split(',', ';', '\n')
-            .map { it.trim() }.filter { it.isNotBlank() }
-        com.shomer.messages.ui.NumberListPicker.show(
-            this,
-            if (mode == 3) R.string.kw_mode_only else R.string.kw_mode_except,
-            current
-        ) { picked ->
-            saveKeyword(k.copy(mode = mode, numbers = picked.joinToString(",")))
-        }
-    }
-
-    private fun saveKeyword(k: KeywordEntity) {
-        lifecycleScope.launch {
-            repo.db.keywords().update(k)
-            load()
-        }
-    }
-
-    private fun confirmRemove(k: KeywordEntity) {
-        DsmsAlertBuilder(this)
-            .setMessage(getString(R.string.remove_keyword_confirm, k.keyword))
-            .setPositiveButton(R.string.remove) { _, _ ->
-                lifecycleScope.launch { repo.db.keywords().delete(k.id); load() }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
     }
 }
 
