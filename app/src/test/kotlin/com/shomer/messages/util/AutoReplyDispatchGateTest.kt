@@ -21,7 +21,7 @@ class AutoReplyDispatchGateTest {
         assertTrue(AutoReplyDispatchGate.withinCooldown(1000, 999, 10_000))
     }
 
-    @Test fun onlyEvidenceAfterTheOutboxInsertCanConsumeQuotaOrRotate() {
+    @Test fun onlyDurableCarrierHandoffCanConsumeQuotaOrRotate() {
         val policy = source("kotlin/com/shomer/messages/util/AutoReply.kt")
         val repo = source("kotlin/com/shomer/messages/data/Repo.kt")
         val decision = policy.substringAfter("internal fun decide(").substringBefore("internal fun arm(")
@@ -44,7 +44,10 @@ class AutoReplyDispatchGateTest {
         val consume = acceptedSetter.indexOf("if (value != null) runCatching { durableAcceptance(value) }")
         assertTrue(storeId >= 0 && consume > storeId)
         assertTrue(repo.contains("durableArm = { check(AutoReply.arm(prefs, action)) }"))
-        assertTrue(repo.contains("AutoReply.recordAccepted(prefs, action)"))
+        val handoff = repo.substringAfter("internal suspend fun dispatchHandoff(").substringBefore("private fun dispatchStatus")
+        assertTrue(handoff.indexOf("db.dispatches().startHandoff(") in 0 until
+            handoff.indexOf("AutoReply.recordAccepted("))
+        assertTrue(handoff.indexOf("AutoReply.recordAccepted(") in 0 until handoff.indexOf("transport()"))
         val queue = repo.substringAfter("private suspend fun queueText(").substringBefore("private suspend fun queueAttachment(")
         val armAt = queue.indexOf("evidence?.started = true")
         val insertAt = queue.indexOf("db.messages().insert(msg)")

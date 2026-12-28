@@ -129,7 +129,9 @@ object ConvoMenus {
             // Leaving the main list deserves one question; coming back does not.
             if (white == on) DsmsAlertBuilder(activity)
                 .setTitle(label)
-                .setMessage(if (white) R.string.cf_leave_white_confirm else R.string.cf_leave_confirm)
+                .setMessage(if (white && com.shomer.messages.util.Prefs.get(activity).chatFilterContacts)
+                    R.string.cf_leave_white_contacts_confirm else if (white) R.string.cf_leave_white_confirm
+                    else R.string.cf_leave_confirm)
                 .setPositiveButton(if (white) R.string.remove else R.string.add) { _, _ -> apply() }
                 .setNegativeButton(android.R.string.cancel, null)
                 .show()

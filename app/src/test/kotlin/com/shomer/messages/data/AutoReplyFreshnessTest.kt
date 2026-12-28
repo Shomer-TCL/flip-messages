@@ -19,8 +19,12 @@ class AutoReplyFreshnessTest {
         val path = "kotlin/com/shomer/messages/data/Repo.kt"
         val repo = listOf(File("src/main/$path"), File("app/src/main/$path")).first { it.isFile }.readText()
         val callback = repo.substringAfter("fun maybeAutoReply(").substringBefore("private fun sameAutoReplySource")
-        assertTrue(callback.indexOf("val receivedAt = android.os.SystemClock.elapsedRealtime()") in
-            0 until callback.indexOf("scope.launch"))
+        val receiverPath = "kotlin/com/shomer/messages/sms/Receivers.kt"
+        val receiver = listOf(File("src/main/$receiverPath"), File("app/src/main/$receiverPath")).first { it.isFile }.readText()
+        assertTrue(receiver.indexOf("val receivedAt = android.os.SystemClock.elapsedRealtime()") in
+            0 until receiver.indexOf("goAsync()"))
+        assertTrue(callback.contains("ticket.ready("))
+        assertTrue(callback.contains("AutoReplyAlarm.schedule("))
         assertTrue(callback.contains("autoReplyFresh = ::isFresh"))
         val queue = repo.substringAfter("private suspend fun queueText(").substringBefore("private suspend fun queueAttachment")
         val arm = queue.indexOf("evidence?.started = true")
@@ -30,5 +34,8 @@ class AutoReplyFreshnessTest {
         assertTrue(inTransaction.indexOf("val inserted = insertOutbox()") in
             0 until inTransaction.indexOf("throw StaleAutoReply()"))
         assertTrue(queue.indexOf("evidence?.acceptedId = id") > queue.indexOf("catch (_: StaleAutoReply)"))
+        assertTrue(queue.contains("Sender.sendSmsAwaitHandoff("))
+        assertTrue(queue.contains("Sender.sendMmsAwaitHandoff("))
+        assertTrue(queue.contains("recoverOutgoingMessage(id)"))
     }
 }

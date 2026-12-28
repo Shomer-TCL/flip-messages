@@ -82,26 +82,32 @@ object Sender {
     /** Broadcast/single SMS: one provider outbox row + one system send per recipient. */
     fun sendSmsToAll(context: Context, messageId: Long, text: String, addresses: List<String>) {
         val app = context.applicationContext
+        Repo.get(app).scope.launch { sendSmsAwaitHandoff(app, messageId, text, addresses) }
+    }
+
+    /** Await preparation and the actual carrier call, not carrier delivery.
+     * The automatic-reply receiver keeps its short wake lease through here. */
+    internal suspend fun sendSmsAwaitHandoff(context: Context, messageId: Long, text: String,
+                                             addresses: List<String>) {
+        val app = context.applicationContext
         val repo = Repo.get(app)
-        repo.scope.launch {
-            val targets = addresses.map { PhoneNumberUtils.stripSeparators(it).orEmpty() }
-                .distinct()
-            val token = repo.beginDispatch(messageId, targets, mms = false) ?: return@launch
-            val subscription = repo.db.messages().byId(messageId)?.subId ?: return@launch
-            if (!canUseSubscription(app, subscription)) {
-                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
-                return@launch
-            }
-            for (target in targets) {
-                try {
-                    if (!sendSmsSingle(app, repo, messageId, token, text, target, subscription)) {
-                        repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
-                    }
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    repo.onDispatchResult(messageId, target, token, 0, false, submissionUnknown = true)
+        val targets = addresses.map { PhoneNumberUtils.stripSeparators(it).orEmpty() }
+            .distinct()
+        val token = repo.beginDispatch(messageId, targets, mms = false) ?: return
+        val subscription = repo.db.messages().byId(messageId)?.subId ?: return
+        if (!canUseSubscription(app, subscription)) {
+            for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
+            return
+        }
+        for (target in targets) {
+            try {
+                if (!sendSmsSingle(app, repo, messageId, token, text, target, subscription)) {
+                    repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                repo.onDispatchResult(messageId, target, token, 0, false, submissionUnknown = true)
             }
         }
     }
@@ -176,23 +182,27 @@ object Sender {
         addresses: List<String>, attachments: List<Triple<String, String, String>>
     ) {
         val app = context.applicationContext
+        Repo.get(app).scope.launch { sendMmsAwaitHandoff(app, messageId, text, addresses, attachments) }
+    }
+
+    internal suspend fun sendMmsAwaitHandoff(context: Context, messageId: Long, text: String,
+                                            addresses: List<String>, attachments: List<Triple<String, String, String>>) {
+        val app = context.applicationContext
         val repo = Repo.get(app)
-        repo.scope.launch {
-            val m = repo.db.messages().byId(messageId) ?: return@launch
-            val convo = repo.db.conversations().byId(m.convoId) ?: return@launch
-            val previous = repo.db.dispatches().forMessage(messageId)
-            val broadcast = m.address.contains('|') && if (previous.isEmpty())
-                (m.dispatchMode.takeIf { it >= 0 } ?: convo.groupMode) == com.shomer.messages.data.GroupMode.BROADCAST
-                else previous.all { it.target.isNotEmpty() }
-            val targets = if (broadcast) addresses.distinct() else listOf("")
-            val token = repo.beginDispatch(messageId, targets, mms = true) ?: return@launch
-            val subscription = m.subId
-            if (!canUseSubscription(app, subscription)) {
-                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
-                return@launch
-            }
-            prepareMms(app, repo, messageId, token, text, addresses, targets, broadcast, attachments, subscription)
+        val m = repo.db.messages().byId(messageId) ?: return
+        val convo = repo.db.conversations().byId(m.convoId) ?: return
+        val previous = repo.db.dispatches().forMessage(messageId)
+        val broadcast = m.address.contains('|') && if (previous.isEmpty())
+            (m.dispatchMode.takeIf { it >= 0 } ?: convo.groupMode) == com.shomer.messages.data.GroupMode.BROADCAST
+            else previous.all { it.target.isNotEmpty() }
+        val targets = if (broadcast) addresses.distinct() else listOf("")
+        val token = repo.beginDispatch(messageId, targets, mms = true) ?: return
+        val subscription = m.subId
+        if (!canUseSubscription(app, subscription)) {
+            for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
+            return
         }
+        prepareMms(app, repo, messageId, token, text, addresses, targets, broadcast, attachments, subscription)
     }
 
     private suspend fun prepareMms(

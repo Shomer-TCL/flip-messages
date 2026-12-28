@@ -270,7 +270,12 @@ class ChatFilterListActivity : LockedListActivity() {
     private fun entryOptions(entry: String) {
         DsmsAlertBuilder(this)
             .setItems(arrayOf(getString(if (whitelist) R.string.cf_remove_white else R.string.cf_remove_black))) { _, _ ->
-                edit { repo.changeChatList(whitelist, listOf(entry), add = false) }
+                fun remove() = edit { repo.changeChatList(whitelist, listOf(entry), add = false) }
+                if (whitelist && prefs.chatFilterMode == ChatFilter.WHITELIST && prefs.chatFilterContacts) {
+                    DsmsAlertBuilder(this).setMessage(R.string.cf_leave_white_contacts_confirm)
+                        .setPositiveButton(R.string.remove) { _, _ -> remove() }
+                        .setNegativeButton(android.R.string.cancel, null).show()
+                } else remove()
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()

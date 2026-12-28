@@ -23,6 +23,7 @@ class SmsDeliverReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (!UserStorage.isUnlocked(context)) return
         if (intent.action != Telephony.Sms.Intents.SMS_DELIVER_ACTION) return
+        val receivedAt = android.os.SystemClock.elapsedRealtime()
         // Reports without an app-issued part/attempt callback lack enough
         // identity to update a message safely. Do not ingest them as texts.
         val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent)
@@ -61,13 +62,12 @@ class SmsDeliverReceiver : BroadcastReceiver() {
         val repo = Repo.get(context)
         repo.scope.launch {
             try {
-                val result = repo.receiveSms(address, body, date, subId, sentAt, pduDigest)
+                val result = repo.receiveSms(address, body, date, subId, sentAt, pduDigest, receivedAt)
                 if (result != null) {
                     val (msg, convo) = result
                     if (!msg.blockedByKeyword) {
-                        NotificationHelper.notifyMessage(context, convo, msg)
+                        runCatching { NotificationHelper.notifyMessage(context, convo, msg) }
                     }
-                    repo.maybeAutoReply(convo, msg)
                 }
             } finally {
                 pending.finish()
@@ -96,6 +96,8 @@ class MmsReceiver : MmsReceivedReceiver() {
 
     override fun onMessageReceived(context: Context, messageUri: Uri) {
         val repo = Repo.get(context)
+        // The legacy engine callback lacks an exact authenticated automatic
+        // download attempt. It may notify/archive, but cannot auto-send.
         repo.scope.launch { repo.notePersistedIncomingMms(messageUri, newArrival = true) }
     }
 

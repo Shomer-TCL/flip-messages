@@ -302,6 +302,7 @@ class MmsPushReceiver : BroadcastReceiver() {
     class DownloadResultReceiver : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action?.startsWith(ACTION_PREFIX) != true) return
+            val receivedAt = android.os.SystemClock.elapsedRealtime()
             if (!com.shomer.messages.util.UserStorage.isUnlocked(context) || !ownsSmsRole(context)) return
             val transaction = intent.getStringExtra(MmsReceivedReceiver.EXTRA_TRANSACTION_ID) ?: return
             val path = intent.getStringExtra(MmsReceivedReceiver.EXTRA_FILE_PATH) ?: return
@@ -365,7 +366,8 @@ class MmsPushReceiver : BroadcastReceiver() {
                     // and its lease recoverable until ingestion has run.
                     if (repo.notePersistedIncomingMms(target,
                         manualDownload = MmsDownloadPolicy.matchesManualResult(attempt, token),
-                        expectedParts = pdu.body?.partsNum ?: 0, newArrival = true) && removeVerifiedStub(app, exact)) {
+                        expectedParts = pdu.body?.partsNum ?: 0, newArrival = true,
+                        liveReceivedAt = receivedAt) && removeVerifiedStub(app, exact)) {
                         clear(app, exact, token)
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {

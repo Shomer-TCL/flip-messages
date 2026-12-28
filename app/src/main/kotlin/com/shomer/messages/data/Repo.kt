@@ -12,6 +12,7 @@ import android.provider.Telephony
 import androidx.room.withTransaction
 import android.telephony.SmsManager
 import com.shomer.messages.sms.ScheduledSendReceiver
+import com.shomer.messages.sms.AutoReplyAlarm
 import com.shomer.messages.sms.MmsPushReceiver
 import com.shomer.messages.sms.Sender
 import com.shomer.messages.util.ContactsHelper
@@ -620,14 +621,16 @@ class Repo private constructor(private val context: Context) {
     internal suspend fun withRestoreSmsWrite(write: () -> Unit) = smsInsertMutex.withLock { write() }
 
     suspend fun receiveSms(
-        address: String, body: String, date: Long, subId: Int, sentAt: Long = 0L, pduDigest: String? = null
+        address: String, body: String, date: Long, subId: Int, sentAt: Long = 0L, pduDigest: String? = null,
+        liveReceivedAt: Long? = null
     ): Pair<MessageEntity, ConversationEntity>? = withContext(Dispatchers.IO) {
         if (isNumberBlocked(address)) return@withContext null
-        smsInsertMutex.withLock { receiveSmsLocked(address, body, date, subId, sentAt, pduDigest) }
+        smsInsertMutex.withLock { receiveSmsLocked(address, body, date, subId, sentAt, pduDigest, liveReceivedAt) }
     }
 
     private suspend fun receiveSmsLocked(
-        address: String, body: String, date: Long, subId: Int, sentAt: Long, pduDigest: String?
+        address: String, body: String, date: Long, subId: Int, sentAt: Long, pduDigest: String?,
+        liveReceivedAt: Long?
     ): Pair<MessageEntity, ConversationEntity>? {
         var localStoreReady = true
         try {
@@ -707,6 +710,9 @@ class Repo private constructor(private val context: Context) {
                 msg.copy(id = inserted) to convo
             }
         }
+        // A committed live arrival, not notification/retention work, owns the
+        // bounded auto-reply ticket. Imported rows never pass a live timestamp.
+        if (liveReceivedAt != null) maybeAutoReply(accepted.second, accepted.first, liveReceivedAt)
         com.shomer.messages.ui.IncomingArrivals.record(context)
         extractElements(accepted.first.id, body)
         refreshConversation(accepted.second.id)
@@ -729,7 +735,8 @@ class Repo private constructor(private val context: Context) {
         val text: String,
         val blocked: Boolean,
         val configuration: Map<String, *>,
-        val fresh: () -> Boolean
+        val fresh: () -> Boolean,
+        val action: AutoReply.Decision
     )
     private val autoReplyPermits = HashMap<Long, AutoReplyPermit>() // chatFilterMutex owns it
 
@@ -746,88 +753,136 @@ class Repo private constructor(private val context: Context) {
     private fun replyIsBlocked(convo: ConversationEntity): Boolean =
         !policy().allows(convo.addressList(), isContact = ::isLiveContact)
 
-    /** Re-evaluate live source before insert and again at actual handoff. */
-    fun maybeAutoReply(convo: ConversationEntity, msg: MessageEntity) {
-        val receivedAt = android.os.SystemClock.elapsedRealtime()
-        scope.launch {
-            try {
-                val prefs = Prefs.get(context)
-                val blocked = replyIsBlocked(convo)
-                if (msg.blockedByKeyword || AutoReply.senderForReply(prefs, convo, msg, blocked) == null ||
-                    !Sender.canUseSubscription(context, msg.subId)) return@launch
-                val requestedSender = AutoReply.senderForReply(prefs, convo, msg, blocked) ?: return@launch
-                val configuration = autoReplyConfiguration(prefs, requestedSender)
-                val delayMs = (AutoReply.delaySeconds(prefs, blocked).toLong() * 1000L)
-                    .coerceIn(0, AutoReplyFreshness.MAX_CONFIGURED_DELAY_MS)
-                fun isFresh() = AutoReplyFreshness.canAccept(receivedAt, android.os.SystemClock.elapsedRealtime(), delayMs)
-                if (delayMs > 0) kotlinx.coroutines.delay(delayMs)
-                autoReplyMutex.withLock {
-                    if (!isFresh()) return@withLock
-                    val live = db.messages().byId(msg.id) ?: return@withLock
-                    val current = db.conversations().byId(convo.id) ?: return@withLock
-                    if (!sameAutoReplySource(msg, live) || live.convoId != current.id || live.deletedAt != null ||
-                        live.isMine || live.blockedByKeyword || current.hidden || NotesChat.isNotes(current) ||
-                        current.isGroup != convo.isGroup || !current.matchesForwardTarget(convo) ||
-                        db.messages().newestForAutoReply(current.id)?.id != live.id || replyIsBlocked(current) != blocked ||
-                        !Sender.canUseSubscription(context, live.subId)) return@withLock
-                    val sender = AutoReply.senderForReply(prefs, current, live, blocked) ?: return@withLock
-                    if (sender != requestedSender || autoReplyConfiguration(prefs, sender) != configuration ||
-                        isNumberBlocked(sender) || matchesKeyword(live.body, sender)) return@withLock
-                    val destination = if (current.isGroup) getOrCreateConversation(listOf(sender)) else current
-                    if (destination.isGroup || destination.hidden || NotesChat.isNotes(destination) ||
-                        (!blocked && !outgoingAllowed(destination, listOf(sender), live.subId))) return@withLock
-                    val action = AutoReply.decide(prefs, current, live, blocked) ?: return@withLock
-                    val permit = AutoReplyPermit(live, current, destination, sender, action.text,
-                        blocked, configuration, ::isFresh)
-                    val evidence = ForwardWriteEvidence(
-                        durableArm = { check(AutoReply.arm(prefs, action)) },
-                        durableAcceptance = {
-                            if (!AutoReply.recordAccepted(prefs, action)) {
-                                com.shomer.messages.util.DiagLog.log(context, "auto-reply",
-                                    "outbox committed; quota write unconfirmed")
-                            }
-                        }
-                    )
-                    queueText(destination.id, action.text, null, requiredLine = live.subId,
-                        exactRecipient = sender, explainBlocked = false, forwardTarget = destination,
-                        evidence = evidence, autoReplyFresh = ::isFresh, autoReplyPermit = permit,
-                        autoReplyAdmission = {
-                            val latest = db.messages().byId(live.id)
-                            val source = db.conversations().byId(current.id)
-                            val target = db.conversations().byId(destination.id)
-                            latest != null && source != null && target != null &&
-                                sameAutoReplySource(msg, latest) && !source.hidden && !NotesChat.isNotes(source) &&
-                                source.isGroup == current.isGroup && source.matchesForwardTarget(current) &&
-                                replyIsBlocked(source) == blocked &&
-                                !target.isGroup && !target.hidden && !NotesChat.isNotes(target) && target.matchesForwardTarget(destination) &&
-                                target.addressList().singleOrNull()?.let(AutoReply::key) == AutoReply.key(sender) &&
-                                AutoReply.senderForReply(prefs, source, latest, blocked) == sender &&
-                                db.messages().newestForAutoReply(source.id)?.id == latest.id &&
-                                !db.messages().hasOutboundAfter(source.id, target.id, latest.id, latest.date) &&
-                                chooseOutgoingLine(latest.subId, explain = false) == latest.subId &&
-                                !isNumberBlocked(sender) && !matchesKeyword(latest.body, sender) &&
-                                autoReplyConfiguration(prefs, sender) == configuration &&
-                                AutoReply.decide(prefs, source, latest, blocked) == action
-                        })
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                com.shomer.messages.util.DiagLog.log(
-                    context, "auto-reply", "send failed: ${e.javaClass.simpleName}")
+    private fun autoReplyReject(blocked: Boolean, reason: String) {
+        com.shomer.messages.util.DiagLog.log(context, "auto-reply",
+            "${if (blocked) "blocked" else "normal"} skipped: $reason")
+    }
+
+    private fun autoReplySourceProof(convo: ConversationEntity, msg: MessageEntity): String =
+        com.shomer.messages.util.AutoReplyDispatchGate.token(
+            convo.id, convo.convoKey, convo.addresses, convo.groupMode, convo.isGroup, convo.hidden,
+            msg.id, msg.convoId, msg.address, msg.body, msg.date, msg.subId, msg.isMms,
+            msg.telephonyId, msg.providerFingerprint, msg.inboundPduDigest)
+
+    /** Synchronous ticket registration while the exact incoming broadcast
+     * still owns the delivery. Never reconstruct this authorization from DB
+     * recovery, and never store the original body/address/reply in an alarm. */
+    private fun maybeAutoReply(convo: ConversationEntity, msg: MessageEntity, receivedAt: Long) {
+        try {
+            val prefs = Prefs.get(context)
+            val blocked = replyIsBlocked(convo)
+            // An allowed contact under an implicit whitelist rule is not a
+            // blocked chat, even when the owner enabled only blocked replies.
+            if (!(if (blocked) prefs.arBlockedEnabled else prefs.arEnabled)) {
+                if (!blocked && prefs.arBlockedEnabled && prefs.chatFilterMode != ChatFilter.OFF)
+                    autoReplyReject(blocked, "chat is allowed by active filter; normal channel off")
+                return
             }
+            val sender = AutoReply.senderForReply(prefs, convo, msg, blocked)
+                ?: return autoReplyReject(blocked, "sender or message ineligible")
+            if (!Sender.canUseSubscription(context, msg.subId)) return autoReplyReject(blocked, "receiving SIM or SMS role unavailable")
+            if (restoreInterlock.restoring) return autoReplyReject(blocked, "restore in progress")
+            val delayMs = AutoReply.delaySeconds(prefs, blocked).toLong() * 1000L
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (!AutoReplyFreshness.canAccept(receivedAt, now, delayMs)) return autoReplyReject(blocked, "ingress deadline expired")
+            AutoReplyAlarm.schedule(context, AutoReplyTicket(java.util.UUID.randomUUID().toString(),
+                msg.id, convo.id, autoReplySourceProof(convo, msg),
+                AutoReplyTicket.configurationProof(autoReplyConfiguration(prefs, sender)),
+                blocked, receivedAt, delayMs, System.currentTimeMillis() - (now - receivedAt),
+                AutoReplyAlarm.bootCount(context)))
+        } catch (e: Exception) {
+            com.shomer.messages.util.DiagLog.log(context, "auto-reply",
+                "could not schedule automatic reply: ${e.javaClass.simpleName}")
         }
     }
 
-    /** Does not use quota decide(): the accepted outbox already recorded that
-     * exact source. It checks live authorization and excludes only itself from
-     * the cancel-if-user-replied check. */
+    /** Both local timer and wake alarm have already consumed the same
+     * durable single-use ticket. Recheck live source and configuration. */
+    internal suspend fun fireAutoReply(ticket: AutoReplyTicket) {
+        try {
+            fun isFresh() = ticket.ready(android.os.SystemClock.elapsedRealtime(),
+                System.currentTimeMillis(), AutoReplyAlarm.bootCount(context)) && !restoreInterlock.restoring
+            val blocked = ticket.blocked
+            if (!isFresh()) return autoReplyReject(blocked, "ticket expired or restore in progress")
+            val prefs = Prefs.get(context)
+            val msg = db.messages().byId(ticket.messageId) ?: return autoReplyReject(blocked, "source removed")
+            val convo = db.conversations().byId(ticket.conversationId) ?: return autoReplyReject(blocked, "chat removed")
+            if (autoReplySourceProof(convo, msg) != ticket.sourceProof) return autoReplyReject(blocked, "source identity changed")
+            val requestedSender = AutoReply.senderForReply(prefs, convo, msg, blocked)
+                ?: return autoReplyReject(blocked, "source no longer eligible")
+            val configuration = autoReplyConfiguration(prefs, requestedSender)
+            if (AutoReplyTicket.configurationProof(configuration) != ticket.configurationProof)
+                return autoReplyReject(blocked, "reply settings changed")
+            autoReplyMutex.withLock {
+                if (!isFresh()) return@withLock autoReplyReject(blocked, "reply deadline expired")
+                val live = db.messages().byId(msg.id) ?: return@withLock autoReplyReject(blocked, "source removed")
+                val current = db.conversations().byId(convo.id) ?: return@withLock autoReplyReject(blocked, "chat removed")
+                if (!sameAutoReplySource(msg, live) || live.convoId != current.id || live.deletedAt != null ||
+                    live.isMine || live.blockedByKeyword || current.hidden || NotesChat.isNotes(current) ||
+                    current.isGroup != convo.isGroup || !current.matchesForwardTarget(convo))
+                    return@withLock autoReplyReject(blocked, "source or chat changed")
+                if (db.messages().newestForAutoReply(current.id)?.id != live.id)
+                    return@withLock autoReplyReject(blocked, "newer message or reply")
+                if (replyIsBlocked(current) != blocked) return@withLock autoReplyReject(blocked, "chat filter changed")
+                if (!Sender.canUseSubscription(context, live.subId))
+                    return@withLock autoReplyReject(blocked, "receiving SIM or SMS role unavailable")
+                val sender = AutoReply.senderForReply(prefs, current, live, blocked)
+                    ?: return@withLock autoReplyReject(blocked, "sender or message no longer eligible")
+                if (sender != requestedSender || autoReplyConfiguration(prefs, sender) != configuration)
+                    return@withLock autoReplyReject(blocked, "sender or reply settings changed")
+                if (isNumberBlocked(sender) || matchesKeyword(live.body, sender))
+                    return@withLock autoReplyReject(blocked, "number or keyword blocked")
+                val destination = if (current.isGroup) getOrCreateConversation(listOf(sender)) else current
+                if (destination.isGroup || destination.hidden || NotesChat.isNotes(destination) ||
+                    (!blocked && !outgoingAllowed(destination, listOf(sender), live.subId)))
+                    return@withLock autoReplyReject(blocked, "destination not eligible")
+                val action = AutoReply.decide(prefs, current, live, blocked)
+                    ?: return@withLock autoReplyReject(blocked, "reply quota, cooldown, or no configured message")
+                val permit = AutoReplyPermit(live, current, destination, sender, action.text,
+                    blocked, configuration, ::isFresh, action)
+                val evidence = ForwardWriteEvidence(
+                    durableArm = { check(AutoReply.arm(prefs, action)) }
+                )
+                val queued = queueText(destination.id, action.text, null, requiredLine = live.subId,
+                    exactRecipient = sender, explainBlocked = false, forwardTarget = destination,
+                    evidence = evidence, autoReplyFresh = ::isFresh, autoReplyPermit = permit,
+                    autoReplyAdmission = {
+                        val latest = db.messages().byId(live.id)
+                        val source = db.conversations().byId(current.id)
+                        val target = db.conversations().byId(destination.id)
+                        latest != null && source != null && target != null &&
+                            sameAutoReplySource(msg, latest) && !source.hidden && !NotesChat.isNotes(source) &&
+                            source.isGroup == current.isGroup && source.matchesForwardTarget(current) &&
+                            replyIsBlocked(source) == blocked &&
+                            !target.isGroup && !target.hidden && !NotesChat.isNotes(target) && target.matchesForwardTarget(destination) &&
+                            target.addressList().singleOrNull()?.let(AutoReply::identity) == AutoReply.identity(sender) &&
+                            AutoReply.senderForReply(prefs, source, latest, blocked) == sender &&
+                            db.messages().newestForAutoReply(source.id)?.id == latest.id &&
+                            !db.messages().hasOutboundAfter(source.id, target.id, latest.id, latest.date) &&
+                            chooseOutgoingLine(latest.subId, explain = false) == latest.subId &&
+                            !isNumberBlocked(sender) && !matchesKeyword(latest.body, sender) &&
+                            autoReplyConfiguration(prefs, sender) == configuration &&
+                            AutoReply.decide(prefs, source, latest, blocked) == action
+                    })
+                if (queued == null) autoReplyReject(blocked, "outbox admission refused")
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            com.shomer.messages.util.DiagLog.log(
+                context, "auto-reply", "send failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /** Does not use quota decide(): the committed source fence already owns
+     * this single-use outbox row. Check live authorization and exclude only
+     * itself from the cancel-if-user-replied check. */
     private suspend fun exactAutoReplyAllowed(m: MessageEntity, target: ConversationEntity,
                                              permit: AutoReplyPermit): Boolean {
         if (!permit.fresh() || m.body != permit.text || m.subId != permit.source.subId ||
             m.blockedAutoReply != permit.blocked || target.hidden || target.isGroup ||
             !target.matchesForwardTarget(permit.destination) ||
-            m.address.split("|").singleOrNull()?.let(AutoReply::key) != AutoReply.key(permit.sender)) return false
+            m.address.split("|").singleOrNull()?.let(AutoReply::identity) != AutoReply.identity(permit.sender)) return false
         val prefs = Prefs.get(context)
         val live = db.messages().byId(permit.source.id) ?: return false
         val source = db.conversations().byId(live.convoId) ?: return false
@@ -852,13 +907,15 @@ class Repo private constructor(private val context: Context) {
     /** True means the exact local payload is complete. A durable callback
      * intent carries the original manual/automatic decision across retries. */
     suspend fun notePersistedIncomingMms(messageUri: Uri, manualDownload: Boolean = false,
-        expectedParts: Int? = null, newArrival: Boolean = false): Boolean {
+        expectedParts: Int? = null, newArrival: Boolean = false, liveReceivedAt: Long? = null): Boolean {
         if (messageUri.scheme != "content" || messageUri.authority != "mms") return false
         val mmsId = messageUri.lastPathSegment?.toLongOrNull()?.takeIf { it > 0 } ?: return false
-        return finishIncomingMms(mmsId, NativeMmsRead.noticeMode(manualDownload, newArrival), expectedParts)
+        return finishIncomingMms(mmsId, NativeMmsRead.noticeMode(manualDownload, newArrival), expectedParts,
+            liveReceivedAt?.takeIf { newArrival && !manualDownload })
     }
 
-    private suspend fun finishIncomingMms(mmsId: Long, callback: Int? = null, expectedParts: Int? = null): Boolean = withContext(Dispatchers.IO) {
+    private suspend fun finishIncomingMms(mmsId: Long, callback: Int? = null, expectedParts: Int? = null,
+        liveReceivedAt: Long? = null): Boolean = withContext(Dispatchers.IO) {
         val source = ProviderMessageIdentity.read(context, true, mmsId) ?: return@withContext false
         if (!source.isIncoming || source.cells["m_type"]?.toIntOrNull() !=
             com.google.android.mms.pdu_alt.PduHeaders.MESSAGE_TYPE_RETRIEVE_CONF ||
@@ -898,11 +955,14 @@ class Repo private constructor(private val context: Context) {
             true
         }
         notice?.let { (msg, convo, mode) ->
+            // Persistent notice claims are not automatic-send credentials.
+            // Only the exact complete, live automatic callback may register.
+            if (callback == NativeMmsRead.NEW_AUTOMATIC && mode == NativeMmsRead.NEW_AUTOMATIC &&
+                liveReceivedAt != null) maybeAutoReply(convo, msg, liveReceivedAt)
             refreshConversation(convo.id, allowTrim = false)
             ChangeBus.ping()
             if (!msg.blockedByKeyword && !NativeMmsRead.manualNotice(mode))
                 com.shomer.messages.notify.NotificationHelper.notifyMessage(context, convo, msg)
-            if (NativeMmsRead.newArrivalNotice(mode)) maybeAutoReply(convo, msg)
         }
         complete
     }
@@ -1968,7 +2028,22 @@ class Repo private constructor(private val context: Context) {
             return null
         } ?: return null
         evidence?.acceptedId = id
-        if (asGroupMms) {
+        if (autoReplyPermit != null) {
+            try {
+                // The bounded wake/receiver lifetime must own actual carrier
+                // handoff, not just the creation of a detached coroutine.
+                if (asGroupMms) Sender.sendMmsAwaitHandoff(context, id, text, addresses, emptyList())
+                else Sender.sendSmsAwaitHandoff(context, id, text, addresses)
+            } catch (e: CancellationException) {
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    chatFilterMutex.withLock { autoReplyPermits.remove(id) }
+                    // PREPARED is interrupted; crossed handoff is unconfirmed.
+                    // Neither can ever automatically retry this outgoing row.
+                    recoverOutgoingMessage(id)
+                }
+                throw e
+            }
+        } else if (asGroupMms) {
             Sender.sendMms(context, id, text, addresses, emptyList())
         } else {
             Sender.sendSmsToAll(context, id, text, addresses)
@@ -2230,6 +2305,8 @@ class Repo private constructor(private val context: Context) {
     internal suspend fun dispatchHandoff(messageId: Long, target: String, token: String,
                                         actual: List<String>, text: String, transport: () -> Unit): Boolean =
         chatFilterMutex.withLock {
+            var autoAction: AutoReply.Decision? = null
+            var autoFresh: (() -> Boolean)? = null
             val claimed = db.withTransaction {
                 val m = db.messages().byId(messageId) ?: return@withTransaction false
                 val c = db.conversations().byId(m.convoId) ?: return@withTransaction false
@@ -2250,10 +2327,27 @@ class Repo private constructor(private val context: Context) {
                     return@withTransaction false
                 }
                 val handoff = db.dispatches().startHandoff(messageId, target, token) == 1
-                if (handoff) autoReplyPermits.remove(m.id) // single recipient, one use
+                if (handoff) {
+                    val consumed = autoReplyPermits.remove(m.id) // single recipient, one use
+                    autoAction = consumed?.action
+                    autoFresh = consumed?.fresh
+                }
                 handoff
             }
-            if (!claimed) return@withLock false
+            if (!claimed || autoFresh?.invoke() == false) return@withLock false
+            // Once/rotation are consumed only after a durable carrier-boundary
+            // claim. A failed or interrupted local queue still retains its
+            // source fence but does not pretend it reached the carrier.
+            autoAction?.let { action ->
+                if (!AutoReply.recordAccepted(Prefs.get(context), action)) {
+                    com.shomer.messages.util.DiagLog.log(context, "auto-reply",
+                        "carrier handoff claimed; quota write unconfirmed")
+                }
+            }
+            // Preference commits can block; never start the carrier call once
+            // this exact automatic source's elapsed deadline has expired.
+            if (autoFresh?.invoke() == false) return@withLock false
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             scope.launch {
                 // A missing framework callback never authorizes resubmission.
                 kotlinx.coroutines.delay(120_000)
