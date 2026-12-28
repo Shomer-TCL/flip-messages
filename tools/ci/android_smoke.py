@@ -109,7 +109,7 @@ def last_parts():
     type_password(PASSWORD)
     asked("Type it again")
     type_password(PASSWORD)
-    note("Which chats to show")
+    filter_menu_visible()
     for mode in ("on", "off", "on"):  # off again before saving, so that the file says so
         if mode == "off":
             dpad_to("Which chats to show")
@@ -666,10 +666,10 @@ def highlighted():
     return ""
 
 
-def dpad_to(text, press=True):
+def dpad_to(text, press=True, first="DPAD_DOWN", exact=False):
     """Only arrows and OK, as on the phone."""
     seen = []
-    directions = ["DPAD_DOWN"] * 25 + ["DPAD_UP"] * 25
+    directions = [first] * 25 + [("DPAD_UP" if first == "DPAD_DOWN" else "DPAD_DOWN")] * 25
     while directions:
         direction = directions.pop(0)
         try:
@@ -677,7 +677,7 @@ def dpad_to(text, press=True):
         except (ET.ParseError, subprocess.SubprocessError):
             now = ""
         seen.append(now)
-        if text in now:
+        if (now == text) if exact else (text in now):
             if press:
                 key("DPAD_CENTER")
                 time.sleep(1)
@@ -732,6 +732,21 @@ def note(text):
     wait_for(text, lambda: text in on_screen())
 
 
+def filter_menu_visible():
+    """Check the actual unlocked list, even when Change password is focused.
+    The extra keyword row can scroll the first mode label off the Flip 2 screen.
+    Never accept the activity title (also present in the password dialog) alone.
+    """
+    def visible():
+        shown = on_screen()
+        return ("ChatFilterActivity" in resumed_activity()
+                and ASKS not in shown and "Wrong password" not in shown
+                and "Type it again" not in shown and "New password" not in shown
+                and any(label in shown for label in
+                        ("Which chats to show", "Blocked keywords", "Change password")))
+    wait_for("unlocked whitelist and blacklist menu", visible)
+
+
 def filter_screen(name="ChatFilterActivity", *extras, password=None):
     """Opens one of the locked screens, as every time with the password."""
     open_filter_screen(name, *extras)
@@ -757,7 +772,7 @@ def change_password(old, new, *pictures):
     note("Type it again")
     type_password(new)
     wait_for("the change", lambda: "Type it again" not in on_screen() and "Saving" not in on_screen())
-    note("Which chats to show")
+    filter_menu_visible()
 
 
 def whitelist_password():
@@ -783,7 +798,7 @@ def whitelist_password():
     type_password("2580")
     asked("Type it again")
     type_password("2580")
-    note("Which chats to show")
+    filter_menu_visible()
     shot("password-4-set")
     print("PASS: the first opening asks for a new password twice; too short, not the same and Back set nothing", flush=True)
 
@@ -804,7 +819,7 @@ def whitelist_password():
     open_filter_screen()
     asked()
     type_password("2580")
-    note("Which chats to show")
+    filter_menu_visible()
     print("PASS: asked again after leaving and after the app was stopped; a wrong one does not open, the right one does", flush=True)
 
     key("SLEEP")
@@ -824,7 +839,7 @@ def whitelist_password():
     type_password("9999")
     note("Wrong password")
     key("BACK")
-    note("Which chats to show")
+    filter_menu_visible()
     dpad_to("Change password")
     note(ASKS)
     type_password("2580")
@@ -837,7 +852,7 @@ def whitelist_password():
     type_password("2580")
     note("Wrong password")
     type_password("3691")
-    note("Which chats to show")
+    filter_menu_visible()
     print("PASS: the password changes only after the present one; the old one is refused afterwards", flush=True)
 
     dpad_to("Change password")
@@ -850,12 +865,12 @@ def whitelist_password():
     type_password("shomer7")
     note("Type it again")
     type_password("shomer7")
-    note("Which chats to show")
+    filter_menu_visible()
     open_filter_screen()
     asked()
     note("Use digits")
     type_password("shomer7")
-    note("Which chats to show")
+    filter_menu_visible()
     change_with_digits()
     print("PASS: a password with letters works, and the field then starts with letters", flush=True)
 
@@ -871,7 +886,8 @@ def whitelist_password():
     note("Too many wrong tries")
     type_password("2580")
     time.sleep(2)
-    assert "Which chats to show" not in on_screen(), "the right password opened during the wait"
+    shown = on_screen()
+    assert not any(word in shown for word in INSIDE), "the right password opened during the wait"
     wait_for("the end of the wait", lambda: "Too many wrong tries" not in on_screen(), seconds=60)
     key("BACK")
     closed()
@@ -897,7 +913,7 @@ def protected_keywords():
     app_settings("Whitelist and blacklist")
     asked()
     type_password(PASSWORD)
-    note("Which chats to show")
+    filter_menu_visible()
     dpad_to("Blocked keywords")
     wait_for("keyword editor inside the unlocked group",
              lambda: "KeywordsActivity" in resumed_activity() and "Add keyword" in on_screen())
@@ -979,22 +995,21 @@ def scheduled_reply_editor():
     open_manager()
     assert fixture not in on_screen(), "synthetic schedule already exists"
     dpad_to("Add a schedule")
-    note("Repeat: Daily")
+    dpad_to("Repeat: Daily", press=False, first="DPAD_UP")
     dpad_to("Start time")
     adjust_step("Hour")
-    note("Repeat: Daily")
+    dpad_to("Repeat: Daily", press=False, first="DPAD_UP")
     dpad_to("End time")
     adjust_step("Minute")
-    note("Repeat: Daily")
+    dpad_to("Repeat: Daily", press=False, first="DPAD_UP")
 
     dpad_to("Repeat")
-    choices = on_screen()
     for choice in ("Daily", "Selected days (weekly)", "Once", "Monthly"):
-        assert choice in choices, "Missing recurrence " + choice + ": " + choices
-    dpad_to("Once")
+        dpad_to(choice, press=False)
+    dpad_to("Once", first="DPAD_UP")
     note("Start date")
     adjust_step("Day")
-    note("Repeat: Once")
+    dpad_to("Repeat: Once", press=False, first="DPAD_UP")
 
     dpad_to("Repeat")
     dpad_to("Selected days (weekly)")
@@ -1003,13 +1018,13 @@ def scheduled_reply_editor():
     dpad_to("Sunday")
     dpad_to("Monday")
     dpad_to("OK")
-    note("Repeat: Selected days (weekly)")
+    dpad_to("Repeat: Selected days (weekly)", press=False, first="DPAD_UP")
 
     dpad_to("Repeat")
     dpad_to("Monthly")
     note("Day of month")
     adjust_step("Day")
-    note("Repeat: Monthly")
+    dpad_to("Repeat: Monthly", press=False, first="DPAD_UP")
     dpad_to("Reply message")
     shell("input", "text", fixture)
     dpad_to("OK")
@@ -1025,7 +1040,7 @@ def scheduled_reply_editor():
     note("Edit schedule")
     dpad_to("Repeat")
     dpad_to("Daily")
-    note("Repeat: Daily")
+    dpad_to("Repeat: Daily", press=False, first="DPAD_UP")
     dpad_to("Save")
     wait_for("edited schedule", lambda: fixture in on_screen() and "Daily" in on_screen())
     dpad_to(fixture)
@@ -1046,7 +1061,7 @@ def change_with_digits():
     type_password(PASSWORD)
     note("Type it again")
     type_password(PASSWORD)
-    note("Which chats to show")
+    filter_menu_visible()
 
 
 def shade():
@@ -1451,11 +1466,19 @@ def a_settings_file():
         shell("pm", "disable-user", "--user", "0", picker)
     saved = shell("cat /sdcard/Download/Messages/Settings/nova-settings-*.json")
     assert re.search(r'chat_filter_mode"[^}]{0,60}"off"', saved), "the file does not say 'off': " + saved[:3000]
-    app_settings("Backup & restore", "Restore settings", "nova-settings", "Restore")
-    time.sleep(3)
+    app_settings("Backup & restore", "Restore settings")
+    note("nova-settings")
+    dpad_to("nova-settings")
+    # The parent list also has a Restore row. Do not accept it as the
+    # confirmation button; wait until the chosen file's confirmation exists.
+    note("Put back the settings from")
+    dpad_to("Restore", exact=True)
+    def protected_restore_feedback():
+        shown = on_screen()
+        return "blacklist" in shown and "left unchanged" in shown
+    wait_for("completed settings restore with protected options notice", protected_restore_feedback, seconds=60)
     shot("password-13-settings-file-restored")
     print("after restoring the settings file:", on_screen(), flush=True)
-    assert "blacklist" in on_screen() and "left unchanged" in on_screen(), "the restore did not say what it left alone"
     assert '"chat_filter_mode">whitelist' in list_file(), "a settings file turned the whitelist off"
     assert whitelisted() == listed, f"a settings file changed the whitelist: {listed} -> {whitelisted()}"
     for picker in pickers:
