@@ -90,6 +90,10 @@ adb shell am instrument -w -e class com.shomer.messages.data.OtpProjectionDbTest
   com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/projection.txt"
 grep -q '^OK (1 test)' "$RUNNER_TEMP/projection.txt"
 echo "PASS: Room stores raw history but exposes only code projection"
+adb shell am instrument -w -e class com.shomer.messages.util.AutoReplyScheduleStoreTest \
+  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/schedule-store.txt"
+grep -q '^OK (3 tests)' "$RUNNER_TEMP/schedule-store.txt"
+echo "PASS: Android preserves legacy schedules and serializes recurrence safely"
 adb uninstall com.shomer.messages.debug.test
 python3 -c 'import os; assert os.path.getsize(os.environ["SHOMER_KEYBOARD_APK"]) > 1000000'
 python3 tools/ci/android_smoke.py

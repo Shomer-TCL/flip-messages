@@ -15,16 +15,23 @@ internal object AutoReplyWindow {
         }.toSet()
     }
 
+    /** 0 = this date, -1 = previous date, null = outside the window.
+     * Preserve the old inclusive-minute rule for all recurrence kinds. */
+    fun startDayOffset(start: Int, end: Int, minute: Int): Int? {
+        if (start !in 0..1439 || end !in 0..1439 || minute !in 0..1439) return null
+        return if (start <= end) {
+            if (minute in start..end) 0 else null
+        } else when {
+            minute >= start -> 0
+            minute <= end -> -1
+            else -> null
+        }
+    }
+
     /** The weekday names the evening on which a cross-midnight window starts. */
     fun isActive(start: Int, end: Int, days: Set<Int>?, day: Int, minute: Int): Boolean {
-        val startDay = if (start <= end) {
-            if (minute !in start..end) return false
-            day
-        } else when {
-            minute >= start -> day
-            minute <= end -> (day + 6) % 7
-            else -> return false
-        }
-        return days == null || startDay in days
+        val offset = startDayOffset(start, end, minute) ?: return false
+        if (day !in 0..6) return false
+        return days == null || (day + offset + 7) % 7 in days
     }
 }

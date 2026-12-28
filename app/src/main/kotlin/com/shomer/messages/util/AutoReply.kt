@@ -3,9 +3,6 @@ package com.shomer.messages.util
 import android.telephony.PhoneNumberUtils
 import com.shomer.messages.data.ConversationEntity
 import com.shomer.messages.data.MessageEntity
-import org.json.JSONArray
-import org.json.JSONObject
-import java.util.Calendar
 
 /**
  * Auto-reply decision engine. Pure logic: given the app's settings and one
@@ -20,63 +17,8 @@ object AutoReply {
      *  after an auto-reply, so two always-on devices can't loop forever. */
     const val LOOP_WINDOW_MS: Long = 5 * 60 * 1000L
 
-    val DAY_NAMES = arrayOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
-
-    class Schedule(val startMin: Int, val endMin: Int, val days: Set<Int>?, val message: String) {
-        fun label(): String {
-            val day = when (days) {
-                null -> "every day"
-                else -> days.sorted().joinToString(",") { DAY_NAMES[it] }
-            }
-            return "$day ${fmt(startMin)}-${fmt(endMin)}: \"$message\""
-        }
-    }
-
-    fun fmt(min: Int): String = String.format("%02d:%02d", min / 60, min % 60)
-
-    /** "HH:MM" -> minutes from midnight, or null. */
-    fun parseTime(s: String): Int? {
-        val m = Regex("^(\\d{1,2}):(\\d{2})$").find(s.trim()) ?: return null
-        val h = m.groupValues[1].toIntOrNull() ?: return null
-        val mm = m.groupValues[2].toIntOrNull() ?: return null
-        if (h !in 0..23 || mm !in 0..59) return null
-        return h * 60 + mm
-    }
-
-    fun parseSchedules(p: Prefs): List<Schedule> = try {
-        val arr = JSONArray(p.arSchedulesJson)
-        (0 until arr.length()).mapNotNull { i ->
-            val o = arr.optJSONObject(i) ?: return@mapNotNull null
-            val s = parseTime(o.optString("s")) ?: return@mapNotNull null
-            val e = parseTime(o.optString("e")) ?: return@mapNotNull null
-            val msg = o.optString("m")
-            if (msg.isBlank()) return@mapNotNull null
-            val days = if (o.has("d")) {
-                val d = o.optJSONArray("d") ?: return@mapNotNull null
-                val parsed = (0 until d.length()).map { j -> d.optInt(j, -1) }
-                if (parsed.isEmpty() || parsed.any { it !in 0..6 }) return@mapNotNull null
-                parsed.toSet()
-            } else null
-            Schedule(s, e, days, msg)
-        }
-    } catch (_: Exception) { emptyList() }
-
-    fun writeSchedules(p: Prefs, list: List<Schedule>) {
-        val arr = JSONArray()
-        list.forEach { sch ->
-            val o = JSONObject()
-            o.put("s", fmt(sch.startMin))
-            o.put("e", fmt(sch.endMin))
-            o.put("m", sch.message)
-            sch.days?.let { d ->
-                val a = JSONArray()
-                d.sorted().forEach { a.put(it) }
-                o.put("d", a)
-            }
-            arr.put(o)
-        }
-        p.arSchedulesJson = arr.toString()
-    }
+    internal fun parseSchedules(p: Prefs): List<AutoReplySchedule> =
+        AutoReplyScheduleStore.read(p.arSchedulesJson).entries.map { it.schedule }
 
     /** Digits and plus only, so 1 (555) 123-4567 and +15551234567 match. */
     fun key(address: String): String =
@@ -208,12 +150,8 @@ object AutoReply {
     /** Messages of every schedule window active right now (a window that
      *  crosses midnight counts when either side of it does). */
     fun schedulesActiveNow(p: Prefs): List<String> {
-        val c = Calendar.getInstance()
-        val nowMin = c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE)
-        val today = c.get(Calendar.DAY_OF_WEEK) - 1  // Calendar.SUNDAY == 1 -> 0
-        return parseSchedules(p).filter { sch ->
-            AutoReplyWindow.isActive(sch.startMin, sch.endMin, sch.days, today, nowMin)
-        }.map { it.message }
+        val localNow = AutoReplyDate.localCalendar()
+        return parseSchedules(p).filter { it.isActive(localNow) }.map { it.message }
     }
 
     fun intervalMillis(p: Prefs, blocked: Boolean = false): Long {

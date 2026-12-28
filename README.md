@@ -30,7 +30,11 @@ including individual blacklisted group recipients. An explicitly whitelisted gro
 is its own allowed chat. The separate blocked-chat auto-reply is off by default and
 is the only automatic exception; short codes require separate opt-in.
 Archived unmuted chats return to the inbox for genuine visible new messages;
-archived muted chats remain there. Search runs as you type.
+archived muted chats remain there. Search runs as you type. Scheduled normal
+auto-replies use a keypad editor for start/end time, daily, selected weekdays,
+one-time dates, or monthly days (including last day). They select the reply
+text during the chosen local window; they do not send messages on their own.
+Existing reply eligibility, rate limits, and blocked-chat settings still apply.
 
 ## ROM requirements
 

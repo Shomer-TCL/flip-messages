@@ -163,6 +163,7 @@ def main():
     the_keys()
     whitelist_password()
     protected_keywords()
+    scheduled_reply_editor()
     whitelist_and_blacklist()
     each_on_its_own(the_chats_own_menu, a_settings_file, clearing_the_data)
 
@@ -941,6 +942,98 @@ def protected_keywords():
                          "KeywordsActivity" in resumed_activity() and "Add keyword" in on_screen()
                          and keyword not in on_screen())
     print("PASS: blocked keywords are password-protected; normal add/edit/remove and direct launch work", flush=True)
+
+
+def scheduled_reply_editor():
+    """Use only D-pad navigation and type solely the synthetic reply message."""
+    fixture = "SyntheticScheduleReply"
+
+    def open_manager():
+        app_settings("Auto-reply", "Scheduled replies")
+        note("Add a schedule")
+
+    def focused_step(field):
+        for node in screen_nodes():
+            if node.get("package") == PACKAGE and node.get("focused") == "true":
+                desc = node.get("content-desc", "")
+                if desc.startswith(field + ":"):
+                    return desc
+        return None
+
+    def adjust_step(field):
+        for _ in range(5):
+            before = focused_step(field)
+            if before:
+                break
+            key("DPAD_DOWN")
+            time.sleep(.3)
+        else:
+            raise AssertionError("Picker did not focus " + field + ": " + on_screen())
+        key("DPAD_RIGHT")
+        def changed():
+            current = focused_step(field)
+            return current and current != before
+        wait_for("changed " + field + " by Right", changed)
+        key("DPAD_CENTER")
+
+    open_manager()
+    assert fixture not in on_screen(), "synthetic schedule already exists"
+    dpad_to("Add a schedule")
+    note("Repeat: Daily")
+    dpad_to("Start time")
+    adjust_step("Hour")
+    note("Repeat: Daily")
+    dpad_to("End time")
+    adjust_step("Minute")
+    note("Repeat: Daily")
+
+    dpad_to("Repeat")
+    choices = on_screen()
+    for choice in ("Daily", "Selected days (weekly)", "Once", "Monthly"):
+        assert choice in choices, "Missing recurrence " + choice + ": " + choices
+    dpad_to("Once")
+    note("Start date")
+    adjust_step("Day")
+    note("Repeat: Once")
+
+    dpad_to("Repeat")
+    dpad_to("Selected days (weekly)")
+    note("Days of the week")
+    # At least one of Sunday and Monday was not the default selected day.
+    dpad_to("Sunday")
+    dpad_to("Monday")
+    dpad_to("OK")
+    note("Repeat: Selected days (weekly)")
+
+    dpad_to("Repeat")
+    dpad_to("Monthly")
+    note("Day of month")
+    adjust_step("Day")
+    note("Repeat: Monthly")
+    dpad_to("Reply message")
+    shell("input", "text", fixture)
+    dpad_to("OK")
+    note("Reply message: " + fixture)
+    dpad_to("Save")
+    wait_for("saved monthly schedule", lambda: fixture in on_screen() and "Monthly" in on_screen())
+    # Close the manager and re-enter settings: the schedule is persisted, not
+    # merely a dialog draft. Then edit and remove exactly our synthetic rule.
+    key("BACK")
+    open_manager()
+    note(fixture)
+    dpad_to(fixture)
+    note("Edit schedule")
+    dpad_to("Repeat")
+    dpad_to("Daily")
+    note("Repeat: Daily")
+    dpad_to("Save")
+    wait_for("edited schedule", lambda: fixture in on_screen() and "Daily" in on_screen())
+    dpad_to(fixture)
+    dpad_to("Delete schedule")
+    note("Delete this scheduled reply?")
+    dpad_to("Delete schedule")
+    wait_for("removed schedule", lambda: "Add a schedule" in on_screen() and fixture not in on_screen())
+    print("PASS: native auto-reply recurrence editor, D-pad time/date fields, save, edit and delete", flush=True)
 
 
 def change_with_digits():
