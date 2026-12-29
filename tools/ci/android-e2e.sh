@@ -127,8 +127,8 @@ grep -q '^OK (8 tests)' "$RUNNER_TEMP/codes.txt"
 echo "PASS: exact code projection and ambiguity on Android 11"
 adb shell am instrument -w -e class com.shomer.messages.data.OtpProjectionDbTest \
   com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/projection.txt"
-grep -q '^OK (1 test)' "$RUNNER_TEMP/projection.txt"
-echo "PASS: Room stores raw history but exposes only code projection"
+grep -q '^OK (2 tests)' "$RUNNER_TEMP/projection.txt"
+echo "PASS: Room code projection and bounded thread snapshot regression"
 adb shell am instrument -w -e class com.shomer.messages.util.AutoReplyScheduleStoreTest \
   com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/schedule-store.txt"
 grep -q '^OK (4 tests)' "$RUNNER_TEMP/schedule-store.txt"
