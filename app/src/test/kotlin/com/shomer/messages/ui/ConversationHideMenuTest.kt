@@ -42,7 +42,19 @@ class ConversationHideMenuTest {
         assertTrue(hidden.contains("FLAG_SECURE"))
         assertTrue(hidden.contains("repo.db.conversations().hiddenList()"))
         assertTrue(hidden.contains("R.string.unhide"))
-        assertTrue(hidden.contains("ConversationPrivacy.EXTRA_SECURE_SOURCE, true"))
+        // Hidden list now uses the same typed route as other chat entry points.
+        val open = hidden.substringAfter("0 -> com.shomer.messages.ui.ChatNavigation.open(this,")
+            .substringBefore("1 -> lifecycleScope.launch")
+        assertTrue(open.contains("ChatRoute(c.id, secureSource = true), keepOrigin = true)"))
+        val routes = source("ChatNavigation")
+        val intent = routes.substringAfter("private fun threadIntent(").substringBefore("private fun busy(")
+        assertTrue(intent.contains("putExtra(ConversationPrivacy.EXTRA_SECURE_SOURCE, r.secureSource)"))
+        assertTrue(intent.contains("val r = request.route"))
+        val thread = source("ThreadActivity")
+        val create = thread.substringAfter("override fun onCreate(").substringBefore("setContentView(binding.root)")
+        assertTrue(create.contains("ConversationPrivacy(this, intent.getBooleanExtra(ConversationPrivacy.EXTRA_SECURE_SOURCE, false)"))
+        val reused = thread.substringAfter("override fun onNewIntent(")
+        assertTrue(reused.contains("if (route.secureSource) privacy.update(true)"))
         assertTrue(hidden.contains("repo.setConvoHidden(c.id, false)"))
     }
 }
