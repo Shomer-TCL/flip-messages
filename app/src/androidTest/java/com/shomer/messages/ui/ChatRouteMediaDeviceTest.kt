@@ -23,6 +23,8 @@ import com.shomer.messages.data.*
 import com.shomer.messages.notify.NotificationOpenActivity
 import com.shomer.messages.util.Prefs
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
@@ -116,6 +118,7 @@ class ChatRouteMediaDeviceTest {
         assertTrue(context.packageName.endsWith(".debug"))
         assertEquals(context.packageName, Telephony.Sms.getDefaultSmsPackage(context))
         val prefs = Prefs.get(context)
+        val notesWasEnabled = prefs.notesEnabled
         prefs.permissionsAsked = true
         prefs.batteryPromptShown = true
         prefs.softkeySetupDone = true
@@ -152,9 +155,10 @@ class ChatRouteMediaDeviceTest {
             val bMessage = addPicture(b, bFile, "synthetic-b.png", now)
             // A real pending-display row only. No provider identity, no carrier
             // call; the separate transfer instrumentation owns network stubs.
-            messages += db.messages().insert(MessageEntity(convoId = a, address = "synthetic",
+            val pendingMessage = db.messages().insert(MessageEntity(convoId = a, address = "synthetic",
                 body = MmsStub.pendingBody(), date = now + 1, isMine = false,
                 status = MsgStatus.RECEIVED, isMms = true, mmsTransferState = MmsTransferState.DOWNLOADING))
+            messages += pendingMessage
             start(MainActivity::class.java)
             open(main(), ChatRoute(a, atBox = true))
             val original = thread(a)
@@ -164,6 +168,23 @@ class ChatRouteMediaDeviceTest {
                 (resumed() as? ThreadActivity)?.takeIf { it === original && threads().size == 1 }
             }
 
+            // Assert the actual rendered held-transfer row, not merely the
+            // seeded database flag, before opening a different local media row.
+            await("exact pending transfer visibly says Downloading") {
+                val list = original.findViewById<RecyclerView>(R.id.msgList) ?: return@await null
+                val adapter = list.adapter ?: return@await null
+                val pos = (0 until adapter.itemCount).firstOrNull {
+                    adapter.getItemId(it) == pendingMessage
+                } ?: return@await null
+                val pending = list.findViewHolderForItemId(pendingMessage)?.itemView
+                if (pending == null) {
+                    list.scrollToPosition(pos)
+                    return@await null
+                }
+                pending.findViewById<TextView>(R.id.body)?.takeIf {
+                    it.isShown && it.text.toString() == original.getString(R.string.mms_downloading)
+                }
+            }
             focusExactRow(original, aMessage)
             key(KeyEvent.KEYCODE_DPAD_CENTER)
             val viewer = viewerNamed("synthetic-a.png")
@@ -218,6 +239,55 @@ class ChatRouteMediaDeviceTest {
                 restored.findViewById<EditText>(R.id.composeInput)?.takeIf { it.text.toString() == "Synthetic checkpoint" }
             }
             key(KeyEvent.KEYCODE_BACK)
+            val inbox = main()
+
+            // Real user-entry send through the local Notes route only. The
+            // physical Green key must freshly admit an exact durable note,
+            // never a carrier row, and show it on the same live Thread.
+            assertTrue(prefs.sp.edit().putBoolean("notes_chat", true).commit())
+            val priorNotes = db.conversations().byKey(NotesChat.KEY)
+            if (priorNotes != null) {
+                assertTrue(db.messages().latest(priorNotes.id, 1).isEmpty())
+                assertFalse(prefs.storedDraft(priorNotes.id).hasContent)
+            }
+            val notes = NotesChat.ensure(context, db)
+            if (priorNotes == null) chats += notes.id
+            assertTrue(NotesChat.isNotes(notes))
+            open(inbox, ChatRoute(notes.id, atBox = true))
+            val noteThread = thread(notes.id)
+            val noteText = "Synthetic exact accepted local note"
+            await("local Notes composer owns focus") {
+                val input = noteThread.findViewById<EditText>(R.id.composeInput)
+                input?.takeIf { it.isShown && it.isEnabled && it.requestFocus() && it.hasFocus() }
+            }
+            ui { noteThread.findViewById<EditText>(R.id.composeInput).setText(noteText) }
+            key(KeyEvent.KEYCODE_CALL)
+            val accepted = withTimeout(35_000) {
+                var row: MessageEntity?
+                do {
+                    row = db.messages().latest(notes.id, 10).singleOrNull { it.body == noteText }
+                    if (row == null) delay(100)
+                } while (row == null)
+                checkNotNull(row)
+            }
+            messages += accepted.id
+            assertEquals(MsgStatus.NOTE, accepted.status)
+            assertTrue(accepted.isMine)
+            assertFalse(accepted.isMms)
+            assertNull(accepted.telephonyId)
+            assertTrue(db.dispatches().forMessage(accepted.id).isEmpty())
+            await("accepted note rendered in the same live Thread without reentry") {
+                if (resumed() !== noteThread) return@await null
+                val list = noteThread.findViewById<RecyclerView>(R.id.msgList) ?: return@await null
+                val holder = list.findViewHolderForItemId(accepted.id) ?: return@await null
+                val input = noteThread.findViewById<EditText>(R.id.composeInput)
+                holder.itemView.findViewById<TextView>(R.id.body)?.takeIf {
+                    it.isShown && it.text.toString() == noteText && input.text.isNullOrEmpty() &&
+                        input.hasFocus() && input.isEnabled
+                }
+            }
+            assertEquals(1, db.messages().latest(notes.id, 10).count { it.body == noteText })
+            key(KeyEvent.KEYCODE_BACK)
             main()
         } finally {
             ui { Stage.values().filterNot { it == Stage.DESTROYED }.flatMap {
@@ -228,6 +298,7 @@ class ChatRouteMediaDeviceTest {
                 chats.forEach { db.conversations().delete(it); prefs.invalidateDraft(it) }
             }
             files.forEach { it.delete() }
+            prefs.sp.edit().putBoolean("notes_chat", notesWasEnabled).commit()
         }
     }
 }
