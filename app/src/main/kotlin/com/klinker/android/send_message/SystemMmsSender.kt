@@ -173,27 +173,24 @@ object SystemMmsSender {
         } catch (_: Exception) {
         }
 
-        // ---- persist to the outbox (this is the system store row) ----
-        val persister = PduPersister.getPduPersister(context)
-        val messageUri = persister.persist(
-            req, Uri.parse("content://mms/outbox"), true, groupMms, null,
-            subscription.takeIf { it >= 0 } ?: Settings.DEFAULT_SUBSCRIPTION_ID
-        )
-        val telephonyId = messageUri?.lastPathSegment?.toLongOrNull()
-
-        // Register the exact provider row and app-owned staged file before
-        // the callback can arrive. Never take either identifier from the result.
+        // Serialize the bounded PDU before creating a native outbox row.
+        // A failed composer/file write cannot leave an unexplained mirror.
         val fileName = "send." + java.util.UUID.randomUUID().toString() + ".dat"
         val sendFile = File(context.cacheDir, fileName)
+        val telephonyId: Long?
         try {
             FileOutputStream(sendFile).use { it.write(PduComposer(context, req).make()) }
+            val persister = PduPersister.getPduPersister(context)
+            val messageUri = persister.persist(
+                req, Uri.parse("content://mms/outbox"), true, groupMms, null,
+                subscription.takeIf { it >= 0 } ?: Settings.DEFAULT_SUBSCRIPTION_ID
+            )
+            telephonyId = messageUri?.lastPathSegment?.toLongOrNull()
+            // Capture exact identity under the caller's native-copy admission gate.
+            if (!onPrepared(telephonyId, fileName)) throw IllegalStateException("MMS send no longer queued")
         } catch (e: Exception) {
             sendFile.delete()
             throw e
-        }
-        if (!onPrepared(telephonyId, fileName)) {
-            sendFile.delete()
-            throw IllegalStateException("MMS send no longer queued")
         }
         val contentUri = Uri.Builder()
             .authority(context.packageName + ".MmsFileProvider")

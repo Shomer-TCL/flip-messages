@@ -2090,7 +2090,7 @@ class ComposeActivity : BaseActivity() {
             ForwardHandoff.retireResolved(applicationContext, owner.checkpoint, owner.forwardOwner)
         ComposeAdmissionJournal.Kind.EXTERNAL ->
             privateStandaloneEditor && ExternalShareSnapshot.retireResolved(applicationContext, owner.checkpoint)
-        ComposeAdmissionJournal.Kind.DRAFT -> false
+        ComposeAdmissionJournal.Kind.DRAFT, ComposeAdmissionJournal.Kind.THREAD -> false
     }
 
     private fun settleAcceptedAdmission(entry: ComposeAdmissionJournal.Entry): Boolean =

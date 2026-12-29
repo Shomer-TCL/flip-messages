@@ -35,6 +35,7 @@ import com.shomer.messages.util.Formatters
 import com.shomer.messages.util.MessageReactions
 import com.shomer.messages.util.Perf
 import com.shomer.messages.util.PhoneUtils
+import com.shomer.messages.util.Prefs
 import com.shomer.messages.util.ReactionSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -105,11 +106,16 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private var stagingJob: kotlinx.coroutines.Job? = null
     private var draftGeneration: Long? = null
     private var draftLoaded = false
+    private var draftBaseline: Prefs.StoredDraft? = null
+    private val draftLoadMutex = Mutex()
+    private var admissionBlocked = false
+    private val draftEditable get() = draftLoaded && !admissionBlocked
+    private val threadAdmission by lazy { ThreadAdmission(applicationContext, repo) }
     private var composerPolicyBlocked: Boolean? = null
     private var clearText: ClearText? = null
     private val holdToRecord = HoldToRecord(
         this,
-        fieldProvider = { binding.composeInput.takeIf { composeMode && !submitting && it.hasFocus() } },
+        fieldProvider = { binding.composeInput.takeIf { composeMode && draftEditable && !submitting && it.hasFocus() } },
         onDone = { path, mime, name -> addRecordedAttachment(path, mime, name) },
         maxBytes = { VoiceRecordingBudget.available(this, pendingAttachments, binding.composeInput.text.toString()) }
     )
@@ -253,7 +259,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             }
         })
 
-        clearText = ClearText(this, binding.composeInput) { !submitting }
+        clearText = ClearText(this, binding.composeInput) { draftEditable && !submitting }
         softkeys = Softkeys(this, binding.softkeyBar)
         applyTopBarSymbols()
         applyComposeButtonLayout()
@@ -363,7 +369,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     /** This chat was left open earlier and is now opened again by a number: its draft is saved, one screen is enough. */
     private fun closeOlderCopies() = openThreads.toList().forEach {
-        if (it.convoId == convoId && !it.submitting && it.stagingJob?.isActive != true) it.finish()
+        if (it.convoId == convoId && it.prepareForNavigation()) it.finish()
     }
 
     override fun onStart() {
@@ -928,7 +934,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         return false
     }
 
-    private fun applyComposerPolicy(c: ConversationEntity) {
+    private suspend fun applyComposerPolicy(c: ConversationEntity) {
         val changed = composerPolicyBlocked != c.filtered
         composerPolicyBlocked = c.filtered
         if (c.filtered) {
@@ -939,40 +945,79 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             updateSoftkeys()
             return
         }
-        if (!draftLoaded) {
-            val stored = prefs.storedDraft(convoId)
-            draftGeneration = stored.generation
-            binding.composeInput.setText(stored.text)
-            binding.composeInput.setSelection(stored.start, stored.end)
-            if (pendingAttachments.isEmpty()) {
-                DraftPrompt.decode(stored.attachments).forEach { pendingAttachments.add(it) }
-                if (pendingAttachments.isNotEmpty()) updateAttachmentChip()
+        draftLoadMutex.withLock {
+            if (!draftLoaded) {
+                val (resolved, stored) = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val result = threadAdmission.recover(convoId)
+                    result to prefs.storedDraft(convoId)
+                }
+                if (isFinishing || isDestroyed || convo?.filtered != false) return
+                admissionBlocked = !resolved.editable
+                installThreadDraft(stored)
+                if (admissionBlocked) DsmsToast.makeText(this, R.string.compose_admission_unknown, Toast.LENGTH_LONG).show()
             }
-            draftLoaded = true
         }
+        if (convo?.filtered != false) return
+        binding.composeInput.isEnabled = draftEditable && !submitting
+        binding.btnSend.isEnabled = draftEditable && !submitting
+        binding.btnAttach.isEnabled = draftEditable && !submitting
         binding.composeBar.visibility = View.VISIBLE
         updateSendHint()
         updateSoftkeys()
     }
 
-    private fun saveDraft() {
-        val generation = draftGeneration ?: return
+    private fun installThreadDraft(stored: Prefs.StoredDraft) {
+        draftGeneration = stored.generation
+        draftBaseline = stored
+        binding.composeInput.setText(stored.text)
+        binding.composeInput.setSelection(stored.start, stored.end)
+        pendingAttachments.clear()
+        pendingAttachments.addAll(DraftPrompt.decode(stored.attachments))
+        updateAttachmentChip()
+        draftLoaded = true
+    }
+
+    private fun liveDraft(expected: Prefs.StoredDraft,
+                          attachments: List<Triple<String, String, String>> = pendingAttachments.toList()): Prefs.StoredDraft {
         val input = binding.composeInput
         val text = input.text?.toString().orEmpty()
-        val threadId = convoId
-        if (!prefs.saveDraftSnapshot(threadId, generation, text, DraftPrompt.encode(pendingAttachments.toList()),
-                input.selectionStart, input.selectionEnd)) return
-        repo.scope.launch { repo.refreshDraftPreview(threadId) }
+        return expected.copy(text = text, attachments = DraftPrompt.encode(attachments),
+            start = input.selectionStart.coerceIn(0, text.length), end = input.selectionEnd.coerceIn(0, text.length))
+    }
+
+    private fun saveDraft(durable: Boolean = false): Boolean {
+        if (!draftEditable || submitting) return !submitting
+        val expected = draftBaseline ?: return false
+        val next = liveDraft(expected)
+        if (!prefs.saveThreadDraft(convoId, expected, next, durable)) return false
+        draftBaseline = next
+        repo.scope.launch { repo.refreshDraftPreview(convoId) }
+        return true
+    }
+
+    /** Route replacement cannot silently drop an uncommitted attachment or overwrite
+     * a newer editor; a held admission already owns its checkpoint. */
+    internal fun prepareForNavigation(): Boolean {
+        if (submitting || stagingJob?.isActive == true) return false
+        val saved = saveDraft(durable = true)
+        if (!saved) DsmsToast.makeText(this, R.string.compose_admission_unknown, Toast.LENGTH_LONG).show()
+        return saved
     }
 
     private fun hasUnsent() = !binding.composeInput.text.isNullOrBlank() || pendingAttachments.isNotEmpty()
 
     private fun discardDraft() {
-        if (submitting) return
+        if (submitting || !draftEditable) return
         draftRunnable?.let { draftHandler.removeCallbacks(it) }
+        val abandoned = pendingAttachments.map { it.first }
         binding.composeInput.setText("")
-        clearAttachments(deleteFiles = true)
-        saveDraft()
+        clearAttachments(deleteFiles = false)
+        if (!saveDraft(durable = true)) {
+            // User explicitly chose to discard this editor; never replace a
+            // newer stored editor. Reload it instead and retain its custody.
+            installThreadDraft(prefs.storedDraft(convoId))
+        }
+        repo.releaseDraftParts(abandoned)
     }
 
     private fun saveDraftAndExit() {
@@ -1050,6 +1095,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     /** Opened straight into this thread (notification, dialer)? Back should
      *  land on the conversation list, not exit the app. */
     private fun goBack() {
+        if (!prepareForNavigation()) return
         viewportNavigation++
         scroller?.cancelPendingFocus()
         if (isTaskRoot) {
@@ -1639,6 +1685,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     private fun enterComposeMode() {
+        if (!draftEditable) return
         if (convo?.filtered != false) {
             if (convo?.filtered == true) DsmsToast.makeText(this, R.string.send_chat_filtered, Toast.LENGTH_SHORT).show()
             return
@@ -2039,13 +2086,14 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private fun send() = submitDraft(null)
 
     private fun submitDraft(scheduleAt: Long?) {
-        if (submitting || convo == null) return
+        if (submitting || !draftEditable || convo == null) return
         if (convo?.filtered == true) {
             DsmsToast.makeText(this, R.string.send_chat_filtered, Toast.LENGTH_LONG).show()
             return
         }
         val text = binding.composeInput.text?.toString().orEmpty()
         if (text.isBlank() && pendingAttachments.isEmpty() && stagingJob?.isActive != true) return
+        val expected = draftBaseline ?: return
         val submitNavigation = viewportNavigation
         submitting = true
         binding.composeInput.isEnabled = false
@@ -2064,38 +2112,51 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 } else attachments
                 val original = attachments.mapTo(HashSet()) { it.first }
                 replacements = ready.filterNot { it.first in original }
-                val accepted = withContext(NonCancellable) {
-                    val id = when {
-                        scheduleAt != null -> repo.scheduleMessage(convoId, text, scheduleAt)
-                        ready.isNotEmpty() -> repo.sendAttachment(convoId, text, ready)
-                        text.isNotBlank() -> repo.sendText(convoId, text)
-                        else -> null
-                    }
-                    if (id != null) {
-                        ownershipTransferred = true
-                        com.shomer.messages.util.ClipboardGuard.clearIfStillPasted(applicationContext)
-                        if (binding.composeInput.text?.toString() == text) binding.composeInput.setText("")
-                        removeSubmitted(pendingAttachments, attachments)
-                        val transmitted = ready.mapTo(HashSet()) { it.first }
-                        attachments.filterNot { it.first in transmitted }.forEach {
-                            ComposeAttachments.ownedPart(this@ThreadActivity, it.first)?.delete()
-                        }
-                        updateAttachmentChip()
-                        saveDraft()
-                        if (ready.isNotEmpty()) repo.requestCompressionCleanup()
-                    }
-                    id != null
+                val submitted = liveDraft(expected, ready).copy(text = text)
+                val state = ForwardHandoff.State(text, ready, convo?.addressList().orEmpty(), "", convo?.groupMode ?: 0,
+                    submitted.start, submitted.end)
+                val result = withContext(NonCancellable + kotlinx.coroutines.Dispatchers.IO) {
+                    // First make the exact editor durable, even if checkpoint creation
+                    // later fails or Android kills the process before local admission.
+                    if (!prefs.saveThreadDraft(convoId, expected, submitted, durable = true)) null
+                    else threadAdmission.submit(convoId, submitted, submitted, state, scheduleAt)
                 }
-                if (!accepted) DsmsToast.makeText(this@ThreadActivity, R.string.delivery_failed_plain, Toast.LENGTH_SHORT).show()
+                if (result == null) {
+                    DsmsToast.makeText(this@ThreadActivity, R.string.compose_admission_draft_kept, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                val stored = prefs.storedDraft(convoId)
+                // The draft or durable journal owns these replacements even if
+                // local queue admission is rejected or cannot be confirmed.
+                ownershipTransferred = true
+                if (result.acceptedId != null) {
+                    acceptedLocalSend(convoId, result.acceptedId, submitNavigation)
+                    com.shomer.messages.util.ClipboardGuard.clearIfStillPasted(applicationContext)
+                }
+                // Only install the exact owned outcome. A concurrent editor's
+                // changed snapshot remains persisted and this live text stays held.
+                admissionBlocked = !result.editable
+                if (result.editable || stored.attachments == submitted.attachments) installThreadDraft(stored)
+                val transmitted = ready.mapTo(HashSet()) { it.first }
+                repo.releaseDraftParts(attachments.filterNot { it.first in transmitted }.map { it.first })
+                if (result.acceptedId != null && result.editable) {
+                    repo.releaseDraftParts(ready.map { it.first })
+                    repo.scope.launch { repo.refreshDraftPreview(convoId) }
+                    if (ready.isNotEmpty()) repo.requestCompressionCleanup()
+                } else DsmsToast.makeText(this@ThreadActivity,
+                    if (admissionBlocked) R.string.compose_admission_unknown else R.string.compose_admission_draft_kept,
+                    Toast.LENGTH_LONG).show()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 DsmsToast.makeText(this@ThreadActivity, R.string.delivery_failed_plain, Toast.LENGTH_SHORT).show()
             } finally {
-                if (!ownershipTransferred) replacements.forEach { ComposeAttachments.ownedPart(this@ThreadActivity, it.first)?.delete() }
+                if (!ownershipTransferred) repo.releaseDraftParts(replacements.map { it.first })
                 submitting = false
-                binding.composeInput.isEnabled = true
-                if (threadShown && hasWindowFocus() && viewportNavigation == submitNavigation && composeMode) enterComposeMode()
+                binding.composeInput.isEnabled = draftEditable
+                binding.btnSend.isEnabled = draftEditable
+                binding.btnAttach.isEnabled = draftEditable
+                if (draftEditable && threadShown && hasWindowFocus() && viewportNavigation == submitNavigation && composeMode) enterComposeMode()
             }
         }
     }
@@ -2112,7 +2173,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 return@launch
             }
             if (isFinishing || isDestroyed) return@launch
-            val busy = submitting || hasUnsent() || stagingJob?.isActive == true || prefs.storedDraft(c.id).hasContent
+            val busy = submitting || !draftEditable || hasUnsent() || stagingJob?.isActive == true || prefs.storedDraft(c.id).hasContent
             val dialog = DsmsAlertBuilder(this@ThreadActivity)
                 .setTitle(R.string.thread_share_pending)
                 .setMessage(if (busy) R.string.thread_share_waiting_draft else R.string.thread_share_can_load)
@@ -2137,7 +2198,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     private fun loadThreadShare(c: ConversationEntity, share: ThreadShareHandoff.Pending) {
-        if (submitting || hasUnsent() || stagingJob?.isActive == true) {
+        if (submitting || !draftEditable || hasUnsent() || stagingJob?.isActive == true) {
             DsmsToast.makeText(this, R.string.thread_share_waiting_draft, Toast.LENGTH_LONG).show()
             return
         }
@@ -2160,6 +2221,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     return@launch
                 }
                 draftGeneration = next
+                draftBaseline = prefs.storedDraft(c.id)
                 binding.composeInput.setText(share.text)
                 binding.composeInput.setSelection(share.text.length)
                 pendingAttachments.addAll(share.parts)
@@ -2185,6 +2247,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     private fun addAttachment(path: String, mime: String, name: String) {
+        if (!draftEditable) { repo.releaseDraftParts(listOf(path)); return }
         pendingAttachments.add(Triple(path, mime, name))
         updateAttachmentChip()
         saveDraft()
@@ -2215,7 +2278,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     /** OK on the chip: list every staged file — pick one to remove, or remove all. */
     private fun manageAttachments() {
-        if (submitting || pendingAttachments.isEmpty()) return
+        if (submitting || !draftEditable || pendingAttachments.isEmpty()) return
         val snapshot = pendingAttachments.toList()
         val labels = snapshot.map { it.third } + getString(R.string.remove_all)
         DsmsAlertBuilder(this)
@@ -2223,9 +2286,11 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             .setItems(labels.toTypedArray()) { _, which ->
                 val item = snapshot.getOrNull(which)
                 fun remove(attachment: Triple<String, String, String>) {
-                    if (pendingAttachments.remove(attachment)) ComposeAttachments.ownedPart(this, attachment.first)?.delete()
+                    if (pendingAttachments.remove(attachment)) {
+                        if (saveDraft(durable = true)) repo.releaseDraftParts(listOf(attachment.first))
+                        else pendingAttachments.add(attachment)
+                    }
                     updateAttachmentChip()
-                    saveDraft()
                     enterComposeMode()
                 }
                 if (item == null) snapshot.forEach(::remove)
@@ -2235,13 +2300,14 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     private fun clearAttachments(deleteFiles: Boolean) {
-        if (deleteFiles) pendingAttachments.forEach { ComposeAttachments.ownedPart(this, it.first)?.delete() }
+        if (deleteFiles) repo.releaseDraftParts(pendingAttachments.map { it.first })
         pendingAttachments.clear()
         binding.attachmentRow.visibility = View.GONE
         binding.attachThumb.setImageDrawable(null)
     }
 
     private fun pickAttachment() {
+        if (!draftEditable || submitting) return
         // full Attach list. "Record audio" lives in the small first
         // popup (AttachOrPaste) only; Photo / Video / From gallery are one
         // "Photo/Video" item that opens the gallery picker (images+videos).
@@ -3521,7 +3587,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
 
     private fun scheduleSend() {
-        if (submitting) return
+        if (submitting || !draftEditable) return
         val text = binding.composeInput.text?.toString().orEmpty()
         if (text.isBlank()) {
             DsmsToast.makeText(this, R.string.schedule_needs_text, Toast.LENGTH_SHORT).show()

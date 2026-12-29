@@ -116,6 +116,10 @@ adb shell am instrument -w -e class com.shomer.messages.util.AutoReplyDecisionTe
   com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/auto-reply-decision.txt"
 grep -q '^OK (3 tests)' "$RUNNER_TEMP/auto-reply-decision.txt"
 echo "PASS: real Android preference rules enforce independent blocked and normal auto-replies"
+adb shell am instrument -w -e class com.shomer.messages.data.ThreadAdmissionDeviceTest \
+  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/thread-admission.txt"
+grep -q '^OK (2 tests)' "$RUNNER_TEMP/thread-admission.txt"
+echo "PASS: real thread journal and local queue fixture reject a stale editor without carrier use"
 adb uninstall com.shomer.messages.debug.test
 fi
 if [[ "$shard" != native ]]; then

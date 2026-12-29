@@ -362,6 +362,26 @@ class Prefs(context: Context) {
         commitRecoveredComposeDraft(id, submitted, "pin:$token", old)
     }
 
+    /** Thread editor compare-and-set; a pinned submission is never ordinary editable ownership. */
+    internal fun saveThreadDraft(id: Long, expected: StoredDraft, next: StoredDraft, durable: Boolean): Boolean = synchronized(draftGuard) {
+        val old = storedDraft(id)
+        if (old != expected || next.generation != old.generation ||
+            sp.getString("draft_admission_origin_$id", null)?.startsWith("pin:") == true) return@synchronized false
+        if (durable) commitRecoveredComposeDraft(id, next, null, old)
+        else saveDraftSnapshot(id, old.generation, next.text, next.attachments, next.start, next.end, expected = old)
+    }
+
+    /** The durable receipt retires only the exact pinned thread buffer. */
+    internal fun disposeAcceptedThreadDraft(id: Long, generation: Long, token: String,
+                                            text: String, attachments: String): Boolean = synchronized(draftGuard) {
+        val old = storedDraft(id)
+        if (old.generation > generation) return@synchronized true
+        if (old.generation != generation || generation == Long.MAX_VALUE ||
+            sp.getString("draft_admission_origin_$id", null) != "pin:$token" ||
+            old.text != text || old.attachments != attachments) return@synchronized false
+        commitRecoveredComposeDraft(id, StoredDraft("", "", 0, 0, generation + 1, null, "", null), null, old)
+    }
+
     /** A committed send retires its old generation, never another editor's changed payload. */
     internal fun disposeAcceptedComposeDraft(id: Long, generation: Long, token: String, text: String,
                                              attachments: String, recipients: String, mode: Int): Boolean = synchronized(draftGuard) {

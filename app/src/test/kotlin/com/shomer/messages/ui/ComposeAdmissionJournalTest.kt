@@ -35,6 +35,26 @@ class ComposeAdmissionJournalTest {
     private val entry = Entry(Owner(Kind.DRAFT, generation = 9), token(1), token(2), listOf("attachment_2.m4a"))
     private val receipt = Receipt(conversation = 42, message = 43)
 
+    @Test fun threadOwnerSurvivesGenerationAdvanceAndIsIndependentOfOtherChats() {
+        val bytes = Bytes()
+        val journal = bytes.open()
+        val thread = entry.copy(owner = Owner(Kind.THREAD, 9, "42"), destination = 42)
+        assertTrue(journal.prepare(thread))
+        val newer = thread.copy(owner = Owner(Kind.THREAD, 10, "42"), token = token(3), editor = token(4))
+        assertFalse(journal.prepare(newer))
+        val other = newer.copy(owner = Owner(Kind.THREAD, 10, "44"), destination = 44)
+        assertTrue(journal.prepare(other))
+        assertTrue(journal.arm(thread.owner, thread.token))
+        assertFalse(journal.rejectUnarmed(thread.owner, thread.token))
+        assertFalse(journal.accept(thread.owner, thread.token, Receipt(44, 43)))
+        assertTrue(journal.accept(thread.owner, thread.token, receipt))
+        assertEquals(Lookup.Found(thread.copy(state = State.ACCEPTED, receipt = receipt)), bytes.open().lookupThread(42))
+        assertEquals(Lookup.Found(other), bytes.open().lookupThread(44))
+        assertTrue(journal.acknowledge(thread.owner, thread.token))
+        assertEquals(Lookup.Editable, journal.lookupThread(42))
+        assertFalse(journal.prepare(newer.copy(destination = 44)))
+    }
+
     @Test fun recreationAndFreshDraftOpenAreBothFencedByOneDurableOwner() {
         val bytes = Bytes()
         val old = bytes.open()

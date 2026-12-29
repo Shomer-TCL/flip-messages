@@ -27,6 +27,7 @@ internal object ExternalShareSnapshot {
 
     private fun validLink(owner: ComposeAdmissionJournal.Owner, receipt: String): Boolean =
         owner.checkpoint != receipt && when (owner.kind) {
+            ComposeAdmissionJournal.Kind.THREAD -> false
             ComposeAdmissionJournal.Kind.DRAFT -> owner.generation >= 0L &&
                 owner.checkpoint.isEmpty() && owner.forwardOwner.isEmpty()
             ComposeAdmissionJournal.Kind.EXTERNAL -> owner.generation == 0L &&

@@ -10,6 +10,21 @@ class ThreadDraftWiringTest {
     private fun main(path: String): File =
         listOf(File("src/main/$path"), File("app/src/main/$path")).first { it.isFile }
 
+    @Test fun sendUsesDurableAdmissionAndExactLocalReceiptInsteadOfDirectTransport() {
+        val source = main("kotlin/com/shomer/messages/ui/ThreadActivity.kt").readText()
+        val submit = source.substringAfter("private fun submitDraft(").substringBefore("private fun applySharedContent(")
+        assertTrue(submit.indexOf("prefs.saveThreadDraft(") in 0 until submit.indexOf("threadAdmission.submit("))
+        assertTrue(submit.indexOf("threadAdmission.submit(") in 0 until submit.indexOf("acceptedLocalSend("))
+        assertFalse(submit.contains("repo.sendText("))
+        assertFalse(submit.contains("repo.sendAttachment("))
+        assertFalse(submit.contains("repo.scheduleMessage("))
+        val admission = main("kotlin/com/shomer/messages/ui/ThreadAdmission.kt").readText()
+        assertTrue(admission.indexOf("editors.prepare(") in 0 until admission.indexOf("prefs.pinComposeDraft("))
+        assertTrue(admission.indexOf("prefs.pinComposeDraft(") in 0 until admission.indexOf("ComposeCarrierAdmission(journal).submit"))
+        assertTrue(admission.contains("State.ARMED) return Resolution(false)"))
+        assertTrue(admission.contains("prefs.disposeAcceptedThreadDraft"))
+    }
+
     @Test fun theSnapshotOwnsComposerTextCursorAndInstanceRestore() {
         val source = main("kotlin/com/shomer/messages/ui/ThreadActivity.kt").readText()
         assertTrue(source.contains("binding.composeInput.setText(stored.text)"))

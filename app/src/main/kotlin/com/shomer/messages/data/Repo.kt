@@ -2084,6 +2084,7 @@ class Repo private constructor(private val context: Context) {
         if (NotesChat.isNotes(target)) {
             val id = NotesChat.saveFromCompose(context, db, convoId, text, attachments, evidence)
                 ?: return@withContext null
+            messageCommitted(convoId)
             scope.launch {
                 if (text.isNotBlank()) extractElements(id, text)
                 refreshAndPing(convoId)
@@ -2167,6 +2168,7 @@ class Repo private constructor(private val context: Context) {
             return null
         } ?: return null
         evidence?.acceptedId = id
+        messageCommitted(convoId)
         if (autoReplyPermit != null) {
             try {
                 // The bounded wake/receiver lifetime must own actual carrier
@@ -2293,6 +2295,7 @@ class Repo private constructor(private val context: Context) {
             }
         } ?: return null
         evidence?.acceptedId = id
+        messageCommitted(convoId)
         // The durable queue owns these files now. Opening another screen must
         // not cancel the prepared send after the draft was accepted.
         scope.launch { refreshAndPing(convoId) }
@@ -2300,34 +2303,46 @@ class Repo private constructor(private val context: Context) {
             // videos over the carrier ceiling go through the compression
             // engine; a failed compression keeps the original path so nothing
             // that used to send can break (engine logs every step)
-            val prepared = attachments.map { a ->
-                val (path, mime, name) = a
-                if (mime.startsWith("video/")) {
-                    val f = java.io.File(path)
-                    if (f.exists() && f.length() > headroom) {
-                        com.shomer.messages.util.VideoCompressor
-                            .compress(context, f, headroom)
-                            ?.let { compressed ->
-                                val durable = runCatching {
-                                    val dir = File(context.filesDir, "parts").apply { mkdirs() }
-                                    val destination = File.createTempFile("compressed_", ".mp4", dir)
-                                    try {
-                                        if (!compressed.renameTo(destination)) {
-                                            compressed.copyTo(destination, overwrite = true)
-                                        }
-                                        destination
-                                    } catch (e: Exception) {
-                                        destination.delete()
-                                        throw e
+            val prepared = try {
+                com.shomer.messages.sms.OutboundMediaBudget.prepare {
+                    attachments.map { a ->
+                        val (path, mime, name) = a
+                        if (mime.startsWith("video/")) {
+                            val f = java.io.File(path)
+                            if (f.exists() && f.length() > headroom) {
+                                com.shomer.messages.util.VideoCompressor
+                                    .compress(context, f, headroom)
+                                    ?.let { compressed ->
+                                        val durable = runCatching {
+                                            val dir = File(context.filesDir, "parts").apply { mkdirs() }
+                                            val destination = File.createTempFile("compressed_", ".mp4", dir)
+                                            try {
+                                                if (!compressed.renameTo(destination)) {
+                                                    compressed.copyTo(destination, overwrite = true)
+                                                }
+                                                destination
+                                            } catch (e: Exception) {
+                                                destination.delete()
+                                                throw e
+                                            }
+                                        }.getOrNull()
+                                        compressed.delete()
+                                        durable?.let { Triple(it.absolutePath, "video/mp4",
+                                            name.substringBeforeLast('.', name) + ".mp4") }
                                     }
-                                }.getOrNull()
-                                compressed.delete()
-                                durable?.let { Triple(it.absolutePath, "video/mp4",
-                                    name.substringBeforeLast('.', name) + ".mp4") }
-                            }
-                            ?: a
-                    } else a
-                } else a
+                                    ?: a
+                            } else a
+                        } else a
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (failure: Exception) {
+                recoverOutgoingMessage(id)
+                return@launch
+            } catch (failure: OutOfMemoryError) {
+                recoverOutgoingMessage(id)
+                return@launch
             }
             val staged = prepared.toMutableList()
             val temporaryOutputs = prepared.zip(attachments).mapNotNull { (new, old) ->
@@ -2530,6 +2545,11 @@ class Repo private constructor(private val context: Context) {
 
     // ---- status updates from receivers ----
 
+    /** No carrier call while holding the SMS insert gate; only native mirror
+     * registration. The MMS gate similarly prevents ingesting an in-flight mirror. */
+    internal suspend fun <T> withOutgoingSmsProviderWrite(block: suspend () -> T): T = smsInsertMutex.withLock { block() }
+    internal suspend fun <T> withOutgoingMmsProviderWrite(block: suspend () -> T): T = mmsIngestMutex.withLock { block() }
+
     /** Claim once before creating any provider rows or handing the send to Android. */
     internal suspend fun beginDispatch(messageId: Long, targets: List<String>, mms: Boolean): String? {
         outgoingRecovery.await()
@@ -2568,7 +2588,8 @@ class Repo private constructor(private val context: Context) {
     ): Boolean {
         val isMms = db.dispatches().find(messageId, target, token)?.isMms ?: return false
         val snapshot = providerId?.let { ProviderMessageIdentity.read(context, isMms, it) }
-            ?.takeIf { !it.isIncoming && (providerDate == null || it.cells["date"]?.toLongOrNull() == providerDate) }
+            ?.takeIf { it.canDelete && !it.isIncoming && (providerDate == null || it.cells["date"]?.toLongOrNull() == providerDate) }
+        if (providerId != null && snapshot == null) return false
         return db.withTransaction {
         val row = db.dispatches().find(messageId, target, token) ?: return@withTransaction false
         val m = db.messages().byId(messageId) ?: return@withTransaction false
@@ -2660,7 +2681,26 @@ class Repo private constructor(private val context: Context) {
                 }
             }
         }
-        refreshAndPing(result.first)
+        messageCommitted(result.first)
+    }
+
+    /** Exact durable copy ownership remains valid beyond the bounded legacy
+     * preferences map. Only verified positive MMS Sent evidence reconciles a
+     * crossed handoff; an outbox/failed/unknown native row never authorizes retry. */
+    internal suspend fun reconcileOutgoingProvider(snapshot: ProviderMessageIdentity.Snapshot): Boolean {
+        if (snapshot.isIncoming || !snapshot.canDelete) return false
+        val copies = db.dispatches().byProvider(snapshot.isMms, snapshot.id, snapshot.fingerprint)
+        if (copies.isEmpty()) return false
+        val exact = copies.singleOrNull() ?: return true // ambiguous ownership: suppress import, not status mutation
+        if (exact.isMms && exact.sent == "." && exact.handoffState != DispatchPolicy.PREPARED &&
+            snapshot.cells["msg_box"] == Telephony.Mms.MESSAGE_BOX_SENT.toString()) {
+            val fresh = ProviderMessageIdentity.read(context, true, snapshot.id)
+            if (fresh?.matchesVerified(exact.providerFingerprint, expectedMine = true) == true &&
+                fresh.cells["msg_box"] == Telephony.Mms.MESSAGE_BOX_SENT.toString()) {
+                onDispatchResult(exact.messageId, exact.target, exact.token, 0, true)
+            }
+        }
+        return true
     }
 
     /** Box moved in the system store (outbox -> sent/failed): reflect it on a
@@ -2944,6 +2984,26 @@ class Repo private constructor(private val context: Context) {
             }
         }
         ChangeBus.ping()
+    }
+
+    /** A stale draft editor must not unlink another draft, journal or a committed part. */
+    internal fun releaseDraftParts(paths: List<String>) {
+        if (paths.isEmpty()) return
+        scope.launch {
+            val prefs = Prefs.get(context)
+            val journal = com.shomer.messages.ui.PrivateComposeAdmissionStore.journal(context)
+            attachmentStorageMutex.withLock {
+                for (path in paths.distinct()) {
+                    val file = com.shomer.messages.ui.ComposeAttachments.ownedPart(context, path) ?: continue
+                    if (db.parts().countByPath(path) != 0 || db.parts().countByPath(file.path) != 0) continue
+                    prefs.ifNoDraftPartReference(path) {
+                        prefs.ifNoDraftPartReference(file.path) {
+                            journal.ifUnownedPart(file.name) { file.delete() }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /** Only app-owned files with their complete, expected content may be used. */
@@ -3334,6 +3394,7 @@ class Repo private constructor(private val context: Context) {
                     } }
                     // Only after the required alarm was registered and Room committed.
                     evidence?.acceptedId = committed
+                    if (committed != null) messageCommitted(convoId)
                     committed
                 } catch (e: Exception) {
                     armedId?.let { runCatching { cancelAlarm(it) } }

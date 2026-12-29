@@ -21,7 +21,7 @@ internal class ComposeAdmissionJournal(
         fun replace(entries: List<Entry>)
     }
 
-    enum class Kind { DRAFT, EXTERNAL, FORWARD }
+    enum class Kind { DRAFT, EXTERNAL, FORWARD, THREAD }
     data class Owner(val kind: Kind, val generation: Long = 0, val checkpoint: String = "",
                      val forwardOwner: String = "")
 
@@ -68,7 +68,8 @@ internal class ComposeAdmissionJournal(
         if (!valid(entry) || entry.state != State.PREPARED) return@synchronized false
         change { entries ->
             if (entries.size >= MAX_ENTRIES || entries.any {
-                    it.owner == entry.owner || it.token == entry.token || it.editor == entry.editor
+                    it.owner == entry.owner || it.token == entry.token || it.editor == entry.editor ||
+                        (entry.owner.kind == Kind.THREAD && it.owner.kind == Kind.THREAD && it.owner.checkpoint == entry.owner.checkpoint)
                 } || !verifyCustody()) null
             else entries + entry.copy(parts = entry.parts.toList())
         }
@@ -96,6 +97,15 @@ internal class ComposeAdmissionJournal(
             if (entry == null || entry.state !in setOf(State.ACCEPTED, State.REJECTED)) null
             else entries.filterNot { it.token == attempt }
         }
+    }
+
+    /** A receipt can outlive the previous draft generation after durable retirement. */
+    fun lookupThread(conversation: Long): Lookup = synchronized(lock) {
+        if (conversation <= 0) return@synchronized Lookup.Unavailable
+        try {
+            val matches = read().filter { it.owner.kind == Kind.THREAD && it.owner.checkpoint == conversation.toString() }
+            when (matches.size) { 0 -> Lookup.Editable; 1 -> Lookup.Found(matches.single()); else -> Lookup.Unavailable }
+        } catch (_: Exception) { Lookup.Unavailable }
     }
 
     /** Serialize a part unlink with new claims; unavailable storage never authorizes deletion. */
@@ -162,13 +172,15 @@ internal class ComposeAdmissionJournal(
         private val part = Regex("[A-Za-z0-9_][A-Za-z0-9._-]{0,179}")
         private fun validPart(name: String) = part.matches(name)
         private fun validOwner(owner: Owner): Boolean = when (owner.kind) {
+            Kind.THREAD -> owner.generation >= 0 && owner.checkpoint.toLongOrNull()?.let { it > 0 && it.toString() == owner.checkpoint } == true && owner.forwardOwner.isEmpty()
             Kind.DRAFT -> owner.generation >= 0 && owner.checkpoint.isEmpty() && owner.forwardOwner.isEmpty()
             Kind.EXTERNAL -> owner.generation == 0L && token.matches(owner.checkpoint) && owner.forwardOwner.isEmpty()
             Kind.FORWARD -> owner.generation == 0L && token.matches(owner.checkpoint) && token.matches(owner.forwardOwner)
         }
         private fun valid(entry: Entry): Boolean {
             val receipt = entry.receipt
-            return validOwner(entry.owner) && entry.destination >= 0 && token.matches(entry.token) && token.matches(entry.editor) &&
+            return validOwner(entry.owner) && entry.destination >= 0 &&
+                (entry.owner.kind != Kind.THREAD || entry.destination.toString() == entry.owner.checkpoint) && token.matches(entry.token) && token.matches(entry.editor) &&
                 entry.parts.size <= MAX_PARTS && entry.parts.all(::validPart) &&
                 entry.parts.toSet().size == entry.parts.size &&
                 if (entry.state == State.ACCEPTED) receipt != null && receipt.conversation > 0 && receipt.message > 0 &&

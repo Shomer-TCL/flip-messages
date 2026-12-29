@@ -15,9 +15,12 @@ import com.shomer.messages.R
 import com.shomer.messages.data.Repo
 import com.shomer.messages.util.Prefs
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 
 object Sender {
+    private val ordinarySmsSlots = Semaphore(2)
 
     const val EXTRA_MESSAGE_ID = "dsms_message_id"
     const val EXTRA_RECIPIENT = "dsms_recipient"
@@ -82,7 +85,7 @@ object Sender {
     /** Broadcast/single SMS: one provider outbox row + one system send per recipient. */
     fun sendSmsToAll(context: Context, messageId: Long, text: String, addresses: List<String>) {
         val app = context.applicationContext
-        Repo.get(app).scope.launch { sendSmsAwaitHandoff(app, messageId, text, addresses) }
+        Repo.get(app).scope.launch { ordinarySmsSlots.withPermit { sendSmsAwaitHandoff(app, messageId, text, addresses) } }
     }
 
     /** Await preparation and the actual carrier call, not carrier delivery.
@@ -119,32 +122,36 @@ object Sender {
         if (dest.isBlank() || text.isBlank()) return false
         val smsManager = managerForOutgoing(context, subscription)
         val parts = smsManager.divideMessage(text)?.takeIf { it.isNotEmpty() } ?: return false
-        val rowDate = System.currentTimeMillis()
-        val providerId = runCatching {
-            val values = ContentValues().apply {
-                put(Telephony.Sms.ADDRESS, dest)
-                put(Telephony.Sms.BODY, text)
-                put(Telephony.Sms.DATE, rowDate)
-                put(Telephony.Sms.READ, 1)
-                put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_OUTBOX)
-                if (subscription >= 0) put("sub_id", subscription)
+        val registered = repo.withOutgoingSmsProviderWrite {
+            val rowDate = System.currentTimeMillis()
+            val providerId = runCatching {
+                val values = ContentValues().apply {
+                    put(Telephony.Sms.ADDRESS, dest)
+                    put(Telephony.Sms.BODY, text)
+                    put(Telephony.Sms.DATE, rowDate)
+                    put(Telephony.Sms.READ, 1)
+                    put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_OUTBOX)
+                    if (subscription >= 0) put("sub_id", subscription)
+                }
+                context.contentResolver.insert(Telephony.Sms.CONTENT_URI, values)
+                    ?.lastPathSegment?.toLongOrNull()
+            }.getOrNull()
+            val linked = repo.registerDispatch(messageId, dest, token, parts.size, providerId, rowDate)
+            if (providerId != null) {
+                if (linked) com.shomer.messages.util.BroadcastCopies.recordSms(context, providerId, messageId, rowDate)
+                else runCatching {
+                    val native = com.shomer.messages.data.ProviderMessageIdentity.read(context, false, providerId)
+                        ?.takeIf { it.canDelete && !it.isIncoming && it.cells["date"] == rowDate.toString() &&
+                            it.cells["address"] == dest && it.cells["body"] == text &&
+                            it.cells["type"] == Telephony.Sms.MESSAGE_TYPE_OUTBOX.toString() }
+                        ?: return@runCatching
+                    val (guard, args) = native.guard()
+                    context.contentResolver.delete(com.shomer.messages.data.ProviderMessageIdentity.uri(false, providerId), guard, args)
+                }
             }
-            context.contentResolver.insert(Telephony.Sms.CONTENT_URI, values)
-                ?.lastPathSegment?.toLongOrNull()
-        }.getOrNull()
-        if (providerId != null) {
-            // Track every copy, including the primary row of an earlier attempt.
-            com.shomer.messages.util.BroadcastCopies.recordSms(context, providerId, messageId, rowDate)
+            linked
         }
-        if (!repo.registerDispatch(messageId, dest, token, parts.size, providerId, rowDate)) {
-            if (providerId != null) runCatching {
-                context.contentResolver.delete(
-                    android.content.ContentUris.withAppendedId(Telephony.Sms.CONTENT_URI, providerId),
-                    "${Telephony.Sms.DATE} = ?", arrayOf(rowDate.toString())
-                )
-            }
-            return false
-        }
+        if (!registered) return false
 
         val wantDelivery = Prefs.get(context).deliveryReports
         val sentIntents = ArrayList<PendingIntent>(parts.size)
@@ -202,7 +209,9 @@ object Sender {
             for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
             return
         }
-        prepareMms(app, repo, messageId, token, text, addresses, targets, broadcast, attachments, subscription)
+        OutboundMediaBudget.prepare {
+            prepareMms(app, repo, messageId, token, text, addresses, targets, broadcast, attachments, subscription)
+        }
     }
 
     private suspend fun prepareMms(
@@ -232,7 +241,7 @@ object Sender {
             // an attachment that can't be read used to be skipped
             // quietly and the MMS went out without it. Now the send stops, the
             // message is marked Failed and a themed message says why.
-            val failUnreadable = { name: String, why: String ->
+            suspend fun failUnreadable(name: String, why: String) {
                 com.shomer.messages.util.DiagLog.log(
                     context, "mms-send", "REFUSED: attachment $name unreadable ($why) (msg=$messageId)")
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -241,9 +250,7 @@ object Sender {
                         android.widget.Toast.LENGTH_LONG
                     ).show()
                 }
-                repo.scope.launch {
-                    for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
-                }
+                for (target in targets) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
             }
             val loaded = ArrayList<Att>()
             for ((path, mime, name) in attachments) {
@@ -284,6 +291,7 @@ object Sender {
             val edge = maxOf(limits.maxImageWidth, limits.maxImageHeight)
                 .takeIf { it > 0 }?.coerceAtMost(maxEdge) ?: maxEdge
             val finalAtts = ArrayList<Triple<ByteArray, String, String>>()
+            var remaining = cap.toLong() - text.toByteArray().size
             for (a in loaded) {
                 if (shrinkable(a) && mode != "original" && a.size > perImageBudget) {
                     val shrunk = com.shomer.messages.util
@@ -294,14 +302,29 @@ object Sender {
                             context, "mms-send",
                             "shrunk ${a.name}: ${a.size / 1024} KB -> ${shrunk.size / 1024} KB"
                         )
+                        if (shrunk.size > remaining) { failUnreadable(a.name, "over total carrier limit"); return }
+                        remaining -= shrunk.size
                         finalAtts.add(Triple(shrunk, "image/jpeg", jpgName))
                         continue
                     }
                 }
                 // A failed shrink is not permission to load a huge original.
-                if (a.size > cap) { failUnreadable(a.name, "over carrier limit"); return }
+                if (a.size > remaining || a.size <= 0L) { failUnreadable(a.name, "over carrier limit"); return }
                 try {
-                    finalAtts.add(Triple(a.file.readBytes(), a.mime, a.name))
+                    val bytes = ByteArray(a.size.toInt())
+                    a.file.inputStream().use { stream ->
+                        var offset = 0
+                        while (offset < bytes.size) {
+                            val read = stream.read(bytes, offset, bytes.size - offset)
+                            if (read <= 0) { failUnreadable(a.name, "size changed"); return }
+                            offset += read
+                        }
+                        if (stream.read() != -1) { failUnreadable(a.name, "size changed"); return }
+                    }
+                    remaining -= bytes.size
+                    finalAtts.add(Triple(bytes, a.mime, a.name))
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     failUnreadable(a.name, e.javaClass.simpleName); return
                 } catch (_: OutOfMemoryError) {
@@ -324,25 +347,28 @@ object Sender {
             for (target in targets) {
                 val to = if (broadcast) listOf(target) else addresses
                 try {
-                    com.klinker.android.send_message.SystemMmsSender.send(
-                        context, messageId, text, to, finalAtts,
-                        requestDeliveryReport = wantReport,
-                        requestReadReport = Prefs.get(context).requestReadReports,
-                        groupMms = !broadcast,
-                        attemptToken = token,
-                        target = target,
-                        subscription = subscription,
-                        onPrepared = { id, file ->
-                            if (id != null) com.shomer.messages.util.BroadcastCopies.record(context, id, messageId)
-                            repo.registerDispatch(messageId, target, token, 1, id, stagedFile = file)
-                        },
-                        handoff = { transmit ->
-                            val claimed = canUseSubscription(context, subscription) &&
-                                repo.dispatchHandoff(messageId, target, token, to, text, transmit)
-                            if (!claimed) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
-                            claimed
-                        }
-                    )
+                    repo.withOutgoingMmsProviderWrite {
+                        com.klinker.android.send_message.SystemMmsSender.send(
+                            context, messageId, text, to, finalAtts,
+                            requestDeliveryReport = wantReport,
+                            requestReadReport = Prefs.get(context).requestReadReports,
+                            groupMms = !broadcast,
+                            attemptToken = token,
+                            target = target,
+                            subscription = subscription,
+                            onPrepared = { id, file ->
+                                val linked = repo.registerDispatch(messageId, target, token, 1, id, stagedFile = file)
+                                if (linked && id != null) com.shomer.messages.util.BroadcastCopies.record(context, id, messageId)
+                                linked
+                            },
+                            handoff = { transmit ->
+                                val claimed = canUseSubscription(context, subscription) &&
+                                    repo.dispatchHandoff(messageId, target, token, to, text, transmit)
+                                if (!claimed) repo.onDispatchResult(messageId, target, token, 0, false, dispatchFailed = true)
+                                claimed
+                            }
+                        )
+                    }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
