@@ -25,9 +25,15 @@ internal data class AttachmentSource(
 internal object VisibleAttachment {
     private val permits = Semaphore(2)
     suspend fun load(context: Context, repo: Repo, convo: Long, candidate: PartEntity,
-                     exactSource: Boolean = false): PartEntity? = permits.withPermit {
+                     exactSource: Boolean = false, allowFiltered: Boolean = false): PartEntity? = permits.withPermit {
         withContext(Dispatchers.IO) {
             try {
+            suspend fun permitted(): Boolean {
+                if (android.provider.Telephony.Sms.getDefaultSmsPackage(context) != context.packageName) return false
+                val c = repo.db.conversations().byId(convo) ?: return false
+                return !c.walled && (!c.filtered || allowFiltered)
+            }
+            if (!permitted()) return@withContext null
             val original = repo.db.parts().visiblePart(convo, candidate.id)
                 ?.takeIf { it.messageId == candidate.messageId } ?: return@withContext null
             if (exactSource && AttachmentSource.of(original) != AttachmentSource.of(candidate))
@@ -42,7 +48,7 @@ internal object VisibleAttachment {
             val fresh = repo.db.parts().visiblePart(convo, original.id)
                 ?.takeIf { AttachmentSource.of(it) == AttachmentSource.of(original) }
                 ?: return@withContext null
-            fresh.takeIf { complete(it) }
+            fresh.takeIf { permitted() && complete(it) }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { null }
         }

@@ -350,8 +350,8 @@ interface ConversationDao {
     @Query("SELECT hidden FROM conversations WHERE id = :id")
     fun observeHidden(id: Long): kotlinx.coroutines.flow.Flow<Boolean?>
 
-    @Query("SELECT (filtered=0 AND walled=0) FROM conversations WHERE id=:id")
-    fun observeMediaAllowed(id: Long): kotlinx.coroutines.flow.Flow<Boolean?>
+    @Query("SELECT CASE WHEN walled=1 THEN 2 WHEN filtered=1 THEN 1 ELSE 0 END FROM conversations WHERE id=:id")
+    fun observeMediaPolicy(id: Long): kotlinx.coroutines.flow.Flow<Int?>
 
     @Query("SELECT * FROM conversations WHERE convoKey = :key")
     suspend fun byKey(key: String): ConversationEntity?

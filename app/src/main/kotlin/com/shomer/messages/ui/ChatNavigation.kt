@@ -116,9 +116,11 @@ internal object ChatNavigation {
                     // Deliver an exact new route to its existing activity;
                     // CLEAR_TOP removes a stale viewer, never another draft.
                     tickets.cancel(ticket)
-                    from.startActivity(threadIntent(from, request).addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                    // Use the existing Activity's own task token. NEW_TASK
+                    // from a different task could match the shared affinity
+                    // of an unrelated external composer instead.
+                    same.startActivity(threadIntent(same, request).addFlags(
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
                 }
                 inspect || keepOrigin && root != null && from.taskId == root.taskId -> {
                     tickets.cancel(ticket)

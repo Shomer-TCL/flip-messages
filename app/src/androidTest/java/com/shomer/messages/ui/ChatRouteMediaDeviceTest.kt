@@ -1,0 +1,233 @@
+package com.shomer.messages.ui
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.os.Build
+import android.os.SystemClock
+import android.provider.Telephony
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.EditText
+import android.widget.TextView
+import androidx.recyclerview.widget.RecyclerView
+import androidx.room.withTransaction
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
+import androidx.viewpager2.widget.ViewPager2
+import com.shomer.messages.R
+import com.shomer.messages.data.*
+import com.shomer.messages.notify.NotificationOpenActivity
+import com.shomer.messages.util.Prefs
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.File
+
+/** Real Activities, Room, private image, physical D-pad/Back/OK
+ * on the disposable AOSP emulator. No carrier operations. */
+class ChatRouteMediaDeviceTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context get() = instrumentation.targetContext
+
+    private fun <T> ui(block: () -> T): T {
+        var result: Result<T>? = null
+        instrumentation.runOnMainSync { result = runCatching(block) }
+        return checkNotNull(result).getOrThrow()
+    }
+
+    private fun <T : Any> await(label: String, block: () -> T?): T {
+        val until = SystemClock.uptimeMillis() + 35_000
+        while (SystemClock.uptimeMillis() < until) {
+            ui(block)?.let { return it }
+            SystemClock.sleep(100)
+        }
+        error("Timed out: $label")
+    }
+
+    private fun resumed(): Activity? =
+        ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+            .firstOrNull { !it.isFinishing && !it.isDestroyed && it.hasWindowFocus() }
+
+    private fun threads(): List<ThreadActivity> =
+        Stage.values().filterNot { it == Stage.DESTROYED }.flatMap {
+            ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(it)
+        }.filterIsInstance<ThreadActivity>().distinct().filterNot { it.isFinishing || it.isDestroyed }
+
+    private fun main(): MainActivity = await("inbox visible") {
+        (resumed() as? MainActivity)?.takeIf { it.findViewById<View>(R.id.convoList)?.isShown == true }
+    }
+
+    private fun thread(id: Long): ThreadActivity = await("exact chat visible") {
+        (resumed() as? ThreadActivity)?.takeIf { it.navigationConversation() == id &&
+            it.findViewById<View>(R.id.msgList)?.isShown == true }
+    }
+
+    private fun open(from: Activity, route: ChatRoute) = ui { assertTrue(ChatNavigation.open(from, route)) }
+
+    private fun start(component: Class<out Activity>, extras: Intent.() -> Unit = {}) = ui {
+        context.startActivity(Intent(context, component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).apply(extras))
+    }
+
+    private fun key(code: Int) = instrumentation.sendKeyDownUpSync(code)
+
+    private fun imageFile(label: String): File {
+        val file = File.createTempFile("synthetic-route-", ".png", File(context.filesDir, "parts").apply { mkdirs() })
+        val image = Bitmap.createBitmap(384, 512, Bitmap.Config.ARGB_8888)
+        try {
+            image.eraseColor(if (label == "A") Color.rgb(30, 100, 160) else Color.rgb(120, 80, 30))
+            file.outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        } finally { image.recycle() }
+        return file
+    }
+
+    private fun activeImage(viewer: MediaViewerActivity): ZoomImageView? {
+        val pager = viewer.findViewById<ViewPager2>(R.id.pager) ?: return null
+        val recycler = pager.getChildAt(0) as? RecyclerView ?: return null
+        return recycler.findViewHolderForAdapterPosition(pager.currentItem)?.itemView
+            ?.findViewById<ZoomImageView>(R.id.pageImage)
+    }
+
+    private fun focusExactRow(thread: ThreadActivity, id: Long) {
+        await("exact synthetic message bound") {
+            val list = thread.findViewById<RecyclerView>(R.id.msgList) ?: return@await null
+            val adapter = list.adapter ?: return@await null
+            val pos = (0 until adapter.itemCount).firstOrNull { adapter.getItemId(it) == id } ?: return@await null
+            val row = list.findViewHolderForItemId(id)?.itemView
+            if (row == null) { list.scrollToPosition(pos); return@await null }
+            if (row.requestFocus() && row.hasFocus()) row else null
+        }
+    }
+
+    private fun viewerNamed(name: String): MediaViewerActivity = await("exact image decoded") {
+        val viewer = resumed() as? MediaViewerActivity ?: return@await null
+        val image = activeImage(viewer)
+        viewer.takeIf { viewer.findViewById<TextView>(R.id.mediaName)?.text?.toString()
+            ?.startsWith(name) == true && image != null && image.isShown && image.drawable != null }
+    }
+
+    @Test fun singleChatRouteAndMediaSurviveConcurrentLocalState() = runBlocking {
+        assertTrue("Synthetic Android11 emulator only", Build.VERSION.SDK_INT == 30 &&
+            (Build.HARDWARE == "ranchu" || Build.HARDWARE == "goldfish" ||
+                Build.FINGERPRINT.contains("generic") || Build.MODEL.contains("sdk_gphone", true)))
+        assertTrue(context.packageName.endsWith(".debug"))
+        assertEquals(context.packageName, Telephony.Sms.getDefaultSmsPackage(context))
+        val prefs = Prefs.get(context)
+        prefs.permissionsAsked = true
+        prefs.batteryPromptShown = true
+        prefs.softkeySetupDone = true
+        prefs.importDone = true
+        val repo = Repo.get(context)
+        check(DatabaseRecovery.ready(context))
+        val db = repo.db
+        val files = mutableListOf<File>()
+        val messages = mutableListOf<Long>()
+        val chats = mutableListOf<Long>()
+        val now = System.currentTimeMillis()
+        val aFile = imageFile("A").also(files::add)
+        val bFile = imageFile("B").also(files::add)
+        val extra = imageFile("B").also(files::add)
+        try {
+            for (number in listOf("2025550191", "2025550192")) {
+                assertNull(db.conversations().byKey(number))
+                chats += db.conversations().insert(ConversationEntity(convoKey = number, addresses = number,
+                    customName = "Synthetic route " + number.takeLast(1), snippet = "Synthetic local image",
+                    snippetDate = now))
+            }
+            suspend fun addPicture(chat: Long, file: File, name: String, date: Long): Long = db.withTransaction {
+                val id = db.messages().insert(MessageEntity(convoId = chat, address = "synthetic",
+                    body = "Synthetic local image", date = date, isMine = false,
+                    status = MsgStatus.RECEIVED, isMms = true))
+                messages += id
+                db.parts().insert(PartEntity(messageId = id, mimeType = "image/png",
+                    filePath = file.absolutePath, fileName = name, size = file.length(), width = 384, height = 512))
+                id
+            }
+            val a = chats[0]
+            val b = chats[1]
+            val aMessage = addPicture(a, aFile, "synthetic-a.png", now)
+            val bMessage = addPicture(b, bFile, "synthetic-b.png", now)
+            // A real pending-display row only. No provider identity, no carrier
+            // call; the separate transfer instrumentation owns network stubs.
+            messages += db.messages().insert(MessageEntity(convoId = a, address = "synthetic",
+                body = MmsStub.pendingBody(), date = now + 1, isMine = false,
+                status = MsgStatus.RECEIVED, isMms = true, mmsTransferState = MmsTransferState.DOWNLOADING))
+            start(MainActivity::class.java)
+            open(main(), ChatRoute(a, atBox = true))
+            val original = thread(a)
+            start(NotificationOpenActivity::class.java) { putExtra("convo_id", a) }
+            SystemClock.sleep(700) // let the transient notification activity deliver its route
+            await("same chat resumes actual existing activity") {
+                (resumed() as? ThreadActivity)?.takeIf { it === original && threads().size == 1 }
+            }
+
+            focusExactRow(original, aMessage)
+            key(KeyEvent.KEYCODE_DPAD_CENTER)
+            val viewer = viewerNamed("synthetic-a.png")
+            key(KeyEvent.KEYCODE_DPAD_CENTER)
+            await("zoom active") { activeImage(viewer)?.takeIf { it.isZoomedIn } }
+            addPicture(a, extra, "synthetic-unrelated.png", now + 2)
+            await("concurrent gallery update, same zoomed source") {
+                val current = activeImage(viewer)
+                viewer.takeIf { resumed() === viewer &&
+                    it.findViewById<TextView>(R.id.mediaName)?.text?.toString()?.startsWith("synthetic-a.png") == true &&
+                    current?.isZoomedIn == true &&
+                    it.findViewById<TextView>(R.id.mediaCounter)?.text?.toString()
+                        ?.startsWith(it.getString(R.string.media_counter, 2, 2)) == true }
+            }
+            key(KeyEvent.KEYCODE_BACK) // reset zoom
+            key(KeyEvent.KEYCODE_BACK) // leave media
+            assertSame(original, thread(a))
+
+            start(NotificationOpenActivity::class.java) { putExtra("convo_id", b) }
+            val other = thread(b)
+            await("one chat after different notification") { other.takeIf { threads().size == 1 } }
+            key(KeyEvent.KEYCODE_BACK)
+            main()
+            assertTrue(ui { threads().isEmpty() })
+
+            // Existing explicit password-unlocked filtered route must retain
+            // secure local media; a later wall immediately retires it.
+            db.conversations().setFiltered(b, true, false)
+            open(main(), ChatRoute(b, secureSource = true, filteredGrant = FilteredThreadAccess.issue(b)))
+            val filtered = thread(b)
+            focusExactRow(filtered, bMessage)
+            key(KeyEvent.KEYCODE_DPAD_CENTER)
+            val secured = viewerNamed("synthetic-b.png")
+            assertTrue(ui { secured.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0 })
+            db.conversations().setFiltered(b, true, true)
+            await("walled media closes") { resumed()?.takeUnless { it is MediaViewerActivity } }
+            db.conversations().setFiltered(b, false, false)
+
+            open(main(), ChatRoute(a, atBox = true))
+            val draftThread = thread(a)
+            ui {
+                val input = draftThread.findViewById<EditText>(R.id.composeInput)
+                input.requestFocus()
+                input.setText("Synthetic checkpoint")
+            }
+            start(MessageKeyActivity::class.java)
+            main()
+            assertTrue(ui { threads().isEmpty() })
+            open(main(), ChatRoute(a, atBox = true))
+            val restored = thread(a)
+            await("exact draft saved across Messages key") {
+                restored.findViewById<EditText>(R.id.composeInput)?.takeIf { it.text.toString() == "Synthetic checkpoint" }
+            }
+            key(KeyEvent.KEYCODE_BACK)
+            main()
+        } finally {
+            ui { Stage.values().filterNot { it == Stage.DESTROYED }.flatMap {
+                ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(it)
+            }.distinct().forEach { if (it.packageName == context.packageName && !it.isFinishing) it.finish() } }
+            db.withTransaction {
+                messages.forEach { db.parts().deleteByMessage(it); db.elements().deleteByMessage(it); db.messages().hardDelete(it) }
+                chats.forEach { db.conversations().delete(it); prefs.invalidateDraft(it) }
+            }
+            files.forEach { it.delete() }
+        }
+    }
+}

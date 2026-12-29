@@ -2,7 +2,7 @@ package com.shomer.messages.ui
 
 /** A hardware release belongs to the same press, page, and UI action that owned DOWN. */
 internal class MediaPagePress {
-    enum class Action { PREVIOUS, NEXT, PLAY_OR_ZOOM, ZOOM_IN, ZOOM_OUT, LEAVE_ZOOM, PAN, SEEK }
+    enum class Action { PREVIOUS, NEXT, PLAY_OR_ZOOM, ZOOM_IN, ZOOM_OUT, LEAVE_ZOOM, PAN, SEEK, RETRY }
 
     private data class Press(val physical: KeypadPressIdentity, val partId: Long, val action: Action)
     private var current: Press? = null

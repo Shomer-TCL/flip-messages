@@ -11,7 +11,10 @@ internal data class MediaWindow(val parts: List<PartEntity>, val before: Int, va
 }
 
 /** Bounded projection only. No attachment storage/provider recovery in Room. */
-internal suspend fun Repo.mediaWindow(convo: Long, wanted: Long): MediaWindow? = db.withTransaction {
+internal suspend fun Repo.mediaWindow(convo: Long, wanted: Long,
+                                      allowFiltered: Boolean = false): MediaWindow? = db.withTransaction {
+    val c = db.conversations().byId(convo) ?: return@withTransaction null
+    if (c.walled || c.filtered && !allowFiltered) return@withTransaction null
     val dao = db.parts()
     val anchor = if (wanted > 0) dao.mediaAnchor(convo, wanted) else dao.latestMedia(convo)
     if (anchor == null) return@withTransaction null

@@ -78,6 +78,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private var convoId = -1L
     private var convo: ConversationEntity? = null
     private var filteredAccess = false
+    private val mediaRouteOwner = java.util.UUID.randomUUID().toString()
     private var rows = ArrayList<MessageRow>()
     /** Unfiltered loaded window, including reaction fallback texts hidden in [rows]. */
     private var loadedRows = ArrayList<MessageRow>()
@@ -2801,8 +2802,9 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     ) {
         lifecycleScope.launch {
             val navigation = viewportNavigation
-            val part = VisibleAttachment.load(applicationContext, repo, convoId, candidate)
-            if (navigation != viewportNavigation || !hasWindowFocus() || isFinishing) return@launch
+            val part = VisibleAttachment.load(applicationContext, repo, convoId, candidate, allowFiltered = filteredAccess)
+            if (navigation != viewportNavigation || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                isFinishing || isDestroyed) return@launch
             if (part == null) DsmsToast.makeText(this@ThreadActivity, R.string.thread_attachment_unavailable,
                 Toast.LENGTH_SHORT).show()
             else openVisiblePartExternally(part, mimeOverride ?: part.mimeType)
@@ -3009,21 +3011,29 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             // A visual viewer can show precise loading/error/retry state.
             // Audio and external actions must first acquire complete bytes.
             val part = if (visible.isImage() || visible.isVideo()) visible
-                else VisibleAttachment.load(applicationContext, repo, convoId, visible)
-            if (navigation != viewportNavigation || !hasWindowFocus() || isFinishing) return@launch
+                else VisibleAttachment.load(applicationContext, repo, convoId, visible, allowFiltered = filteredAccess)
+            if (navigation != viewportNavigation || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                isFinishing || isDestroyed) return@launch
             if (part == null) DsmsToast.makeText(this@ThreadActivity, R.string.thread_attachment_unavailable,
                 Toast.LENGTH_SHORT).show()
             else openVisibleAttachment(part)
         }
     }
 
+    private fun mediaViewerIntent(partId: Long = -1L) =
+        Intent(this, MediaViewerActivity::class.java).apply {
+            putExtra(MediaViewerActivity.EXTRA_CONVO_ID, convoId)
+            putExtra(ConversationPrivacy.EXTRA_SECURE_SOURCE, privacy.protectsContent())
+            putExtra(MediaViewerActivity.EXTRA_PART_ID, partId)
+            if (filteredAccess && convo?.let { it.filtered && !it.walled } == true) {
+                putExtra(MediaViewerActivity.EXTRA_FILTERED_OWNER, mediaRouteOwner)
+                putExtra(MediaViewerActivity.EXTRA_FILTERED_GRANT, FilteredMediaAccess.issue(convoId, mediaRouteOwner))
+            }
+        }
+
     private fun openVisibleAttachment(part: com.shomer.messages.data.PartEntity) {
         if (part.isImage() || part.isVideo()) {
-            startActivity(Intent(this, MediaViewerActivity::class.java).apply {
-                putExtra(MediaViewerActivity.EXTRA_CONVO_ID, convoId)
-                putExtra(ConversationPrivacy.EXTRA_SECURE_SOURCE, privacy.protectsContent())
-                putExtra(MediaViewerActivity.EXTRA_PART_ID, part.id)
-            })
+            startActivity(mediaViewerIntent(part.id))
             return
         }
         if (part.isAudio()) {
@@ -3387,7 +3397,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     private fun savePart(candidate: com.shomer.messages.data.PartEntity) {
         lifecycleScope.launch {
-            val part = VisibleAttachment.load(applicationContext, repo, convoId, candidate)
+            val part = VisibleAttachment.load(applicationContext, repo, convoId, candidate, allowFiltered = filteredAccess)
             if (part == null) {
                 DsmsToast.makeText(this@ThreadActivity, R.string.thread_attachment_unavailable, Toast.LENGTH_SHORT).show()
                 return@launch
@@ -3476,9 +3486,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             }
         }
         if (hasMedia) items += getString(R.string.view_media) to {
-            startActivity(Intent(this, MediaViewerActivity::class.java)
-                .putExtra(MediaViewerActivity.EXTRA_CONVO_ID, convoId)
-                .putExtra(ConversationPrivacy.EXTRA_SECURE_SOURCE, privacy.protectsContent()))
+            startActivity(mediaViewerIntent())
         }
         if (!isNotes) items += getString(R.string.schedule_send) to { scheduleSend() }
         items += getString(R.string.remind_me) to {

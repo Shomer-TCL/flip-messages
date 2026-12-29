@@ -54,4 +54,13 @@ class ChatRouteTicketsTest {
         assertTrue(guard.contains("saveRegularDraft(showNow = true, durable = true)"))
         assertFalse(guard.contains("draftDone = true"))
     }
+
+    @Test fun sameChatUsesTheActualThreadTaskInsteadOfAffinityMatching() {
+        val path = "src/main/kotlin/com/shomer/messages/ui/ChatNavigation.kt"
+        val source = listOf(java.io.File(path), java.io.File("app/$path")).first { it.isFile }.readText()
+        val same = source.substringAfter("same != null ->").substringBefore("inspect ||")
+        assertTrue(same.contains("same.startActivity(threadIntent(same, request)"))
+        assertTrue(same.contains("Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP"))
+        assertFalse(same.contains("Intent.FLAG_ACTIVITY_NEW_TASK"))
+    }
 }

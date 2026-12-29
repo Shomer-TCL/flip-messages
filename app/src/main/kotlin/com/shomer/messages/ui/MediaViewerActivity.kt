@@ -1,6 +1,11 @@
 package com.shomer.messages.ui
 
 import android.os.Bundle
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
@@ -52,6 +57,8 @@ class MediaViewerActivity : BaseActivity() {
     companion object {
         const val EXTRA_CONVO_ID = "convo_id"
         const val EXTRA_PART_ID = "part_id"
+        internal const val EXTRA_FILTERED_OWNER = "media.filtered_owner"
+        internal const val EXTRA_FILTERED_GRANT = "media.filtered_grant"
         private const val STATE_PART_ID = "viewer.current_part_id"
     }
 
@@ -68,6 +75,20 @@ class MediaViewerActivity : BaseActivity() {
     private var applyingGallery = false
     private var initialPartId = -1L
     private var convoId = -1L
+    private var filteredAuthorized = false
+    private var roleReceiverRegistered = false
+    private val roleReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == android.provider.Telephony.Sms.Intents.ACTION_DEFAULT_SMS_PACKAGE_CHANGED) {
+                lifecycleScope.launch {
+                    val allowed = withContext(Dispatchers.IO) {
+                        android.provider.Telephony.Sms.getDefaultSmsPackage(applicationContext) == packageName
+                    }
+                    if (!allowed && !isFinishing) revokeMedia()
+                }
+            }
+        }
+    }
     private val pagePress = MediaPagePress()
     private var viewerDialog: android.app.Dialog? = null
 
@@ -83,6 +104,11 @@ class MediaViewerActivity : BaseActivity() {
 
         convoId = intent.getLongExtra(EXTRA_CONVO_ID, -1L)
         if (convoId <= 0) { finish(); return }
+        filteredAuthorized = savedInstanceState == null && FilteredMediaAccess.consume(convoId,
+            intent.getStringExtra(EXTRA_FILTERED_OWNER), intent.getStringExtra(EXTRA_FILTERED_GRANT))
+        intent.removeExtra(EXTRA_FILTERED_OWNER)
+        intent.removeExtra(EXTRA_FILTERED_GRANT)
+        if (filteredAuthorized) privacy.update(true)
         lifecycleScope.launch {
             repo.db.conversations().observeHidden(convoId).collect {
                 val wasSecure = privacy.protectsContent()
@@ -147,15 +173,10 @@ class MediaViewerActivity : BaseActivity() {
         binding.pager.visibility = View.INVISIBLE
         binding.mediaName.setText(R.string.media_loading)
         lifecycleScope.launch {
-            repo.db.conversations().observeMediaAllowed(convoId).collect { allowed ->
-                if (allowed != true && !isFinishing) {
-                    ++galleryGeneration
-                    galleryJob?.cancel()
-                    stopPlayback()
-                    binding.pager.visibility = View.INVISIBLE
-                    binding.pager.adapter = null
-                    unavailable()
-                    finish()
+            repo.db.conversations().observeMediaPolicy(convoId).collect { policy ->
+                if (policy == 0) filteredAuthorized = false
+                if (policy != 0 && !(policy == 1 && filteredAuthorized) && !isFinishing) {
+                    revokeMedia()
                 }
             }
         }
@@ -176,7 +197,10 @@ class MediaViewerActivity : BaseActivity() {
         galleryExplicit = step != 0 || reopenChooser
         galleryJob = lifecycleScope.launch {
             try {
-                val next = repo.mediaWindow(convoId, wanted)
+                val role = withContext(Dispatchers.IO) {
+                    android.provider.Telephony.Sms.getDefaultSmsPackage(applicationContext) == packageName
+                }
+                val next = if (role) repo.mediaWindow(convoId, wanted, filteredAuthorized) else null
                 if (generation != galleryGeneration || isFinishing ||
                     !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@launch
                 if (next == null) {
@@ -264,13 +288,36 @@ class MediaViewerActivity : BaseActivity() {
         super.onSaveInstanceState(outState)
     }
 
+    private fun revokeMedia() {
+        ++galleryGeneration
+        galleryJob?.cancel()
+        stopPlayback()
+        binding.pager.visibility = View.INVISIBLE
+        binding.pager.adapter = null
+        unavailable()
+        finish()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!roleReceiverRegistered) {
+            runCatching {
+                ContextCompat.registerReceiver(this, roleReceiver,
+                    IntentFilter(android.provider.Telephony.Sms.Intents.ACTION_DEFAULT_SMS_PACKAGE_CHANGED),
+                    ContextCompat.RECEIVER_EXPORTED)
+                roleReceiverRegistered = true
+            }
+        }
+    }
+
     private fun unavailable() {
         DsmsToast.makeText(this, R.string.thread_attachment_unavailable,
             android.widget.Toast.LENGTH_SHORT).show()
     }
 
     private suspend fun visibleFile(candidate: PartEntity): PartEntity? {
-        return VisibleAttachment.load(applicationContext, repo, convoId, candidate, exactSource = true)
+        return VisibleAttachment.load(applicationContext, repo, convoId, candidate, exactSource = true,
+            allowFiltered = filteredAuthorized)
     }
 
     // ---------------- thin auto-hiding bars ----------------
@@ -736,6 +783,10 @@ class MediaViewerActivity : BaseActivity() {
     }
 
     override fun onStop() {
+        if (roleReceiverRegistered) {
+            runCatching { unregisterReceiver(roleReceiver) }
+            roleReceiverRegistered = false
+        }
         ++galleryGeneration
         galleryJob?.cancel()
         galleryExplicit = false
@@ -797,10 +848,14 @@ class MediaViewerActivity : BaseActivity() {
                 MediaPagePress.Action.PLAY_OR_ZOOM
             else -> null
         }
-        if (action == MediaPagePress.Action.PLAY_OR_ZOOM &&
-            binding.pager.visibility != View.VISIBLE && event.action == KeyEvent.ACTION_UP &&
-            !event.isCanceled && hasWindowFocus()) {
-            requestGallery(selectedId)
+        if (action == MediaPagePress.Action.PLAY_OR_ZOOM && binding.pager.visibility != View.VISIBLE) {
+            val retry = MediaPagePress.Action.RETRY
+            val retryIdentity = selectedId.coerceAtLeast(0)
+            if (event.action == KeyEvent.ACTION_DOWN)
+                pagePress.down(key, retryIdentity, retry, event.repeatCount > 0, hasWindowFocus())
+            else if (event.action == KeyEvent.ACTION_UP &&
+                pagePress.up(key, retryIdentity, retry, event.isCanceled, hasWindowFocus()))
+                requestGallery(selectedId)
             return true
         }
         if (action != null) {
@@ -905,7 +960,8 @@ class MediaViewerActivity : BaseActivity() {
             holder.b.pageLabel.setText(R.string.media_loading)
             holder.itemView.setOnClickListener { onTap() }
             holder.loadJob = lifecycleScope.launch {
-                val available = VisibleAttachment.load(applicationContext, repo, convoId, p, exactSource = true)
+                val available = VisibleAttachment.load(applicationContext, repo, convoId, p, exactSource = true,
+                    allowFiltered = filteredAuthorized)
                 if (!owns()) return@launch
                 if (available == null) {
                     holder.b.pageLabel.setText(R.string.thread_attachment_unavailable)

@@ -37,6 +37,24 @@ class MediaWindowPolicyTest {
         assertTrue(viewer.contains("existing.applyWindow(parts, diff)"))
         assertTrue(viewer.contains("activeVideoView === vv"))
         assertTrue(viewer.contains("override fun onViewRecycled"))
-        assertTrue(viewer.contains("VisibleAttachment.load(applicationContext, repo, convoId, p, exactSource = true)"))
+        assertTrue(viewer.contains("VisibleAttachment.load(applicationContext, repo, convoId, p, exactSource = true,"))
+        assertTrue(viewer.contains("allowFiltered = filteredAuthorized"))
+    }
+
+    @Test fun filteredMediaGrantIsExactOwnerAndOneUse() {
+        var now = 100L
+        val grants = FilteredMediaGrants { now }
+        assertFalse(grants.consume(1, "route-a", null))
+        val other = grants.issue(1, "route-a")
+        assertFalse(grants.consume(2, "route-a", other))
+        assertFalse(grants.consume(1, "route-a", other))
+        val wrongOwner = grants.issue(1, "route-a")
+        assertFalse(grants.consume(1, "route-b", wrongOwner))
+        val exact = grants.issue(1, "route-a")
+        assertTrue(grants.consume(1, "route-a", exact))
+        assertFalse(grants.consume(1, "route-a", exact))
+        val old = grants.issue(1, "route-a")
+        now += 15_001
+        assertFalse(grants.consume(1, "route-a", old))
     }
 }
