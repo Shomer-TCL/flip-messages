@@ -313,6 +313,10 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <receiver android:name=".util.ReminderReceiver" android:exported="false" />
 
+        <service android:name=".sms.IncomingQueueJob"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="false" />
+
         <service android:name=".util.AutoRetryJob"
             android:permission="android.permission.BIND_JOB_SERVICE"
             android:exported="false" />

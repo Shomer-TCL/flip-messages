@@ -1,17 +1,9 @@
 package com.shomer.messages.data
 
-/**
- * A not-yet-downloaded incoming MMS, shown when auto-download is off.
- *
- * We avoid a schema migration by carrying the three things a tap-to-download
- * needs — content location, transaction id, subscription id — inside the
- * message body behind a private marker. The adapter recognizes the marker and
- * draws a Download button instead of text; nothing else in the app treats the
- * row specially, so search, backup and reconciliation keep working unchanged.
- *
- * When the user taps Download, MmsPushReceiver.fetch() runs the same platform
- * download the auto path uses; the arriving m_type=132 copy replaces this stub
- * (matched by transaction id in Repo.ingestMms).
+/** Internal pending-message marker. New rows contain only this marker;
+ * exact carrier location/transaction/SIM live in provider and private queue.
+ * encode/decode remain for old backups and private migrated locator bytes.
+ * An archived marker is never authorization to reconstruct a carrier transfer.
  */
 object MmsStub {
     private const val MARK = "\u0001nova-mms-stub\u0001"
@@ -19,6 +11,8 @@ object MmsStub {
 
     fun encode(location: String, transactionId: String, subId: Int): String =
         MARK + location + SEP + transactionId + SEP + subId.toString()
+
+    fun pendingBody(): String = MARK
 
     fun isStub(body: String): Boolean = body.startsWith(MARK)
 
@@ -30,4 +24,15 @@ object MmsStub {
         if (parts.size < 3) return null
         return Info(parts[0], parts[1], parts[2].toIntOrNull() ?: -1)
     }
+}
+
+/** User-facing state only; carrier location and transaction remain in the
+ * exact provider row/private queue, never in newly generated message text. */
+object MmsTransferState {
+    const val NONE = 0
+    const val QUEUED = 1
+    const val DOWNLOADING = 2
+    const val PROCESSING = 3
+    const val RETRY = 4
+    const val WAIT_SIM = 5
 }

@@ -22,7 +22,7 @@ import java.io.File
 class SmsDeliverReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (!UserStorage.isUnlocked(context)) return
-        if (intent.action != Telephony.Sms.Intents.SMS_DELIVER_ACTION) return
+        if (intent.action != Telephony.Sms.Intents.SMS_DELIVER_ACTION || !IncomingQueue.ownsRole(context)) return
         val receivedAt = android.os.SystemClock.elapsedRealtime()
         // Reports without an app-issued part/attempt callback lack enough
         // identity to update a message safely. Do not ingest them as texts.
@@ -62,12 +62,19 @@ class SmsDeliverReceiver : BroadcastReceiver() {
         val repo = Repo.get(context)
         repo.scope.launch {
             try {
-                val result = repo.receiveSms(address, body, date, subId, sentAt, pduDigest, receivedAt)
-                if (result != null) {
-                    val (msg, convo) = result
-                    if (!msg.blockedByKeyword) {
-                        runCatching { NotificationHelper.notifyMessage(context, convo, msg) }
-                    }
+                if (repo.isNumberBlocked(address)) return@launch
+                try {
+                    IncomingQueue.admit(context, com.shomer.messages.data.IncomingEvent(
+                        eventKey = IncomingQueue.eventKey(pduDigest), kind = IncomingQueue.SMS,
+                        address = address, body = body, receivedDate = date, subId = subId,
+                        sentDate = sentAt, digest = pduDigest), receivedAt)
+                } catch (failure: Exception) {
+                    if (failure is kotlinx.coroutines.CancellationException) throw failure
+                    // Preserve the established provider-only fallback when the
+                    // private database cannot even open.
+                    if (com.shomer.messages.data.DatabaseRecovery.isOpenError(failure))
+                        repo.receiveSms(address, body, date, subId, sentAt, pduDigest, receivedAt)
+                    else throw failure
                 }
             } finally {
                 pending.finish()

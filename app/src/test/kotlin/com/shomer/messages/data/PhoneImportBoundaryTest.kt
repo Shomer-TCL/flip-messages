@@ -22,9 +22,10 @@ class PhoneImportBoundaryTest {
 
     @Test fun bulkImportKeepsMmsStubWithoutInvokingAutomaticDownload() {
         val src = mainFile("kotlin/com/shomer/messages/data/Repo.kt").readText()
-        val stub = src.substringAfter("if (mType == 130) {").substringBefore("val notDownloaded")
-        assertTrue(stub.contains("if (!bulk && !forceStub && Prefs.get(context).autoDownloadMms &&"))
+        val stub = src.substringAfter("private suspend fun ingestMmsLocked(").substringBefore("private data class RawPart")
+        assertTrue(stub.contains("if (notDownloaded && !bulk && !forceStub && Prefs.get(context).autoDownloadMms)"))
         assertTrue(stub.contains("MmsPushReceiver.startAutomatic(context, mmsId)"))
+        assertTrue(stub.indexOf("db.messages().insert(fixed)") in 0 until stub.indexOf("MmsPushReceiver.startAutomatic(context, mmsId)"))
         assertTrue(src.contains("bulk = true, repairOnly = repairOnly"))
     }
 

@@ -7,9 +7,9 @@ import org.junit.Test
 class OtpProjectionWiringTest {
     @Test fun legacyPassMigrationFailsClosedAndKeepsOriginalBody() {
         val db = source("data/Db.kt")
-        assertTrue(db.contains("version = 14"))
+        assertTrue(db.contains("version = 15"))
         assertTrue(db.contains("MIGRATION_13_14"))
-        val migration = db.substringAfter("private val MIGRATION_13_14").substringBefore("@Volatile")
+        val migration = db.substringAfter("private val MIGRATION_13_14").substringBefore("internal val MIGRATION_14_15")
         assertTrue(migration.contains("ADD COLUMN filterCode TEXT NOT NULL DEFAULT ''"))
         assertTrue(migration.contains("SET filterPass=0,filterCode=''"))
         assertFalse(migration.contains("SET body="))

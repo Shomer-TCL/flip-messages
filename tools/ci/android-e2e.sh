@@ -94,6 +94,19 @@ apks=(app/build/outputs/apk/debug/*.apk)
 adb shell svc data disable
 adb shell svc wifi disable
 adb install "${apks[0]}"
+if [[ "$shard" == incoming-mms ]]; then
+  # Dedicated disposable emulator; fake held carrier is installed only by the
+  # instrumentation class and remains isolated until this process is discarded.
+  adb shell cmd role add-role-holder android.app.role.SMS com.shomer.messages.debug
+  adb shell pm grant com.shomer.messages.debug android.permission.READ_PHONE_STATE
+  adb shell pm grant com.shomer.messages.debug android.permission.READ_CONTACTS
+  adb install app/build/outputs/apk/androidTest/debug/*.apk
+  adb shell am instrument -w -e class com.shomer.messages.data.IncomingMmsLifecycleDeviceTest \
+    com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/incoming-mms.txt"
+  grep -q '^OK (1 test)' "$RUNNER_TEMP/incoming-mms.txt"
+  echo "PASS: Android 11 shard incoming-mms"
+  exit 0
+fi
 if [[ -z "$shard" || "$shard" == native || "$shard" == quick-* ]]; then
 adb install app/build/outputs/apk/androidTest/debug/*.apk
 adb shell am instrument -w -e class com.shomer.messages.util.VerificationCodesTest \
@@ -120,6 +133,10 @@ adb shell am instrument -w -e class com.shomer.messages.data.ThreadAdmissionDevi
   com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/thread-admission.txt"
 grep -q '^OK (2 tests)' "$RUNNER_TEMP/thread-admission.txt"
 echo "PASS: real thread journal and local queue fixture reject a stale editor without carrier use"
+adb shell am instrument -w -e class com.shomer.messages.data.IncomingQueueDeviceTest \
+  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/incoming-queue.txt"
+grep -q '^OK (3 tests)' "$RUNNER_TEMP/incoming-queue.txt"
+echo "PASS: durable ingress burst, exact legacy migration and privacy-safe provisional state"
 adb uninstall com.shomer.messages.debug.test
 fi
 if [[ "$shard" != native ]]; then

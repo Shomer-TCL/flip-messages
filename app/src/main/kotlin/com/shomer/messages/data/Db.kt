@@ -71,7 +71,8 @@ private const val VISIBLE_MESSAGE_COLUMNS = "id, convoId, address," +
     "CASE WHEN $CODE_ONLY THEN '' ELSE deliveryDebug END AS deliveryDebug,elementsExtracted,telephonyId,telephonyIsMms," +
     "dispatchToken,dispatchMode,incomingNoticeClaimed,providerFingerprint,inboundPduDigest," +
     "CASE WHEN $CODE_ONLY THEN 0 ELSE mmsIncomplete END AS mmsIncomplete,mmsNoticeMode,mmsExpectedParts,filterPass," +
-    "CASE WHEN $CODE_ONLY THEN filterCode ELSE '' END AS filterCode,blockedAutoReply,policyRevoked,automatedReply"
+    "CASE WHEN $CODE_ONLY THEN filterCode ELSE '' END AS filterCode,blockedAutoReply,policyRevoked,automatedReply," +
+    "CASE WHEN $CODE_ONLY THEN 0 ELSE mmsTransferState END AS mmsTransferState"
 private const val VISIBLE_PARTS = "SELECT p.* FROM parts p JOIN messages m ON p.messageId = m.id " +
     "WHERE m.convoId = :convoId AND m.deletedAt IS NULL AND m.blockedByKeyword = 0 " +
     "AND $NOT_WALLED_LIST"
@@ -169,7 +170,8 @@ private fun displayConversationTitle(customName: String, addresses: String, cach
         Index(value = ["deletedAt"]),
         Index(value = ["status"]),
         Index(value = ["telephonyId", "telephonyIsMms"]),
-        Index(value = ["filterPass", "convoId"])
+        Index(value = ["filterPass", "convoId"]),
+        Index(value = ["inboundPduDigest"])
     ]
 )
 data class MessageEntity(
@@ -212,12 +214,14 @@ data class MessageEntity(
     @ColumnInfo(defaultValue = "''") val filterCode: String = "",
     @ColumnInfo(defaultValue = "0") val blockedAutoReply: Boolean = false,
     @ColumnInfo(defaultValue = "0") val policyRevoked: Boolean = false,
-    @ColumnInfo(defaultValue = "0") val automatedReply: Boolean = false
+    @ColumnInfo(defaultValue = "0") val automatedReply: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val mmsTransferState: Int = 0
 )
 
 @Entity(
     tableName = "outgoing_dispatch",
-    primaryKeys = ["messageId", "target"],
+    primaryKeys = ["messageId", "target", "token"],
+    indices = [Index(value = ["isMms", "providerId", "providerFingerprint"])],
     foreignKeys = [ForeignKey(entity = MessageEntity::class, parentColumns = ["id"],
         childColumns = ["messageId"], onDelete = ForeignKey.CASCADE)]
 )
@@ -237,6 +241,9 @@ data class OutgoingDispatch(
 
 @Dao
 interface OutgoingDispatchDao {
+    @Query("SELECT * FROM outgoing_dispatch WHERE isMms = :isMms AND providerId = :providerId AND providerFingerprint = :fingerprint")
+    suspend fun byProvider(isMms: Boolean, providerId: Long, fingerprint: String): List<OutgoingDispatch>
+
     @Query("SELECT * FROM outgoing_dispatch WHERE messageId = :id")
     suspend fun forMessage(id: Long): List<OutgoingDispatch>
 
@@ -249,6 +256,90 @@ interface OutgoingDispatchDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun put(row: OutgoingDispatch)
+}
+
+/** Previous releases embedded the carrier locator in body text. Keep
+ * those original bytes private for exact legacy manual retrieval only. */
+@Entity(tableName = "legacy_mms_stub", foreignKeys = [ForeignKey(entity = MessageEntity::class,
+    parentColumns = ["id"], childColumns = ["messageId"], onDelete = ForeignKey.CASCADE)])
+data class LegacyMmsStub(
+    @PrimaryKey val messageId: Long,
+    val originalBody: String
+)
+
+@Dao
+interface LegacyMmsStubDao {
+    @Query("SELECT originalBody FROM legacy_mms_stub WHERE messageId = :messageId")
+    suspend fun originalBody(messageId: Long): String?
+}
+
+/** Private, durably admitted broadcast work. No live-auto-reply authority is persisted. */
+@Entity(tableName = "incoming_events", indices = [Index(value = ["eventKey"], unique = true), Index(value = ["kind", "id"])])
+data class IncomingEvent(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val eventKey: String,
+    val kind: Int,
+    val address: String = "",
+    val body: String = "",
+    val receivedDate: Long = 0,
+    val subId: Int = -1,
+    val sentDate: Long = 0,
+    val digest: String? = null,
+    val payload: ByteArray? = null,
+    @ColumnInfo(defaultValue = "0") val providerStarted: Boolean = false,
+    val providerId: Long? = null,
+    val targetProviderId: Long? = null,
+    val localMessageId: Long? = null,
+    @ColumnInfo(defaultValue = "0") val attempts: Int = 0,
+    @ColumnInfo(defaultValue = "0") val dueAt: Long = 0
+)
+
+@Dao
+interface IncomingEventDao {
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun admit(row: IncomingEvent): Long
+
+    @Query("SELECT * FROM incoming_events WHERE kind = :kind AND (dueAt <= :now OR dueAt > :now + 90000) ORDER BY id LIMIT :limit")
+    suspend fun due(kind: Int, now: Long, limit: Int): List<IncomingEvent>
+
+    @Query("SELECT * FROM incoming_events WHERE eventKey = :key")
+    suspend fun byKey(key: String): IncomingEvent?
+
+    @Query("UPDATE incoming_events SET sentDate = 1, dueAt = 0 WHERE eventKey = :key AND kind = 4")
+    suspend fun makeManual(key: String): Int
+
+    @Query("SELECT * FROM incoming_events WHERE kind = 4 AND providerId = :providerId")
+    suspend fun transfersBySource(providerId: Long): List<IncomingEvent>
+
+    @Query("SELECT * FROM incoming_events WHERE kind = 3 AND targetProviderId = :providerId")
+    suspend fun completionByProvider(providerId: Long): List<IncomingEvent>
+
+    @Query("SELECT * FROM incoming_events WHERE id = :id")
+    suspend fun byId(id: Long): IncomingEvent?
+
+    @Query("UPDATE incoming_events SET dueAt=0 WHERE kind = :kind")
+    suspend fun wakeKind(kind: Int)
+
+    @Query("SELECT COUNT(*) FROM incoming_events WHERE kind = :kind")
+    suspend fun countKind(kind: Int): Int
+
+    @Query("SELECT COUNT(*) FROM incoming_events")
+    suspend fun count(): Int
+
+    @Query("UPDATE incoming_events SET providerStarted = 1 WHERE id = :id AND providerStarted = 0")
+    suspend fun beginProvider(id: Long): Int
+
+    @Query("UPDATE incoming_events SET providerId = :providerId WHERE id = :id")
+    suspend fun rememberProvider(id: Long, providerId: Long)
+
+    @Query("UPDATE incoming_events SET targetProviderId = :providerId, payload = :fingerprint WHERE id = :id")
+    suspend fun rememberTarget(id: Long, providerId: Long, fingerprint: ByteArray)
+
+    @Query("UPDATE incoming_events SET attempts = attempts + 1, dueAt = :dueAt WHERE id = :id")
+    suspend fun postpone(id: Long, dueAt: Long)
+
+    @Query("DELETE FROM incoming_events WHERE id = :id")
+    suspend fun remove(id: Long)
 }
 
 @Entity(tableName = "parts", indices = [Index(value = ["messageId"])])
@@ -491,6 +582,12 @@ interface ConversationDao {
 
 @Dao
 interface MessageDao {
+    @Query("UPDATE messages SET mmsTransferState = :state WHERE telephonyIsMms = 1 AND telephonyId = :providerId AND providerFingerprint = :fingerprint AND deletedAt IS NULL AND isMine = 0 AND substr(body,1,length(:marker)) = :marker")
+    suspend fun setMmsTransferState(providerId: Long, fingerprint: String, marker: String, state: Int): Int
+
+    @Query("SELECT * FROM messages WHERE inboundPduDigest = :digest LIMIT 1")
+    suspend fun byInboundPdu(digest: String): MessageEntity?
+
     /** Repair only provider-verified identity; preserve read/lock/status/user flags. */
     @Query("UPDATE messages SET address = :address, convoId = :convoId WHERE id = :id")
     suspend fun repairMmsSender(id: Long, address: String, convoId: Long)
@@ -1298,15 +1395,17 @@ val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
 @Database(
     entities = [
         ConversationEntity::class, MessageEntity::class, PartEntity::class,
-        ElementEntity::class, KeywordEntity::class, ContactNameEntity::class, MessageFts::class, OutgoingDispatch::class
+        ElementEntity::class, KeywordEntity::class, ContactNameEntity::class, MessageFts::class, OutgoingDispatch::class, IncomingEvent::class, LegacyMmsStub::class
     ],
-    version = 14,
+    version = 15,
     exportSchema = true
 )
 abstract class AppDb : RoomDatabase() {
     abstract fun conversations(): ConversationDao
     abstract fun messages(): MessageDao
     abstract fun dispatches(): OutgoingDispatchDao
+    abstract fun incomingEvents(): IncomingEventDao
+    abstract fun legacyMmsStubs(): LegacyMmsStubDao
     abstract fun parts(): PartDao
     abstract fun elements(): ElementDao
     abstract fun keywords(): KeywordDao
@@ -1355,10 +1454,34 @@ abstract class AppDb : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_14_15 = object : androidx.room.migration.Migration(14, 15) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN mmsTransferState INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_inboundPduDigest ON messages(inboundPduDigest)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS legacy_mms_stub (messageId INTEGER PRIMARY KEY NOT NULL, originalBody TEXT NOT NULL, FOREIGN KEY(messageId) REFERENCES messages(id) ON UPDATE NO ACTION ON DELETE CASCADE)")
+                val marker = MmsStub.pendingBody()
+                // Preserve exact original bytes privately; derived URL elements
+                // and user-visible FTS content must not expose transport locators.
+                db.execSQL("INSERT INTO legacy_mms_stub(messageId,originalBody) SELECT id,body FROM messages WHERE isMine=0 AND isMms=1 AND substr(body,1,length(?))=? AND length(body)>length(?)", arrayOf(marker, marker, marker))
+                db.execSQL("UPDATE messages SET body=?, elementsExtracted=1, filterPass=0, filterCode='' WHERE id IN (SELECT messageId FROM legacy_mms_stub)", arrayOf(marker))
+                db.execSQL("DELETE FROM elements WHERE messageId IN (SELECT messageId FROM legacy_mms_stub)")
+                // Preserve every old attempt; new retries no longer overwrite
+                // the original exact provider/callback identity.
+                db.execSQL("CREATE TABLE outgoing_dispatch_v15 (messageId INTEGER NOT NULL, target TEXT NOT NULL, token TEXT NOT NULL, isMms INTEGER NOT NULL, sent TEXT NOT NULL, delivered TEXT NOT NULL, providerId INTEGER, providerDate INTEGER, stagedFile TEXT, handoffState INTEGER NOT NULL DEFAULT 0, providerFingerprint TEXT, PRIMARY KEY(messageId,target,token), FOREIGN KEY(messageId) REFERENCES messages(id) ON UPDATE NO ACTION ON DELETE CASCADE)")
+                db.execSQL("INSERT INTO outgoing_dispatch_v15 (messageId,target,token,isMms,sent,delivered,providerId,providerDate,stagedFile,handoffState,providerFingerprint) SELECT messageId,target,token,isMms,sent,delivered,providerId,providerDate,stagedFile,handoffState,providerFingerprint FROM outgoing_dispatch")
+                db.execSQL("DROP TABLE outgoing_dispatch")
+                db.execSQL("ALTER TABLE outgoing_dispatch_v15 RENAME TO outgoing_dispatch")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_outgoing_dispatch_isMms_providerId_providerFingerprint ON outgoing_dispatch(isMms,providerId,providerFingerprint)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS incoming_events (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, eventKey TEXT NOT NULL, kind INTEGER NOT NULL, address TEXT NOT NULL, body TEXT NOT NULL, receivedDate INTEGER NOT NULL, subId INTEGER NOT NULL, sentDate INTEGER NOT NULL, digest TEXT, payload BLOB, providerStarted INTEGER NOT NULL DEFAULT 0, providerId INTEGER, targetProviderId INTEGER, localMessageId INTEGER, attempts INTEGER NOT NULL DEFAULT 0, dueAt INTEGER NOT NULL DEFAULT 0)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_incoming_events_eventKey ON incoming_events(eventKey)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_incoming_events_kind_id ON incoming_events(kind,id)")
+            }
+        }
+
         @Volatile private var instance: AppDb? = null
         fun get(context: Context): AppDb = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, AppDb::class.java, "dsms.db")
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15)
                 .openHelperFactory(PreservingOpenHelperFactory)
                 .build().also { instance = it }
         }

@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MmsDownloadPolicyTest {
+    @Test fun carrierReservationsStayBoundedAndExactBySim() {
+        assertTrue(MmsDownloadPolicy.hasCapacity(5, emptyList()))
+        assertFalse(MmsDownloadPolicy.hasCapacity(-1, emptyList()))
+        assertFalse(MmsDownloadPolicy.hasCapacity(5, listOf(5)))
+        assertTrue(MmsDownloadPolicy.hasCapacity(6, listOf(5)))
+        assertFalse(MmsDownloadPolicy.hasCapacity(7, listOf(5,6)))
+    }
     @Test fun carrierIdentityIncludesExactLocationAndReceivingSim() {
         val row = MmsDownloadPolicy.Source(1, 5, "first", "tx", 42)
         assertTrue(row.carrierMatch(row.copy(id = 9)))

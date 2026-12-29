@@ -2,6 +2,11 @@ package com.shomer.messages.sms
 
 internal object MmsDownloadPolicy {
     const val MAX_AUTO = 2
+    const val MAX_ACTIVE = 2
+
+    /** Active reservations only; no carrier work on unknown lines. */
+    fun hasCapacity(sim: Int, activeLines: Collection<Int>): Boolean =
+        sim >= 0 && sim !in activeLines && activeLines.size < MAX_ACTIVE
     const val TIMEOUT = 90_000L
     const val BACKOFF = 15_000L
 
@@ -14,7 +19,7 @@ internal object MmsDownloadPolicy {
     fun decision(s: State?, now: Long, automatic: Boolean): Decision = when {
         s?.token != null && s.until > now -> Decision.ACTIVE
         !automatic -> Decision.START
-        (s?.count ?: 0) >= MAX_AUTO || s?.let { it.token == null && it.until > now } == true -> Decision.SHOW_STUB
+        (s?.count ?: 0) >= MAX_AUTO || s?.let { it.token == null && (it.until - now) in 1..BACKOFF } == true -> Decision.SHOW_STUB
         else -> Decision.START
     }
     /** Persisted lease/backoff timer remaining after process death. Never wait forever after a clock correction. */
@@ -30,5 +35,5 @@ internal object MmsDownloadPolicy {
     fun matchesManualResult(state: State?, token: String): Boolean =
         state != null && state.token == token && state.manual
 
-    fun fail(s: State, now: Long) = State(s.count, null, now + BACKOFF)
+    fun fail(s: State, now: Long) = State(s.count, null, now + BACKOFF, manual = s.manual)
 }

@@ -267,6 +267,8 @@ def run_shard(shard):
     started = time.monotonic()
     if shard == "auto-reply":
         auto_reply_delivery()
+    elif shard == "incoming-stress":
+        incoming_sms_stress()
     elif shard == "launch":
         draft_entry()
         messages_key()
@@ -383,6 +385,61 @@ def auto_pref(name):
     if node.tag == "set":
         return {child.text for child in node}
     return node.get("value") if node.tag == "boolean" else node.text
+
+
+def incoming_sms_stress():
+    """Real AOSP modem delivery, synthetic only, no outgoing/carrier network."""
+    import concurrent.futures
+    import threading
+    fresh_rooted_sms()
+    assert auto_pref("ar_enabled") not in ("true", True)
+    assert auto_pref("ar_blocked_enabled") not in ("true", True)
+    prefix = "ShomerSyntheticIngress"
+    count = 160
+    expected = {prefix + str(i) for i in range(count)}
+    started = threading.Event()
+
+    def inject():
+        for i in range(count):
+            # NANP reserved fictional numbers; emulator modem only.
+            adb("emu", "sms", "send", "20255501%02d" % (20 + i % 12), prefix + str(i))
+            if i == 15:
+                started.set()
+            time.sleep(.025)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        work = pool.submit(inject)
+        assert started.wait(30), "synthetic modem injection did not start"
+        wait_for("first list row during ingress", lambda: any(prefix in t for t in list_texts()), seconds=40)
+        for _ in range(3):
+            key("DPAD_DOWN")
+            key("DPAD_UP")
+            assert ".ui.MainActivity" in resumed_activity()
+        key("DPAD_CENTER")
+        wait_for("chat responds during incoming burst", lambda: ".ui.ThreadActivity" in resumed_activity()
+                 and any(prefix in n.get("text", "") for n in screen_nodes()), seconds=35)
+        key("BACK")
+        wait_for("chat list still responds during ingress", lambda: ".ui.MainActivity" in resumed_activity())
+        work.result(timeout=100)
+
+    def exact_local():
+        rows = room_snapshot("SELECT body,telephonyId FROM messages WHERE isMine=0 AND body LIKE ?", (prefix+"%",))
+        return rows if len(rows) == count and {body for body,_ in rows} == expected else None
+    rows = wait_for("all 160 exact private arrivals", exact_local, seconds=100)
+    out = shell("content", "query", "--uri", "content://sms", "--projection", "_id:body:type")
+    native = {}
+    for line in out.splitlines():
+        match = re.match(r"Row: \d+ _id=(\d+), body=(" + prefix + r"\d+), type=1$", line)
+        if match:
+            body = match.group(2)
+            assert body not in native, "duplicate provider row " + body
+            native[body] = int(match.group(1))
+    assert set(native) == expected, (len(native), len(expected))
+    assert all(native[body] == provider for body,provider in rows), "exact provider link missing"
+    wait_for("durable ingress queue drained", lambda: room_snapshot(
+        "SELECT COUNT(*) FROM incoming_events WHERE kind=1", ()) == [(0,)], seconds=30)
+    assert ".ui.MainActivity" in resumed_activity()
+    print("PASS: 160 synthetic modem arrivals, exact native/private links, keypad chat remains responsive", flush=True)
 
 
 def provider_sms(number):

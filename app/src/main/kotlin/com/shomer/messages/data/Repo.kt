@@ -742,9 +742,21 @@ class Repo private constructor(private val context: Context) {
         smsInsertMutex.withLock { receiveSmsLocked(address, body, date, subId, sentAt, pduDigest, liveReceivedAt) }
     }
 
+    /** Durable admitted event. Recovery never creates a live-auto-reply permit. */
+    internal suspend fun receiveQueuedSms(event: IncomingEvent, liveReceivedAt: Long?): Pair<MessageEntity, ConversationEntity>? =
+        withContext(Dispatchers.IO) {
+            if (!com.shomer.messages.sms.IncomingQueue.ownsRole(context)) error("SMS role unavailable")
+            if (isNumberBlocked(event.address)) return@withContext null
+            smsInsertMutex.withLock {
+                val queued = db.incomingEvents().byId(event.id) ?: return@withLock null
+                receiveSmsLocked(queued.address, queued.body, queued.receivedDate, queued.subId,
+                    queued.sentDate, queued.digest, liveReceivedAt, queued)
+            }
+        }
+
     private suspend fun receiveSmsLocked(
         address: String, body: String, date: Long, subId: Int, sentAt: Long, pduDigest: String?,
-        liveReceivedAt: Long?
+        liveReceivedAt: Long?, event: IncomingEvent? = null
     ): Pair<MessageEntity, ConversationEntity>? {
         var localStoreReady = true
         try {
@@ -761,7 +773,13 @@ class Repo private constructor(private val context: Context) {
         // don't drop it or claim delivery merely because the words match.
 
         // 1) system provider (OS compatibility)
-        val telephonyId = try {
+        // Persist the provider handoff intent first. If killed while the
+        // provider call is ambiguous, preserve local content but do NOT issue
+        // another system insert or guess a link from body/time.
+        val priorProviderId = event?.providerId
+        val canInsertProvider = event == null || (!event.providerStarted &&
+            db.incomingEvents().beginProvider(event.id) == 1)
+        val telephonyId = if (!canInsertProvider) priorProviderId else try {
             val values = ContentValues().apply {
                 put(Telephony.Sms.ADDRESS, address)
                 put(Telephony.Sms.BODY, body)
@@ -783,6 +801,9 @@ class Repo private constructor(private val context: Context) {
             id?.lastPathSegment?.toLongOrNull()
         } catch (_: Exception) { null }
 
+        if (event != null && telephonyId != null)
+            db.incomingEvents().rememberProvider(event.id, telephonyId)
+
         if (!localStoreReady) {
             com.shomer.messages.util.DiagLog.log(context, "sms-ingest",
                 if (telephonyId != null) "local database unavailable; kept phone copy"
@@ -793,7 +814,6 @@ class Repo private constructor(private val context: Context) {
         // 2) our DB. Projection and archive state become visible together.
         val destination = getOrCreateConversation(listOf(address))
         val providerSnapshot = telephonyId?.let { ProviderMessageIdentity.read(context, false, it) }
-        val providerFingerprint = providerSnapshot?.fingerprint
         // We inserted this row ourselves. A provider may fill its own default
         // when sub_id was omitted; it is not authority to choose a line on
         // multi-SIM. Exact readback can only contradict an existing pin.
@@ -805,6 +825,7 @@ class Repo private constructor(private val context: Context) {
         val effectiveLine = if (providerConflict) IncomingSmsLinePolicy.UNVERIFIED else subId
         if (providerConflict) com.shomer.messages.util.DiagLog.log(context, "sms-ingest",
             "auto-reply receiving line rejected: CONFLICTING_PROVIDER")
+        var noticeEvent = -1L
         val accepted = chatFilterMutex.withLock {
             db.withTransaction {
                 val current = policy()
@@ -816,21 +837,28 @@ class Repo private constructor(private val context: Context) {
                     isMine = false, status = MsgStatus.RECEIVED, read = false,
                     subId = effectiveLine, blockedByKeyword = blocked,
                     filterPass = code.isNotBlank(), filterCode = code,
-                    telephonyId = telephonyId, telephonyIsMms = false,
-                    providerFingerprint = providerFingerprint, inboundPduDigest = pduDigest
+                    telephonyId = verifiedReadback?.id, telephonyIsMms = false,
+                    providerFingerprint = verifiedReadback?.fingerprint, inboundPduDigest = pduDigest
                 )
                 val inserted = db.messages().insert(msg)
                 db.conversations().unarchiveForNewMessage(inserted)
+                if (event != null) {
+                    if (!blocked) noticeEvent = db.incomingEvents().admit(IncomingEvent(
+                        eventKey = "notice:$inserted", kind = com.shomer.messages.sms.IncomingQueue.NOTICE,
+                        providerId = inserted))
+                    db.incomingEvents().remove(event.id)
+                }
+                refreshConversationSummary(convo.id)
                 msg.copy(id = inserted) to convo
             }
         }
+        messageCommitted(accepted.second.id)
+        if (noticeEvent > 0) com.shomer.messages.sms.IncomingQueue.wakeNotice(context, noticeEvent, liveReceivedAt)
         // A committed live arrival, not notification/retention work, owns the
         // bounded auto-reply ticket. Imported rows never pass a live timestamp.
         if (liveReceivedAt != null) maybeAutoReply(accepted.second, accepted.first, liveReceivedAt)
         com.shomer.messages.ui.IncomingArrivals.record(context)
         extractElements(accepted.first.id, body)
-        refreshConversation(accepted.second.id)
-        ChangeBus.ping()
         return accepted
     }
 
@@ -1025,15 +1053,16 @@ class Repo private constructor(private val context: Context) {
     /** True means the exact local payload is complete. A durable callback
      * intent carries the original manual/automatic decision across retries. */
     suspend fun notePersistedIncomingMms(messageUri: Uri, manualDownload: Boolean = false,
-        expectedParts: Int? = null, newArrival: Boolean = false, liveReceivedAt: Long? = null): Boolean {
+        expectedParts: Int? = null, newArrival: Boolean = false, liveReceivedAt: Long? = null,
+        exactStubLocalId: Long? = null): Boolean {
         if (messageUri.scheme != "content" || messageUri.authority != "mms") return false
         val mmsId = messageUri.lastPathSegment?.toLongOrNull()?.takeIf { it > 0 } ?: return false
         return finishIncomingMms(mmsId, NativeMmsRead.noticeMode(manualDownload, newArrival), expectedParts,
-            liveReceivedAt?.takeIf { newArrival && !manualDownload })
+            liveReceivedAt?.takeIf { newArrival && !manualDownload }, exactStubLocalId)
     }
 
     private suspend fun finishIncomingMms(mmsId: Long, callback: Int? = null, expectedParts: Int? = null,
-        liveReceivedAt: Long? = null): Boolean = withContext(Dispatchers.IO) {
+        liveReceivedAt: Long? = null, exactStubLocalId: Long? = null): Boolean = withContext(Dispatchers.IO) {
         val source = ProviderMessageIdentity.read(context, true, mmsId) ?: return@withContext false
         if (!source.isIncoming || source.cells["m_type"]?.toIntOrNull() !=
             com.google.android.mms.pdu_alt.PduHeaders.MESSAGE_TYPE_RETRIEVE_CONF ||
@@ -1042,15 +1071,17 @@ class Repo private constructor(private val context: Context) {
         val date = source.cells["date"]?.toLongOrNull()
             ?.takeIf { it in 1L..(Long.MAX_VALUE / 1000) }?.times(1000) ?: return@withContext false
         val fingerprint = source.fingerprint
-        data class Notice(val msg: MessageEntity, val convo: ConversationEntity, val mode: Int)
+        data class Notice(val msg: MessageEntity, val convo: ConversationEntity, val mode: Int, val eventId: Long)
         var notice: Notice? = null
         val complete = mmsIngestMutex.withLock {
             val ingested = if (callback == null) null else ingestMmsLocked(mmsId, date,
-                Telephony.Mms.MESSAGE_BOX_INBOX, bulk = false, expectedFingerprint = fingerprint, expectedParts = expectedParts)
+                Telephony.Mms.MESSAGE_BOX_INBOX, bulk = false, expectedFingerprint = fingerprint, expectedParts = expectedParts,
+                exactStubLocalId = exactStubLocalId)
             val msg = (ingested?.first ?: linkedProviderRow(source))
-                ?.takeIf { !it.isMine && !MmsStub.isStub(it.body) && it.deletedAt == null &&
+                ?.takeIf { !it.isMine && !MmsStub.isStub(it.body) &&
                     it.providerFingerprint == fingerprint } ?: return@withLock false
             if (!ownsNativeMms(source)) return@withLock false
+            if (msg.deletedAt != null) return@withLock !msg.mmsIncomplete
             if (callback != null) db.messages().rememberMmsNotice(msg.id, fingerprint, callback)
             if (msg.mmsIncomplete) return@withLock false
             if (callback != null || msg.mmsNoticeMode != 0) {
@@ -1066,21 +1097,23 @@ class Repo private constructor(private val context: Context) {
                         val mode = live.mmsNoticeMode
                         if (mode == 0 || db.messages().claimIncomingNotice(live.id) != 1) return@withTransaction null
                         if (NativeMmsRead.newArrivalNotice(mode)) db.conversations().unarchiveForNewMessage(live.id)
-                        Notice(live.copy(filterPass = code.isNotBlank(), filterCode = code), convo, mode)
+                        val eventId = if (!live.blockedByKeyword && !NativeMmsRead.manualNotice(mode))
+                            db.incomingEvents().admit(IncomingEvent(eventKey = "notice:${live.id}",
+                                kind = com.shomer.messages.sms.IncomingQueue.NOTICE, providerId = live.id)) else -1L
+                        Notice(live.copy(filterPass = code.isNotBlank(), filterCode = code), convo, mode, eventId)
                     }
                 }
             }
             true
         }
-        notice?.let { (msg, convo, mode) ->
+        notice?.let { (msg, convo, mode, eventId) ->
+            if (eventId > 0) com.shomer.messages.sms.IncomingQueue.wakeNotice(context, eventId, liveReceivedAt)
             // Persistent notice claims are not automatic-send credentials.
             // Only the exact complete, live automatic callback may register.
             if (callback == NativeMmsRead.NEW_AUTOMATIC && mode == NativeMmsRead.NEW_AUTOMATIC &&
                 liveReceivedAt != null) maybeAutoReply(convo, msg, liveReceivedAt)
-            refreshConversation(convo.id, allowTrim = false)
-            ChangeBus.ping()
-            if (!msg.blockedByKeyword && !NativeMmsRead.manualNotice(mode))
-                com.shomer.messages.notify.NotificationHelper.notifyMessage(context, convo, msg)
+            messageCommitted(convo.id)
+            // Notification intent was durably committed before this point.
         }
         complete
     }
@@ -1207,7 +1240,8 @@ class Repo private constructor(private val context: Context) {
 
     private suspend fun ingestMmsLocked(
         mmsId: Long, dateMs: Long, msgBox: Int, bulk: Boolean, repairOnly: Boolean = false,
-        forceStub: Boolean = false, expectedFingerprint: String? = null, expectedParts: Int? = null
+        forceStub: Boolean = false, expectedFingerprint: String? = null, expectedParts: Int? = null,
+        exactStubLocalId: Long? = null
     ): Pair<MessageEntity, ConversationEntity>? = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         // Read flags and all identity cells from the very same provider cursor.
@@ -1223,6 +1257,7 @@ class Repo private constructor(private val context: Context) {
         val providerDateMs = snapshot.cells["date"]?.toLongOrNull()
             ?.takeIf { it in 1L..(Long.MAX_VALUE / 1000) }?.times(1000) ?: dateMs
         val isMine = !snapshot.isIncoming
+        if (isMine && reconcileOutgoingProvider(snapshot)) return@withContext null
         if (com.shomer.messages.util.BroadcastCopies.suppressed(context, snapshot)) return@withContext null
         if (isMine && com.shomer.messages.util.BroadcastCopies.messageIdFor(context, snapshot) != null)
             return@withContext null
@@ -1257,6 +1292,8 @@ class Repo private constructor(private val context: Context) {
 
         // not downloaded yet (notification-ind): show a placeholder, not a blank row
         val mType = snapshot.cells["m_type"]?.toIntOrNull() ?: 0
+        if (!isMine && mType == 132 && expectedFingerprint == null &&
+            MmsPushReceiver.deferObserverPayload(context, snapshot)) return@withContext null
         val trId = snapshot.cells["tr_id"]
         val location = snapshot.cells["ct_l"]
         val receivingSim = snapshot.line
@@ -1267,10 +1304,6 @@ class Repo private constructor(private val context: Context) {
         if (mType == 130) {
             if (carrierCopies.any { it.type == 132 }) return@withContext null
             // Opening a bulk import/restore is authorization for local reads only.
-            if (!bulk && !forceStub && Prefs.get(context).autoDownloadMms &&
-                MmsPushReceiver.startAutomatic(context, mmsId)) {
-                return@withContext null
-            }
             // No active download: show the same tappable row as manual mode,
             // including automatic failures, exhausted retry budget and unknown SIM.
         }
@@ -1360,7 +1393,7 @@ class Repo private constructor(private val context: Context) {
         }
 
         val parts = if (MmsContentPolicy.payloadType(mType)) readNativeMms(snapshot) else null
-        val bodyText = if (notDownloaded) MmsStub.encode(location.orEmpty(), trId.orEmpty(), receivingSim)
+        val bodyText = if (notDownloaded) MmsStub.pendingBody()
             else parts?.body ?: mmsSubject(mmsId)
 
         // Addresses/text/subject came from child queries. If the parent moved,
@@ -1377,7 +1410,7 @@ class Repo private constructor(private val context: Context) {
             participants.size > 1 -> routeProviderGroup(participants)
             else -> getOrCreateConversation(participants)
         }
-        val blocked = !isMine && matchesKeyword(bodyText, from.firstOrNull() ?: "")
+        val blocked = !isMine && !notDownloaded && matchesKeyword(bodyText, from.firstOrNull() ?: "")
         val senderAddress = if (isMine) participants.joinToString("|") else (from.firstOrNull() ?: "Unknown")
         // honest status from the actual message box — outgoing rows were all
         // labeled "sent" before, even ones sitting in outbox or marked failed
@@ -1398,25 +1431,57 @@ class Repo private constructor(private val context: Context) {
             matchingMmsIdentity(snapshot, sender = wireSender)
         ) return@withContext null
         // received MMS start unread; our own sent MMS are read
+        // Only a unique, exact same-line/location/transaction indication and
+        // payload may replace a previously shown local placeholder.
+        val replacement = if (!isMine && mType == 132 &&
+            carrierCopies.filter { it.type == 132 }.singleOrNull()?.id == mmsId) {
+            carrierCopies.filter { it.type == 130 }.singleOrNull()?.id?.let { oldId ->
+                ProviderMessageIdentity.read(context, true, oldId)?.takeIf { old ->
+                    old.isIncoming && old.cells["m_type"] == "130" && old.line == receivingSim &&
+                        old.cells["ct_l"] == location && old.cells["tr_id"].orEmpty() == trId.orEmpty()
+                }?.let { old ->
+                    db.messages().providerCandidates(oldId, true).singleOrNull {
+                        it.providerFingerprint == old.fingerprint && MmsStub.isStub(it.body)
+                    }
+                }
+            }
+        } else null
         val fixed = MessageEntity(
             convoId = convo.id, address = senderAddress, body = bodyText, date = providerDateMs,
             isMine = isMine, status = status, read = isMine || readAtSnapshot,
             isMms = true, blockedByKeyword = blocked, subId = snapshot.line,
             telephonyId = mmsId, telephonyIsMms = true, providerFingerprint = snapshot.fingerprint,
-            mmsIncomplete = !notDownloaded, mmsExpectedParts = expectedParts ?: -1
+            mmsIncomplete = !notDownloaded, mmsExpectedParts = expectedParts ?: -1,
+            mmsTransferState = MmsTransferState.NONE,
+            elementsExtracted = notDownloaded
         )
         val id = chatFilterMutex.withLock {
             db.withTransaction {
                 refreshFilterFlags(db.conversations().byId(convo.id) ?: convo, policy())
-                db.messages().insert(fixed)
+                val live = replacement?.let { db.messages().byId(it.id) }?.takeIf {
+                    it.providerFingerprint == replacement?.providerFingerprint && MmsStub.isStub(it.body)
+                }
+                if (exactStubLocalId != null && (live == null || live.id != exactStubLocalId || live.deletedAt != null))
+                    return@withTransaction null
+                if (live == null) db.messages().insert(fixed)
+                else {
+                    db.messages().update(fixed.copy(id = live.id, locked = live.locked,
+                        deletedAt = live.deletedAt, read = false))
+                    live.id
+                }
             }
+        } ?: return@withContext null
+        if (!bulk) {
+            messageCommitted(convo.id)
+            if (replacement != null && replacement.convoId != convo.id) messageCommitted(replacement.convoId)
         }
+        if (notDownloaded && !bulk && !forceStub && Prefs.get(context).autoDownloadMms)
+            MmsPushReceiver.startAutomatic(context, mmsId)
         if (!isMine) {
             com.shomer.messages.util.DiagLog.log(
                 context, "mms-ingest",
                 "ingested tid=$mmsId mtype=$mType msg=$id convo=${convo.id} " +
-                    "from=${from.joinToString()} to=${to.size} " +
-                    "participants=${participants.size}"
+                    "senders=${from.size} recipients=${to.size} participants=${participants.size}"
             )
         }
 
@@ -1435,14 +1500,11 @@ class Repo private constructor(private val context: Context) {
         }
         if (!bulk && !fixed.isMine && (complete || notDownloaded))
             com.shomer.messages.ui.IncomingArrivals.record(context)
-        extractElements(id, bodyText)
+        if (!notDownloaded) extractElements(id, bodyText)
         // bulk import (restore / re-import): the per-chat summary is done ONCE
         // per chat at the end, and the screens are pinged once — doing it per
         // message made every open screen reload on each MMS
-        if (!bulk) {
-            refreshConversation(convo.id, allowTrim = complete || notDownloaded)
-            ChangeBus.ping()
-        }
+        if (!bulk) messageCommitted(convo.id)
         return@withContext Pair(fixed.copy(id = id, mmsIncomplete = !notDownloaded && !complete,
             filterPass = code.isNotBlank(), filterCode = code), db.conversations().byId(convo.id) ?: convo)
     }
@@ -1660,7 +1722,7 @@ class Repo private constructor(private val context: Context) {
         // Loose legacy matches cannot supply child ownership for recovery.
         if (!MmsContentPolicy.payloadType(type) || existing.providerFingerprint != source.fingerprint) return
         var changed = false
-        if (existing.mmsIncomplete || existing.body.isBlank() || MmsStub.isStub(existing.body)) {
+        if (existing.mmsIncomplete || MmsStub.isStub(existing.body)) {
             val content = readNativeMms(source)
             val countBefore = db.parts().byMessage(existing.id).size
             val complete = saveNativeMmsParts(existing, source, content)
@@ -1939,7 +2001,11 @@ class Repo private constructor(private val context: Context) {
 
     private suspend fun extractElementsExact(messageId: Long, body: String): Boolean {
         return try {
-            val items = withContext(Dispatchers.Default) { ElementExtractor.extract(messageId, body) }
+            // Carrier markers (including older restored marker text) are
+            // never searchable elements. Keep exact body revalidation and
+            // atomic cleanup so a racing payload cannot lose its extraction.
+            val items = if (MmsStub.isStub(body)) emptyList()
+                else withContext(Dispatchers.Default) { ElementExtractor.extract(messageId, body) }
             db.withTransaction {
                 val current = db.messages().byId(messageId) ?: return@withTransaction true
                 if (current.body != body) return@withTransaction false
@@ -3113,7 +3179,15 @@ class Repo private constructor(private val context: Context) {
 
     /** Ingest a notification-ind as a tappable download stub when there is
      *  no active automatic download, and notify like any incoming message. */
-    suspend fun ingestNotificationStub(mmsId: Long) = withContext(Dispatchers.IO) {
+    internal suspend fun publishIncomingMmsState(mmsId: Long, expectedFingerprint: String, state: Int) = withContext(Dispatchers.IO) {
+        val snapshot = ProviderMessageIdentity.read(context, true, mmsId) ?: return@withContext
+        if (snapshot.cells["m_type"] != "130" || !snapshot.isIncoming ||
+            snapshot.fingerprint != expectedFingerprint) return@withContext
+        if (db.messages().setMmsTransferState(mmsId, snapshot.fingerprint, MmsStub.pendingBody(), state) != 0)
+            ChangeBus.ping()
+    }
+
+    suspend fun ingestNotificationStub(mmsId: Long, notify: Boolean = true) = withContext(Dispatchers.IO) {
         var dateMs = System.currentTimeMillis()
         try {
             context.contentResolver.query(
@@ -3123,7 +3197,7 @@ class Repo private constructor(private val context: Context) {
         } catch (_: Exception) {}
         val result = ingestMms(mmsId, dateMs, Telephony.Mms.MESSAGE_BOX_INBOX, forceStub = true) ?: return@withContext
         val (msg, convo) = result
-        if (!msg.isMine && !msg.blockedByKeyword) {
+        if (notify && !msg.isMine && !msg.blockedByKeyword) {
             com.shomer.messages.notify.NotificationHelper
                 .notifyMessage(context, convo, msg)
         }
@@ -4111,7 +4185,7 @@ class Repo private constructor(private val context: Context) {
                 null
             } ?: return@withLock null
             val row = native.identity
-            if (linkedProviderRow(row) != null ||
+            if ((!row.isIncoming && reconcileOutgoingProvider(row)) || linkedProviderRow(row) != null ||
                 com.shomer.messages.util.BroadcastCopies.suppressed(context, row) ||
                 com.shomer.messages.util.BroadcastCopies.messageIdFor(context, row) != null) return@withLock null
             val address = row.cells["address"]?.takeIf { it.isNotBlank() } ?: return@withLock null

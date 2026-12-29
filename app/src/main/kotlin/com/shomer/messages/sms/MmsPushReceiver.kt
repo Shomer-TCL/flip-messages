@@ -28,6 +28,9 @@ import com.shomer.messages.util.MmsUserAgent
 import com.android.mms.service_alt.MmsConfig
 import com.google.android.mms.pdu_alt.RetrieveConf
 import com.shomer.messages.data.ProviderMessageIdentity
+import com.shomer.messages.data.IncomingEvent
+import com.shomer.messages.data.MmsStub
+import com.shomer.messages.data.MmsTransferState
 import com.shomer.messages.data.Repo
 import kotlinx.coroutines.launch
 import java.io.File
@@ -69,18 +72,23 @@ class MmsPushReceiver : BroadcastReceiver() {
             "wap push: ${data.size} bytes, type=${intent.type}, subId=$subId"
         )
         val pending = goAsync()
-        Thread {
+        val app = context.applicationContext
+        Repo.get(app).scope.launch {
             try {
-                handle(context, data, subId)
-            } catch (e: Exception) {
-                DiagLog.log(context, "mms-push", "handling failed: $e")
-            } finally {
-                try { pending.finish() } catch (_: Exception) {}
-            }
-        }.start()
+                IncomingQueue.admit(app, IncomingEvent(eventKey = UUID.randomUUID().toString(),
+                    kind = IncomingQueue.WAP, subId = subId, payload = data))
+            } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+            catch (e: Exception) {
+                // If private admission is unavailable, preserve the phone
+                // provider delivery path rather than silently drop the push.
+                if (com.shomer.messages.data.DatabaseRecovery.isOpenError(e)) handle(app, data, subId)
+                else DiagLog.log(app, "mms-push", "admission failed")
+            } finally { pending.finish() }
+        }
     }
 
-    private fun handle(context: Context, data: ByteArray, subId: Int) {
+    internal suspend fun handle(context: Context, data: ByteArray, subId: Int) {
+        if (!ownsSmsRole(context)) error("SMS role unavailable")
         val pdu = PduParser(data, true).parse()
         if (pdu == null) {
             DiagLog.log(context, "mms-push", "unparseable WAP push")
@@ -161,7 +169,8 @@ class MmsPushReceiver : BroadcastReceiver() {
                 }
                 val transaction = nInd.transactionId?.let { String(it) }.orEmpty()
                 val id = synchronized(pushLock) {
-                    val matches = copies(context, subId, location, transaction)
+                    val matches = if (subId >= 0) verifiedCopies(context, subId, location, transaction)
+                        ?: error("provider unavailable") else emptyList()
                     if (matches.any { it.type == 132 }) return
                     matches.firstOrNull { it.type == 130 }?.id ?: persister.persist(
                         pdu, Telephony.Mms.Inbox.CONTENT_URI, true, true, null, subId
@@ -178,9 +187,10 @@ class MmsPushReceiver : BroadcastReceiver() {
                     }
                 } ?: return
                 val sameLine = notification(context, id)?.sim == subId
-                if (!sameLine || !com.shomer.messages.util.Prefs.get(context).autoDownloadMms ||
-                    !startAutomatic(context, id)
-                ) kotlinx.coroutines.runBlocking { Repo.get(context).ingestNotificationStub(id) }
+                // Publish a stable local placeholder before the carrier is invoked.
+                val auto = sameLine && com.shomer.messages.util.Prefs.get(context).autoDownloadMms
+                Repo.get(context).ingestNotificationStub(id, notify = !auto)
+                if (auto) startAutomatic(context, id)
             }
             else -> {
                 DiagLog.log(context, "mms-push", "ignored push type=${pdu.messageType}")
@@ -242,7 +252,7 @@ class MmsPushReceiver : BroadcastReceiver() {
      * profile in Settings.
      */
     private fun download(
-        context: Context, sm: SmsManager, location: String,
+        context: Context, sm: SmsManager?, location: String,
         transactionId: String, source: MmsDownloadPolicy.Source, token: String
     ): Boolean {
         val fileName = "download.$token.dat"
@@ -283,7 +293,9 @@ class MmsPushReceiver : BroadcastReceiver() {
                     ?.let { "UA=$it" } ?: "none")
         )
         try {
-            sm.downloadMultimediaMessage(context, location, contentUri, overrides, pi)
+            val fake = IncomingCarrierHooks.current()
+            if (fake != null) fake.download(context, source.sim, location, contentUri, overrides, pi)
+            else requireNotNull(sm).downloadMultimediaMessage(context, location, contentUri, overrides, pi)
         } catch (e: Exception) {
             pi.cancel()
             downloadFile.delete()
@@ -318,37 +330,154 @@ class MmsPushReceiver : BroadcastReceiver() {
             val ok = resultCode == android.app.Activity.RESULT_OK
             val pending = goAsync()
             val app = context.applicationContext
-            val repo = Repo.get(app)
-            repo.scope.launch {
-                var source: MmsDownloadPolicy.Source? = null
-                var created: Long? = null
-                var done = false
+            Repo.get(app).scope.launch {
                 try {
-                    val exact = notification(app, id)?.takeIf {
+                    val exact = try {
+                        verifiedNotification(app, id)
+                    } catch (_: Exception) {
+                        // The immutable callback still needs the exact durable
+                        // transfer identity and current token during outage.
+                        Repo.get(app).db.incomingEvents().transfersBySource(id).singleOrNull {
+                            it.subId == subId && it.address == location && it.body == transaction
+                        }?.let { MmsDownloadPolicy.Source(id, subId, location, transaction, it.receivedDate) }
+                    }?.takeIf {
                         it.sim == subId && it.location == location && it.transaction == transaction
                     } ?: return@launch
-                    val attempt = beginCompletion(app, exact, token) ?: return@launch
+                    synchronized(leaseLock) {
+                        if (read(app, exact)?.token != token) return@launch
+                        queuedCompletion.add(token)
+                    }
+                    try {
+                        // Cache output is carrier-owned until its callback;
+                        // then move the exact token file to credential storage.
+                        if (ok && file.isFile) {
+                            val staged = completionFile(app, token)
+                            if (!staged.isFile && !file.renameTo(staged))
+                                error("cannot stage received payload")
+                        }
+                        IncomingQueue.admit(app, IncomingEvent(eventKey = "result:$token",
+                            kind = IncomingQueue.RESULT, address = location, body = transaction,
+                            subId = subId, providerId = id, digest = token, receivedDate = exact.date,
+                            localMessageId = Repo.get(app).db.incomingEvents().byKey("transfer:${key(exact)}")?.localMessageId,
+                            sentDate = if (ok) 1 else 0), receivedAt)
+                    } catch (e: Exception) {
+                        synchronized(leaseLock) { queuedCompletion.remove(token) }
+                        throw e
+                    }
+                } finally { pending.finish() }
+            }
+        }
+
+        internal suspend fun complete(app: Context, event: IncomingEvent, receivedAt: Long?) {
+            val token = event.digest?.takeIf(::isToken) ?: return
+            val id = event.providerId ?: return
+            val subId = event.subId
+            val location = event.address
+            val transaction = event.body
+            val ok = event.sentDate == 1L
+            val file = completionFile(app, token)
+            val repo = Repo.get(app)
+            var source: MmsDownloadPolicy.Source? = null
+            var done = false
+            var preserve = false
+                try {
+                    val exact = try { verifiedNotification(app, id) }
+                    catch (e: Exception) { preserve = true; throw e }
+                    if (exact == null) {
+                        // Source vanished. If a previously recorded exact
+                        // callback target still needs deletion, don't release
+                        // observer suppression until that guarded cleanup.
+                        if (!stubStillIntended(app, event) && event.targetProviderId != null) {
+                            val origin = MmsDownloadPolicy.Source(id, subId, location, transaction, event.receivedDate)
+                            if (!discardExactPayload(app, event.targetProviderId, origin)) {
+                                preserve = true
+                                error("deleted placeholder cleanup unavailable")
+                            }
+                        }
+                        return
+                    }
+                    if (exact.sim != subId || exact.location != location || exact.transaction != transaction ||
+                        exact.date != event.receivedDate) return
+                    val attempt = beginCompletion(app, exact, token) ?: return
                     source = exact
+                    if (!stubStillIntended(app, event)) {
+                        val journalTarget = repo.db.incomingEvents().byId(event.id)?.targetProviderId
+                        if (journalTarget != null && !discardExactPayload(app, journalTarget, exact)) {
+                            preserve = true
+                            error("deleted placeholder payload still pending cleanup")
+                        }
+                        done = true
+                        clear(app, exact, token)
+                        return
+                    }
+                    publishState(app, exact, MmsTransferState.PROCESSING)
+                    val paired = verifiedCopies(app, subId, location, transaction)
+                        ?: run { preserve = true; error("provider unavailable") }
+                    val oldPayloads = paired.filter { it.type == 132 }
+                    if (oldPayloads.size > 1) {
+                        preserve = true
+                        error("ambiguous payload")
+                    }
+                    if (oldPayloads.size == 1) {
+                        // Process death after provider commit: finish exactly
+                        // this stored payload without repeating carrier ACK or
+                        // reconstructing live auto-reply authority.
+                        done = true
+                        val target = rowUri(oldPayloads.single().id)
+                        if (repo.notePersistedIncomingMms(target, manualDownload = attempt.manual,
+                                exactStubLocalId = event.localMessageId) && removeVerifiedStub(app, exact)) clear(app, exact, token)
+                        return
+                    }
                     val size = file.length()
-                    if (!ok || !file.isFile || size !in 1L..(16L * 1024 * 1024)) return@launch
+                    if (!ok || !file.isFile || size !in 1L..(16L * 1024 * 1024)) return
                     val config = MmsConfig.Overridden(MmsConfig(app, subId), null)
                     val bytes = ByteArray(size.toInt())
                     java.io.DataInputStream(file.inputStream()).use { it.readFully(bytes) }
                     val pdu = PduParser(bytes, config.supportMmsContentDisposition).parse() as? RetrieveConf
-                        ?: return@launch
-                    if (pdu.retrieveStatus != 0 && pdu.retrieveStatus != PduHeaders.RETRIEVE_STATUS_OK) return@launch
+                        ?: return
+                    if (pdu.retrieveStatus != 0 && pdu.retrieveStatus != PduHeaders.RETRIEVE_STATUS_OK) return
                     val from = pdu.from?.string
                     if (from != null && repo.isNumberBlocked(from)) {
                         done = removeVerifiedStub(app, exact)
                         if (done) clear(app, exact, token)
-                        return@launch
+                        return
                     }
-                    // The library helper mutates rows by transaction/location alone.
-                    // Persist a valid payload and verify its exact inbox row instead.
-                    val numeric = PduPersister.getPduPersister(app)
-                        .persist(pdu, Telephony.Mms.Inbox.CONTENT_URI, true, true, null, subId)
-                        ?.lastPathSegment?.toLongOrNull()?.takeIf { it > 0 && it != id } ?: return@launch
-                    created = numeric
+                    // Journal the provider handoff before invoking PduPersister.
+                    // A callback replay must not blindly persist a second copy.
+                    val dao = repo.db.incomingEvents()
+                    val current = dao.byId(event.id) ?: return
+                    if (notification(app, id) != exact || !ownsSmsRole(app)) return
+                    val numeric: Long
+                    val owned: ProviderMessageIdentity.Snapshot
+                    if (current.providerStarted) {
+                        val previous = current.targetProviderId
+                        val fingerprint = current.payload?.toString(Charsets.UTF_8)
+                        val prior = previous?.let { ProviderMessageIdentity.read(app, true, it) }
+                            ?.takeIf { it.fingerprint == fingerprint && it.isIncoming &&
+                                it.cells["m_type"] == "132" }
+                        if (prior == null) {
+                            // Provider may have committed before returning its id.
+                            // Keep the accepted PDU and durable journal; never
+                            // guess a replacement or duplicate a provider write.
+                            preserve = true
+                            publishState(app, exact, MmsTransferState.RETRY)
+                            error("provider handoff uncertain")
+                        }
+                        numeric = prior.id
+                        owned = prior
+                    } else {
+                        if (dao.beginProvider(event.id) != 1) { preserve = true; error("claim changed") }
+                        preserve = true
+                        persistingSim = subId
+                        numeric = PduPersister.getPduPersister(app)
+                            .persist(pdu, Telephony.Mms.Inbox.CONTENT_URI, true, true, null, subId)
+                            ?.lastPathSegment?.toLongOrNull()?.takeIf { it > 0 && it != id }
+                            ?: error("payload insert unavailable")
+                        owned = ProviderMessageIdentity.read(app, true, numeric)?.takeIf {
+                            it.isIncoming && it.cells["m_type"] == "132"
+                        } ?: error("payload identity unavailable")
+                        dao.rememberTarget(event.id, numeric, owned.fingerprint.toByteArray(Charsets.UTF_8))
+                    }
                     val target = rowUri(numeric)
                     val metadata = ContentValues().apply {
                         put("date", System.currentTimeMillis() / 1000)
@@ -356,37 +485,56 @@ class MmsPushReceiver : BroadcastReceiver() {
                         put("ct_l", exact.location); put("tr_id", exact.transaction); put("sub_id", exact.sim)
                         put("read", 0); put("seen", 0)
                     }
-                    if (app.contentResolver.update(target, metadata, null, null) != 1 ||
-                        copies(app, subId, location, transaction).none { it.id == numeric && it.type == 132 }
-                    ) return@launch
+                    // Exact returned provider row, not bare numeric id.
+                    val (guard, arguments) = owned.guard()
+                    if (app.contentResolver.update(target, metadata, guard, arguments) != 1 ||
+                        verifiedCopies(app, subId, location, transaction)?.none { it.id == numeric && it.type == 132 } != false
+                    ) { preserve = true; error("payload verification unavailable") }
+                    preserve = false
                     done = true
+                    if (!stubStillIntended(app, event)) {
+                        if (!discardExactPayload(app, numeric, exact)) {
+                            preserve = true
+                            error("deleted placeholder payload still pending cleanup")
+                        }
+                        clear(app, exact, token)
+                        return
+                    }
                     if (transaction.isNotBlank()) sendRetrievedNotifyResp(app, transaction, subId)
                     // Only this authenticated carrier callback may suppress the
                     // alert for the exact row it just persisted. Keep the stub
                     // and its lease recoverable until ingestion has run.
                     if (repo.notePersistedIncomingMms(target,
-                        manualDownload = MmsDownloadPolicy.matchesManualResult(attempt, token),
+                        manualDownload = synchronized(leaseLock) {
+                            MmsDownloadPolicy.matchesManualResult(read(app, exact) ?: attempt, token)
+                        },
                         expectedParts = pdu.body?.partsNum ?: 0, newArrival = true,
-                        liveReceivedAt = receivedAt) && removeVerifiedStub(app, exact)) {
+                        liveReceivedAt = receivedAt, exactStubLocalId = event.localMessageId) && removeVerifiedStub(app, exact)) {
+                        clear(app, exact, token)
+                    } else if (!stubStillIntended(app, event)) {
+                        if (!discardExactPayload(app, numeric, exact)) {
+                            preserve = true
+                            error("deleted placeholder payload still pending cleanup")
+                        }
                         clear(app, exact, token)
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
+                    preserve = true
                     throw e
                 } catch (e: Exception) {
                     DiagLog.log(app, "mms-push", "download persistence failed: ${e.javaClass.simpleName}")
+                    if (preserve) throw e
                 } finally {
+                    persistingSim = -1
+                    synchronized(leaseLock) { queuedCompletion.remove(token) }
                     val owner = source != null
                     val anotherHandlerOwnsFile = synchronized(leaseLock) {
                         if (owner) { completing.remove(token); false } else token in completing
                     }
-                    if (!done && owner) {
-                        created?.let { runCatching { app.contentResolver.delete(rowUri(it), null, null) } }
-                        source?.let { failed(app, it, token) }
-                    }
-                    if (!anotherHandlerOwnsFile) file.delete()
-                    pending.finish()
+                    if (!done && owner && !preserve) source?.let { failed(app, it, token) }
+                    if (!anotherHandlerOwnsFile && !preserve) file.delete()
+                    IncomingQueue.kick(app)
                 }
-            }
         }
 
         private fun sendRetrievedNotifyResp(context: Context, trId: String, subId: Int) {
@@ -410,7 +558,9 @@ class MmsPushReceiver : BroadcastReceiver() {
                     .path(f.name)
                     .scheme(android.content.ContentResolver.SCHEME_CONTENT)
                     .build()
-                Sender.managerForOutgoing(context, subId)
+                val fake = IncomingCarrierHooks.current()
+                if (fake != null) fake.acknowledge(context, subId, uri)
+                else Sender.managerForOutgoing(context, subId)
                     .sendMultimediaMessage(context, uri, null, null, null)
                 DiagLog.log(
                     context, "mms-delivery",
@@ -430,8 +580,48 @@ class MmsPushReceiver : BroadcastReceiver() {
         private val pushLock = Any()
         private val leaseLock = Any()
         private val completing = HashSet<String>()
-        private val scheduledRecovery = HashSet<String>()
-        private const val RECOVERY_WINDOW_SECONDS = 48 * 60 * 60L
+        private val queuedCompletion = HashSet<String>()
+        private val elapsedDeadlines = HashMap<String, Long>()
+
+        /** A wall-clock correction cannot keep an old carrier slot occupied
+         * indefinitely; during this process use a bounded monotonic deadline. */
+        private fun active(token: String, until: Long, now: Long): Boolean {
+            if (token in completing || token in queuedCompletion) return true
+            val elapsed = android.os.SystemClock.elapsedRealtime()
+            val deadline = elapsedDeadlines.getOrPut(token) {
+                elapsed + (until - now).coerceIn(0, MmsDownloadPolicy.TIMEOUT)
+            }
+            return elapsed < deadline
+        }
+        @Volatile private var persistingSim = -1
+
+        internal suspend fun deferObserverPayload(c: Context, row: ProviderMessageIdentity.Snapshot): Boolean {
+            if (!row.isIncoming || row.cells["m_type"] != "132") return false
+            if (persistingSim >= 0 && persistingSim == row.line) return true
+            return Repo.get(c).db.incomingEvents().completionByProvider(row.id).any {
+                it.payload?.toString(Charsets.UTF_8) == row.fingerprint ||
+                    (it.subId == row.line && it.address == row.cells["ct_l"] &&
+                        it.body == row.cells["tr_id"].orEmpty())
+            }
+        }
+
+        private suspend fun stubStillIntended(c: Context, event: IncomingEvent): Boolean {
+            val localId = event.localMessageId ?: return true
+            val local = Repo.get(c).db.messages().byId(localId) ?: return false
+            val targetId = Repo.get(c).db.incomingEvents().byId(event.id)?.targetProviderId
+            return local.deletedAt == null && !local.isMine &&
+                (MmsStub.isStub(local.body) || (targetId != null && local.telephonyId == targetId))
+        }
+
+        private fun discardExactPayload(c: Context, id: Long, source: MmsDownloadPolicy.Source): Boolean {
+            val snapshot = ProviderMessageIdentity.read(c, true, id)?.takeIf {
+                it.isIncoming && it.cells["m_type"] == "132" && it.line == source.sim &&
+                    it.cells["ct_l"] == source.location && it.cells["tr_id"].orEmpty() == source.transaction
+            } ?: return false
+            val (guard, arguments) = snapshot.guard()
+            return runCatching { c.contentResolver.delete(rowUri(id), guard, arguments) == 1 }.getOrDefault(false)
+        }
+                private const val RECOVERY_WINDOW_SECONDS = 48 * 60 * 60L
         private const val MAX_RECOVERY_ROWS = 64
 
         private fun ownsSmsRole(c: Context): Boolean = runCatching {
@@ -440,6 +630,7 @@ class MmsPushReceiver : BroadcastReceiver() {
 
         private fun hasExactLine(c: Context, sim: Int): Boolean {
             if (sim < 0) return false
+            IncomingCarrierHooks.current()?.let { return it.hasLine(sim) }
             return try {
                 c.getSystemService(SubscriptionManager::class.java)
                     ?.getActiveSubscriptionInfo(sim)?.subscriptionId == sim
@@ -454,22 +645,38 @@ class MmsPushReceiver : BroadcastReceiver() {
         private fun isToken(value: String): Boolean = tokenPattern.matches(value)
         internal data class Copy(val id: Long, val type: Int)
 
+        private fun completionFile(c: Context, token: String): File {
+            require(isToken(token))
+            val dir = File(c.filesDir, "incoming-mms").apply { mkdirs() }
+            return File(dir, "download.$token.dat")
+        }
+
         private fun rowUri(id: Long) = ContentUris.withAppendedId(Telephony.Mms.CONTENT_URI, id)
 
-        internal fun copies(context: Context, sim: Int, location: String?, tx: String?): List<Copy> {
-            if (sim < 0 || location.isNullOrBlank()) return emptyList()
+        internal fun copies(context: Context, sim: Int, location: String?, tx: String?): List<Copy> =
+            verifiedCopies(context, sim, location, tx).orEmpty()
+
+        private fun verifiedCopies(context: Context, sim: Int, location: String?, tx: String?): List<Copy>? {
+            if (sim < 0 || location.isNullOrBlank()) return null
             return runCatching {
                 context.contentResolver.query(Telephony.Mms.CONTENT_URI, arrayOf("_id", "m_type"),
                     "msg_box = 1 AND sub_id = ? AND ct_l = ? AND COALESCE(tr_id,'') = ? AND " +
                         "(m_type = 130 OR (m_type = 132 AND COALESCE(retr_st,0) IN (0,128)))",
                     arrayOf(sim.toString(), location, tx.orEmpty()), "_id ASC")
-                    ?.use { c -> buildList { while (c.moveToNext()) add(Copy(c.getLong(0), c.getInt(1))) } }.orEmpty()
-            }.getOrDefault(emptyList())
+                    ?.use { c -> buildList { while (c.moveToNext()) add(Copy(c.getLong(0), c.getInt(1))) } }
+            }.getOrNull()
         }
 
-        private fun notification(context: Context, id: Long): MmsDownloadPolicy.Source? = runCatching {
-            context.contentResolver.query(rowUri(id), arrayOf("sub_id", "ct_l", "tr_id", "date", "m_type", "msg_box"),
-                null, null, null)?.use { c ->
+        private fun notification(context: Context, id: Long): MmsDownloadPolicy.Source? =
+            runCatching { verifiedNotification(context, id) }.getOrNull()
+
+        // A successful empty cursor proves absence; an unavailable provider
+        // proves nothing. Durable work must not disappear on a transient read.
+        private fun verifiedNotification(context: Context, id: Long): MmsDownloadPolicy.Source? {
+            val cursor = context.contentResolver.query(rowUri(id),
+                arrayOf("sub_id", "ct_l", "tr_id", "date", "m_type", "msg_box"),
+                null, null, null) ?: error("provider unavailable")
+            return cursor.use { c ->
                 if (!c.moveToFirst() || c.isNull(0) || c.getInt(0) < 0 ||
                     c.getInt(4) != 130 || c.getInt(5) != Telephony.Mms.MESSAGE_BOX_INBOX) return@use null
                 val location = c.getString(1)?.takeIf { it.isNotBlank() } ?: return@use null
@@ -479,7 +686,17 @@ class MmsPushReceiver : BroadcastReceiver() {
                 if (pushedSim != sim) return@use null
                 MmsDownloadPolicy.Source(id, sim, location, transaction, c.getLong(3))
             }
-        }.getOrNull()
+        }
+
+        private suspend fun publishState(c: Context, source: MmsDownloadPolicy.Source, state: Int) {
+            if (notification(c, source.id) != source) return
+            val stamp = ProviderMessageIdentity.read(c, true, source.id)?.takeIf {
+                it.isIncoming && it.cells["m_type"] == "130" && it.line == source.sim &&
+                    it.cells["date"]?.toLongOrNull() == source.date &&
+                    it.cells["ct_l"] == source.location && it.cells["tr_id"].orEmpty() == source.transaction
+            } ?: return
+            Repo.get(c).publishIncomingMmsState(source.id, stamp.fingerprint, state)
+        }
 
         private fun discard(context: Context, s: MmsDownloadPolicy.Source) = runCatching {
             context.contentResolver.delete(rowUri(s.id),
@@ -528,40 +745,62 @@ class MmsPushReceiver : BroadcastReceiver() {
                 manual = fields.getOrNull(3) == "manual")
         }
 
-        private fun write(c: Context, s: MmsDownloadPolicy.Source, state: MmsDownloadPolicy.State) =
-            prefs(c).edit().putString(key(s),
-                "${state.count}|${state.token.orEmpty()}|${state.until}|${if (state.manual) "manual" else "auto"}").commit()
+        private fun write(c: Context, s: MmsDownloadPolicy.Source, state: MmsDownloadPolicy.State): Boolean {
+            val old = read(c, s)
+            val edit = prefs(c).edit().putString(key(s),
+                "${state.count}|${state.token.orEmpty()}|${state.until}|${if (state.manual) "manual" else "auto"}")
+            if (old?.token != null && old.token != state.token) edit.remove("active-${old.token}")
+            state.token?.let { edit.putString("active-$it", "${s.sim}|${state.until}") }
+            if (!edit.commit()) return false
+            if (old?.token != null && old.token != state.token) elapsedDeadlines.remove(old.token)
+            if (state.token != null && state.token != old?.token)
+                elapsedDeadlines[state.token] = android.os.SystemClock.elapsedRealtime() + MmsDownloadPolicy.TIMEOUT
+            return true
+        }
+
+        /** An exact persisted reservation, including previous-process leases. */
+        private fun slotAvailable(c: Context, source: MmsDownloadPolicy.Source, now: Long): Boolean {
+            val activeLines = ArrayList<Int>(MmsDownloadPolicy.MAX_ACTIVE)
+            for ((key, value) in prefs(c).all) {
+                if (!key.startsWith("active-")) continue
+                val fields = (value as? String)?.split('|') ?: continue
+                val sim = fields.getOrNull(0)?.toIntOrNull() ?: continue
+                val until = fields.getOrNull(1)?.toLongOrNull() ?: continue
+                val token = key.removePrefix("active-")
+                if (!active(token, until, now)) continue
+                activeLines.add(sim)
+            }
+            return MmsDownloadPolicy.hasCapacity(source.sim, activeLines)
+        }
 
         private fun beginCompletion(c: Context, s: MmsDownloadPolicy.Source, token: String): MmsDownloadPolicy.State? =
             synchronized(leaseLock) { read(c, s)?.takeIf { it.token == token && completing.add(token) } }
 
         private fun clear(c: Context, s: MmsDownloadPolicy.Source, token: String) =
             synchronized(leaseLock) {
-                if (read(c, s)?.token == token) prefs(c).edit().remove(key(s))
-                    .apply()
+                if (read(c, s)?.token == token && prefs(c).edit().remove(key(s))
+                    .remove("active-$token").commit()) elapsedDeadlines.remove(token)
             }
 
         private fun failed(c: Context, s: MmsDownloadPolicy.Source, token: String, timeout: Boolean = false): Boolean {
             val next = synchronized(leaseLock) {
                 val current = read(c, s)?.takeIf { it.token == token } ?: return false
-                if (timeout && token in completing) return false
-                MmsDownloadPolicy.fail(current, System.currentTimeMillis()).also { write(c, s, it) }
+                if (timeout && (token in completing || token in queuedCompletion)) return false
+                MmsDownloadPolicy.fail(current, System.currentTimeMillis()).also { if (!write(c, s, it)) return false }
             }
             val app = c.applicationContext
-            Repo.get(app).scope.launch { Repo.get(app).ingestNotificationStub(s.id) }
-            if (next.count in 1 until MmsDownloadPolicy.MAX_AUTO) {
-                Handler(Looper.getMainLooper()).postDelayed({
-                    Repo.get(app).scope.launch {
-                        if (com.shomer.messages.util.Prefs.get(app).autoDownloadMms) startAutomatic(app, s.id)
-                    }
-                }, MmsDownloadPolicy.BACKOFF + 30)
+            Repo.get(app).scope.launch {
+                publishState(app, s, if (!next.manual && next.count in 1 until MmsDownloadPolicy.MAX_AUTO)
+                    MmsTransferState.QUEUED else MmsTransferState.RETRY)
+                IncomingQueue.kick(app)
             }
             return true
         }
 
         private fun start(c: Context, s: MmsDownloadPolicy.Source, automatic: Boolean): Boolean {
             if (!ownsSmsRole(c) || !hasExactLine(c, s.sim) || notification(c, s.id) != s) return false
-            if (copies(c, s.sim, s.location, s.transaction).any { it.type == 132 }) {
+            val copies = verifiedCopies(c, s.sim, s.location, s.transaction) ?: return false
+            if (copies.any { it.type == 132 }) {
                 if (!automatic) Repo.get(c).scope.launch { recoverRow(c, s.id) }
                 return true
             }
@@ -580,13 +819,16 @@ class MmsPushReceiver : BroadcastReceiver() {
                     MmsDownloadPolicy.Decision.SHOW_STUB -> return false
                     MmsDownloadPolicy.Decision.START -> Unit
                 }
+                if (!slotAvailable(c, s, now)) return false
                 val next = UUID.randomUUID().toString()
                 if (!write(c, s, MmsDownloadPolicy.claim(previous, now, next, automatic))) return false
                 next
             }
-            val sm = runCatching { Sender.managerForOutgoing(c, s.sim) }.getOrNull() ?: run {
-                failed(c, s, token); return false
-            }
+            val sm = if (IncomingCarrierHooks.current() != null) null else
+                runCatching { Sender.managerForOutgoing(c, s.sim) }.getOrNull() ?: run {
+                    failed(c, s, token); return false
+                }
+            Repo.get(c).scope.launch { publishState(c, s, MmsTransferState.DOWNLOADING) }
             return try {
                 MmsPushReceiver().download(c, sm, s.location, s.transaction, s, token)
             } catch (_: Exception) {
@@ -603,26 +845,31 @@ class MmsPushReceiver : BroadcastReceiver() {
         internal fun recoverInterruptedDownloads(context: Context) {
             val c = context.applicationContext
             val repo = Repo.get(c)
+            IncomingQueue.kick(c)
             repo.scope.launch {
                 runCatching { MmsReadReceipts.pruneFiles(c) }
                 if (!ownsSmsRole(c)) return@launch
                 val after = System.currentTimeMillis() / 1000 - RECOVERY_WINDOW_SECONDS
-                val rows = runCatching {
-                    c.contentResolver.query(Telephony.Mms.CONTENT_URI, arrayOf("_id"),
-                        "msg_box = 1 AND m_type = 130 AND date >= ?", arrayOf(after.toString()), "date DESC, _id DESC")
-                        ?.use { cursor ->
-                            buildList { while (size < MAX_RECOVERY_ROWS && cursor.moveToNext()) add(cursor.getLong(0)) }
-                        }.orEmpty()
-                }.getOrDefault(emptyList())
-                for (id in rows) {
-                    if (!ownsSmsRole(c)) break
-                    try {
-                        recoverRow(c, id)
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        // One bad provider row should not postpone the rest of the bounded pass.
+                var beforeId = Long.MAX_VALUE
+                while (ownsSmsRole(c)) {
+                    val rows = runCatching {
+                        c.contentResolver.query(Telephony.Mms.CONTENT_URI, arrayOf("_id"),
+                            "msg_box = 1 AND m_type = 130 AND date >= ? AND _id < ?",
+                            arrayOf(after.toString(), beforeId.toString()), "_id DESC")
+                            ?.use { cursor ->
+                                buildList { while (size < MAX_RECOVERY_ROWS && cursor.moveToNext()) add(cursor.getLong(0)) }
+                            }.orEmpty()
+                    }.getOrDefault(emptyList())
+                    if (rows.isEmpty()) break
+                    beforeId = rows.last()
+                    for (id in rows) {
+                        if (!ownsSmsRole(c)) break
+                        try { recoverRow(c, id) }
+                        catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                        catch (_: Exception) { }
                     }
+                    if (rows.size < MAX_RECOVERY_ROWS) break
+                    kotlinx.coroutines.yield()
                 }
             }
         }
@@ -632,10 +879,11 @@ class MmsPushReceiver : BroadcastReceiver() {
             val repo = Repo.get(c)
             val source = notification(c, id)
             if (source == null || !hasExactLine(c, source.sim)) {
-                repo.ingestNotificationStub(id)
+                repo.ingestNotificationStub(id, notify = false)
                 return
             }
             val state = synchronized(leaseLock) { read(c, source) }
+            if (state?.token?.let { repo.db.incomingEvents().byKey("result:$it") } != null) return
             val results = copies(c, source.sim, source.location, source.transaction).filter { it.type == 132 }
             val completed = results.singleOrNull()
             if (results.size > 1) return
@@ -651,57 +899,141 @@ class MmsPushReceiver : BroadcastReceiver() {
             if (state == null) {
                 // No durable carrier handoff was established. Show a manual download instead of
                 // treating every inbox row after a restart as permission to start a new download.
-                repo.ingestNotificationStub(id)
+                repo.ingestNotificationStub(id, notify = false)
                 return
             }
             val auto = com.shomer.messages.util.Prefs.get(c).autoDownloadMms
-            val wait = MmsDownloadPolicy.recoveryWait(state, System.currentTimeMillis(), auto)
-            val activeToken = state.token
-            if (wait == null || (!auto && activeToken == null)) {
-                repo.ingestNotificationStub(id)
-                return
-            }
-            if (wait == 0L) {
-                if (activeToken != null) {
-                    // Preserve a racing live callback. Otherwise retire only this exact expired attempt.
-                    if (failed(c, source, activeToken, timeout = true)) {
-                        File(c.cacheDir, "download.$activeToken.dat").delete()
-                    }
-                } else if (!startAutomatic(c, id)) {
-                    repo.ingestNotificationStub(id)
-                }
-                return
-            }
-            val recoveryKey = key(source)
-            if (!synchronized(leaseLock) { scheduledRecovery.add(recoveryKey) }) return
-            Handler(Looper.getMainLooper()).postDelayed({
-                synchronized(leaseLock) { scheduledRecovery.remove(recoveryKey) }
-                repo.scope.launch {
-                    if (!ownsSmsRole(c) || notification(c, id) != source) return@launch
-                    // A backwards wall-clock jump cannot perpetually re-arm an obsolete token.
-                    if (activeToken != null && synchronized(leaseLock) { read(c, source) == state }) {
-                        if (failed(c, source, activeToken, timeout = true)) {
-                            File(c.cacheDir, "download.$activeToken.dat").delete()
-                        }
-                    } else if (activeToken == null && synchronized(leaseLock) { read(c, source) == state } &&
-                        com.shomer.messages.util.Prefs.get(c).autoDownloadMms) {
-                        if (!startAutomatic(c, id)) repo.ingestNotificationStub(id)
-                    } else if (!com.shomer.messages.util.Prefs.get(c).autoDownloadMms) {
-                        repo.ingestNotificationStub(id)
-                    }
-                }
-            }, wait + 25)
+            if (state.token != null || (auto && !state.manual && state.count < MmsDownloadPolicy.MAX_AUTO)) {
+                // Persist the old lease as work before any attempt can resume.
+                // Do not restart unrelated restored messages.
+                queueTransfer(c, source, state.manual)
+            } else repo.ingestNotificationStub(id, notify = false)
         }
 
-        internal fun startAutomatic(c: Context, row: Long) =
-            notification(c, row)?.let { start(c.applicationContext, it, true) } ?: false
+        internal suspend fun completeQueuedResult(c: Context, row: IncomingEvent, liveAt: Long?) =
+            DownloadResultReceiver().complete(c, row, liveAt)
 
-        fun fetch(c: Context, row: Long?, stub: com.shomer.messages.data.MmsStub.Info): Boolean {
-            if (!ownsSmsRole(c) || !hasExactLine(c, stub.subId)) return false
-            val s = row?.let { notification(c, it) }?.takeIf {
+        private suspend fun queueTransfer(c: Context, s: MmsDownloadPolicy.Source, manual: Boolean): Boolean {
+            if (!ownsSmsRole(c) || notification(c, s.id) != s) return false
+            val key = "transfer:${key(s)}"
+            val dao = Repo.get(c).db.incomingEvents()
+            val stamp = ProviderMessageIdentity.read(c, true, s.id)
+            val localId = Repo.get(c).db.messages().providerCandidates(s.id, true).singleOrNull {
+                stamp != null && it.providerFingerprint == stamp.fingerprint && MmsStub.isStub(it.body)
+            }?.id
+            val row = IncomingEvent(eventKey = key, kind = IncomingQueue.TRANSFER,
+                providerId = s.id, localMessageId = localId, subId = s.sim, receivedDate = s.date,
+                address = s.location, body = s.transaction, sentDate = if (manual) 1 else 0)
+            IncomingQueue.admit(c, row)
+            if (manual) {
+                dao.makeManual(key)
+                val alreadyHanded = synchronized(leaseLock) {
+                    val previous = read(c, s)
+                    val token = previous?.token
+                    if (previous != null && token != null &&
+                        active(token, previous.until, System.currentTimeMillis())) {
+                        previous.manual || write(c, s, previous.copy(manual = true))
+                    } else false
+                }
+                if (alreadyHanded) dao.byKey(key)?.let { dao.beginProvider(it.id) }
+            }
+            val active = synchronized(leaseLock) { read(c, s)?.token != null }
+            if (!active) publishState(c, s, if (hasExactLine(c, s.sim))
+                MmsTransferState.QUEUED else MmsTransferState.WAIT_SIM)
+            IncomingQueue.kick(c)
+            return true
+        }
+
+        internal suspend fun processQueuedTransfer(c: Context, row: IncomingEvent): Boolean {
+            val id = row.providerId ?: return true
+            val source = verifiedNotification(c, id)?.takeIf {
+                it.sim == row.subId && it.date == row.receivedDate &&
+                    it.location == row.address && it.transaction == row.body && row.eventKey == "transfer:${key(it)}"
+            } ?: return true
+            val repo = Repo.get(c)
+            if (!stubStillIntended(c, row)) return true
+            if (!hasExactLine(c, source.sim)) {
+                publishState(c, source, MmsTransferState.WAIT_SIM)
+                return false
+            }
+            val latest = repo.db.incomingEvents().byId(row.id) ?: return true
+            val manual = latest.sentDate == 1L
+            val state = synchronized(leaseLock) { read(c, source) }
+            if (state?.token?.let { repo.db.incomingEvents().byKey("result:$it") } != null) return false
+            val completed = verifiedCopies(c, source.sim, source.location, source.transaction)
+                ?.filter { it.type == 132 } ?: return false
+            if (completed.isNotEmpty()) {
+                recoverRow(c, id)
+                return notification(c, id) != source
+            }
+            if (state?.token != null) {
+                val durableFile = completionFile(c, state.token)
+                if (repo.db.incomingEvents().byKey("result:${state.token}") == null && durableFile.isFile) {
+                    // Staging preceded callback journal commit. The file can
+                    // exist only after the authenticated exact callback.
+                    IncomingQueue.admit(c, IncomingEvent(eventKey = "result:${state.token}",
+                        kind = IncomingQueue.RESULT, address = source.location, body = source.transaction,
+                        subId = source.sim, providerId = source.id, digest = state.token, receivedDate = source.date,
+                        localMessageId = row.localMessageId, sentDate = 1))
+                    return false
+                }
+                if (repo.db.incomingEvents().byKey("result:${state.token}") != null ||
+                    synchronized(leaseLock) { active(state.token, state.until, System.currentTimeMillis()) }) return false
+                if (failed(c, source, state.token, timeout = true))
+                    File(c.cacheDir, "download.${state.token}.dat").delete()
+                // A manual attempt is not an indefinitely repeating authorization.
+                if (state.manual) return true
+                return false
+            }
+            if (manual && latest.providerStarted) {
+                publishState(c, source, MmsTransferState.RETRY)
+                return true
+            }
+            if (!manual && (!com.shomer.messages.util.Prefs.get(c).autoDownloadMms ||
+                    (state?.count ?: 0) >= MmsDownloadPolicy.MAX_AUTO)) {
+                publishState(c, source, MmsTransferState.RETRY)
+                return true
+            }
+            if (!manual && state != null && (state.until - System.currentTimeMillis()) in 1..MmsDownloadPolicy.BACKOFF) return false
+            // Only mark a manual queue as consumed after the exact carrier
+            // lease was claimed; a busy slot cannot consume a user tap.
+            start(c, source, automatic = !manual)
+            if (manual && synchronized(leaseLock) { read(c, source)?.manual == true &&
+                    (read(c, source)?.token != null || read(c, source) != state) })
+                repo.db.incomingEvents().beginProvider(row.id)
+            return false
+        }
+
+        internal suspend fun startAutomatic(c: Context, row: Long) =
+            notification(c, row)?.let { queueTransfer(c.applicationContext, it, false) } ?: false
+
+        suspend fun fetch(c: Context, row: Long?, fingerprint: String?): Boolean {
+            if (row == null || !ownsSmsRole(c)) return false
+            val native = ProviderMessageIdentity.read(c, true, row) ?: return false
+            val source = notification(c, native.id) ?: return false
+            if (fingerprint != null) {
+                if (native.fingerprint != fingerprint) return false
+            } else {
+                // A pre-fingerprint installation can still retrieve its old
+                // marker only with exact stored SIM/location/transaction/date.
+                val db = Repo.get(c).db
+                val legacy = db.messages().providerCandidates(row, true).singleOrNull {
+                    !it.isMine && it.deletedAt == null && MmsStub.isStub(it.body) && it.providerFingerprint == null
+                } ?: return false
+                val decoded = MmsStub.decode(db.legacyMmsStubs().originalBody(legacy.id) ?: legacy.body)
+                    ?: return false
+                if (decoded.subId != source.sim || decoded.location != source.location ||
+                    decoded.transactionId != source.transaction || legacy.date / 1000 != source.date) return false
+            }
+            return queueTransfer(c.applicationContext, source, true)
+        }
+
+        // Compatibility for callers while migrating the legacy marker body.
+        suspend fun fetch(c: Context, row: Long?, stub: MmsStub.Info): Boolean {
+            val source = row?.let { notification(c, it) }?.takeIf {
                 it.sim == stub.subId && it.location == stub.location && it.transaction == stub.transactionId
             } ?: return false
-            return start(c.applicationContext, s, false)
+            return queueTransfer(c.applicationContext, source, true)
         }
     }
 }

@@ -367,11 +367,18 @@ class MessageAdapter(
 
         // ---- body ----
         holder.b.body.textSize = prefs.msgTextSp
-        val stub = com.shomer.messages.data.MmsStub.decode(m.body)
-        if (stub != null) {
+        val stub = com.shomer.messages.data.MmsStub.isStub(m.body)
+        if (stub) {
             // not-yet-downloaded MMS (auto-download off): a tap-to-download line
             holder.b.body.visibility = View.VISIBLE
-            val label = ctx.getString(R.string.mms_tap_to_download)
+            val label = ctx.getString(when (m.mmsTransferState) {
+                com.shomer.messages.data.MmsTransferState.QUEUED -> R.string.mms_download_queued
+                com.shomer.messages.data.MmsTransferState.DOWNLOADING -> R.string.mms_downloading
+                com.shomer.messages.data.MmsTransferState.PROCESSING -> R.string.mms_download_processing
+                com.shomer.messages.data.MmsTransferState.RETRY -> R.string.mms_download_retry
+                com.shomer.messages.data.MmsTransferState.WAIT_SIM -> R.string.mms_download_wait_sim
+                else -> R.string.mms_tap_to_download
+            })
             val sp = android.text.SpannableString(label)
             sp.setSpan(android.text.style.UnderlineSpan(), 0, label.length, 0)
             holder.b.body.text = sp

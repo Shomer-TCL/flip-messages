@@ -449,7 +449,7 @@ object BackupHelper {
                 w.name("id").value(m.id)
                 w.name("convoId").value(m.convoId)
                 w.name("address").value(m.address)
-                w.name("body").value(m.body)
+                w.name("body").value(if (MmsStub.isStub(m.body)) MmsStub.pendingBody() else m.body)
                 w.name("date").value(m.date)
                 w.name("isMine").value(m.isMine)
                 w.name("status").value(m.status.toLong())
@@ -1224,7 +1224,7 @@ object BackupHelper {
                 // MMS row with zero parts crashes some stock apps (Sonim and other
                 // old-AOSP messengers choke loading it)
                 if (e.isMms && msgParts.isEmpty() &&
-                    (e.body.isBlank() || e.body == placeholderBody)) { notRestored++; continue }
+                    (e.body.isBlank() || e.body == placeholderBody || MmsStub.isStub(e.body))) { notRestored++; continue }
                 val convoAddrs = convoById[m.oldConvoId]?.entity?.addresses
                     ?.split("|")?.filter { it.isNotBlank() }.orEmpty()
 
@@ -1692,7 +1692,7 @@ object BackupHelper {
             }
 
             val placeholder = context.getString(com.shomer.messages.R.string.mms_not_downloaded)
-            if (e.body.isNotBlank() && e.body != placeholder) {
+            if (e.body.isNotBlank() && e.body != placeholder && !MmsStub.isStub(e.body)) {
                 checkNotNull(resolver.insert(Uri.parse("content://mms/$sysId/part"),
                     android.content.ContentValues().apply {
                         put("mid", sysId)

@@ -277,7 +277,7 @@ object NotificationHelper {
         } ?: false
 
     /** Mute ladder: hidden / notifBlocked -> nothing; muted -> silent; else full alert. */
-    suspend fun notifyMessage(context: Context, snapshot: ConversationEntity, msg: MessageEntity) {
+    suspend fun notifyMessage(context: Context, snapshot: ConversationEntity, msg: MessageEntity, quiet: Boolean = false) {
         visibilityLock.withLock {
             val repo = Repo.get(context)
             val convo = repo.db.conversations().byId(snapshot.id) ?: return@withLock
@@ -288,7 +288,7 @@ object NotificationHelper {
             val total = if (single) repo.db.messages().notificationUnread() else null
             if (total != null && total.total == 0) return@withLock
             if (total != null && total.conversations > 1) {
-                postSummary(context, total.total, convo, quiet = false)
+                postSummary(context, total.total, convo, quiet = quiet)
             } else {
                 // Related message text must be read under the same lock as deletion.
                 val text = try {
@@ -296,12 +296,12 @@ object NotificationHelper {
                 } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                   catch (_: Exception) { null }
                 postThread(context, convo, current, text,
-                    if (single) MessageNotificationKeys.summary else MessageNotificationKeys.thread(convo.id), total?.total ?: 0)
+                    if (single) MessageNotificationKeys.summary else MessageNotificationKeys.thread(convo.id), total?.total ?: 0, quiet)
             }
         }
     }
 
-    private fun postThread(context: Context, convo: ConversationEntity, msg: MessageEntity, preview: String?, key: MessageNotificationKey, unreadCount: Int) {
+    private fun postThread(context: Context, convo: ConversationEntity, msg: MessageEntity, preview: String?, key: MessageNotificationKey, unreadCount: Int, quiet: Boolean = false) {
         val title = convo.displayTitle()
         val text = when {
             com.shomer.messages.data.MmsStub.isStub(msg.body) ->
@@ -366,8 +366,8 @@ object NotificationHelper {
                     .setShowsUserInterface(false)
                     .build()
             )
-        if (convo.muted) {
-            // muted: still shown, but no sound, no buzz, no light, no pop-up.
+        if (convo.muted || quiet) {
+            // muted or recovered uncertain delivery:  still shown, but no sound, no buzz, no light, no pop-up.
             // The quiet channel (8+) does the real work; these cover < 8 and
             // make an update of an existing notification (single mode id
             // 1000) not alert again.

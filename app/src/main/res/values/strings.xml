@@ -395,6 +395,10 @@
 
     <!-- v0.9 additions -->
     <string name="mms_not_downloaded">[Multimedia message — not downloaded. Auto-download is off in Settings.]</string>
+    <string name="mms_download_queued">Waiting to download…</string>
+    <string name="mms_download_processing">Finishing download…</string>
+    <string name="mms_download_retry">Download failed · tap to retry</string>
+    <string name="mms_download_wait_sim">Waiting for SIM…</string>
     <string name="mms_tap_to_download">Tap to download</string>
     <string name="snippet_mms_pending">Picture message</string>
     <string name="settings_mms">MMS</string>
