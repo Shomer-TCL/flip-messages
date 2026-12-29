@@ -23,6 +23,9 @@ class ThreadDraftWiringTest {
         assertTrue(admission.indexOf("prefs.pinComposeDraft(") in 0 until admission.indexOf("ComposeCarrierAdmission(journal).submit"))
         assertTrue(admission.contains("State.ARMED) return Resolution(false)"))
         assertTrue(admission.contains("prefs.disposeAcceptedThreadDraft"))
+        assertTrue(admission.contains("Repo.ThreadSendRoute(state.recipients.toList(), state.mode)"))
+        val repo = main("kotlin/com/shomer/messages/data/Repo.kt").readText()
+        assertEquals(3, Regex("current\\.matchesThreadRoute\\(threadRoute\\)").findAll(repo).count())
     }
 
     @Test fun theSnapshotOwnsComposerTextCursorAndInstanceRestore() {

@@ -2049,6 +2049,12 @@ class Repo private constructor(private val context: Context) {
             addresses == expected.addresses && groupMode == expected.groupMode &&
             (!NotesChat.isNotes(this) || NotesChat.enabled(context)))
 
+    /** An existing thread's explicit editor freezes its logical recipients and group mode.
+     * Unlike a forward target, a user-authorized hidden-chat editor is still valid. */
+    internal data class ThreadSendRoute(val recipients: List<String>, val mode: Int)
+    private fun ConversationEntity.matchesThreadRoute(route: ThreadSendRoute?): Boolean =
+        route == null || (addressList() == route.recipients && groupMode == route.mode)
+
     /** The forward result describes durable local acceptance, not carrier delivery. */
     internal suspend fun queueForward(
         destination: ConversationEntity, text: String, attachments: List<Triple<String, String, String>>,
@@ -2067,19 +2073,22 @@ class Repo private constructor(private val context: Context) {
     internal suspend fun queueComposeCarrier(
         convoId: Long, text: String, attachments: List<Triple<String, String, String>>,
         groupModeOverride: Int?, evidence: LocalAdmissionEvidence,
+        threadRoute: ThreadSendRoute? = null,
     ): Long? = withContext(Dispatchers.IO) {
         if (attachments.isEmpty()) queueText(convoId, text, groupModeOverride,
-            evidence = evidence, carrierOnly = true)
+            evidence = evidence, carrierOnly = true, threadRoute = threadRoute)
         else queueAttachment(convoId, text, attachments, groupModeOverride,
-            evidence = evidence, carrierOnly = true)
+            evidence = evidence, carrierOnly = true, threadRoute = threadRoute)
     }
 
     /** One Compose write, regardless of carrier, scheduling, or the local Notes destination. */
     internal suspend fun queueComposeAdmission(
         convoId: Long, text: String, attachments: List<Triple<String, String, String>>,
         groupModeOverride: Int?, sendAt: Long?, evidence: LocalAdmissionEvidence,
+        threadRoute: ThreadSendRoute? = null,
     ): Long? = withContext(Dispatchers.IO) {
         val target = db.conversations().byId(convoId) ?: return@withContext null
+        if (!target.matchesThreadRoute(threadRoute)) return@withContext null
         if (sendAt != null && attachments.isNotEmpty()) return@withContext null
         if (NotesChat.isNotes(target)) {
             val id = NotesChat.saveFromCompose(context, db, convoId, text, attachments, evidence)
@@ -2091,8 +2100,8 @@ class Repo private constructor(private val context: Context) {
             }
             return@withContext id
         }
-        if (sendAt != null) scheduleMessageInternal(convoId, text, sendAt, groupModeOverride, evidence)
-        else queueComposeCarrier(convoId, text, attachments, groupModeOverride, evidence)
+        if (sendAt != null) scheduleMessageInternal(convoId, text, sendAt, groupModeOverride, evidence, threadRoute)
+        else queueComposeCarrier(convoId, text, attachments, groupModeOverride, evidence, threadRoute)
     }
 
     /** Accept into the durable queue only with a usable default and a pinned line. */
@@ -2107,10 +2116,11 @@ class Repo private constructor(private val context: Context) {
         forwardTarget: ConversationEntity? = null, evidence: ForwardWriteEvidence? = null,
         autoReplyFresh: (() -> Boolean)? = null, autoReplyAdmission: (suspend () -> Boolean)? = null,
         autoReplyPermit: AutoReplyPermit? = null, carrierOnly: Boolean = false,
+        threadRoute: ThreadSendRoute? = null,
     ): Long? {
         outgoingRecovery.await()
         val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return null
-        if (!convo.matchesForwardTarget(forwardTarget)) return null
+        if (!convo.matchesForwardTarget(forwardTarget) || !convo.matchesThreadRoute(threadRoute)) return null
         // The notes chat never uses a radio or requires an active SIM.
         if (NotesChat.isNotes(convo)) {
             if (carrierOnly || autoReplyAdmission != null) return null
@@ -2151,7 +2161,7 @@ class Repo private constructor(private val context: Context) {
             chatFilterMutex.withLock {
                 val accepted = db.withTransaction {
                     val current = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return@withTransaction null
-                    if (!current.matchesForwardTarget(forwardTarget) ||
+                    if (!current.matchesForwardTarget(forwardTarget) || !current.matchesThreadRoute(threadRoute) ||
                         (autoReplyPermit?.blocked != true && !allowOutgoingOrExplain(current, addresses, line, explainBlocked)) ||
                         (autoReplyAdmission != null && !autoReplyAdmission())) return@withTransaction null
                     val inserted = insertOutbox()
@@ -2205,11 +2215,11 @@ class Repo private constructor(private val context: Context) {
     private suspend fun queueAttachment(
         convoId: Long, text: String, attachments: List<Triple<String, String, String>>, groupModeOverride: Int?,
         forwardTarget: ConversationEntity? = null, evidence: ForwardWriteEvidence? = null,
-        carrierOnly: Boolean = false,
+        carrierOnly: Boolean = false, threadRoute: ThreadSendRoute? = null,
     ): Long? {
         outgoingRecovery.await()
         val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return null
-        if (!convo.matchesForwardTarget(forwardTarget)) return null
+        if (!convo.matchesForwardTarget(forwardTarget) || !convo.matchesThreadRoute(threadRoute)) return null
         if (NotesChat.isNotes(convo)) {
             if (carrierOnly) return null
             return if (evidence == null) saveNote(convoId, text, attachments)
@@ -2285,7 +2295,8 @@ class Repo private constructor(private val context: Context) {
             attachmentStorageMutex.withLock {
                 db.withTransaction {
                     val current = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return@withTransaction null
-                    if (!current.matchesForwardTarget(forwardTarget) || !allowOutgoingOrExplain(current, addresses, line)) return@withTransaction null
+                    if (!current.matchesForwardTarget(forwardTarget) || !current.matchesThreadRoute(threadRoute) ||
+                        !allowOutgoingOrExplain(current, addresses, line)) return@withTransaction null
                     evidence?.started = true
                     val messageId = db.messages().insert(msg)
                     val partIds = preparedParts.map { db.parts().insert(it.copy(messageId = messageId)) }
@@ -3359,8 +3370,10 @@ class Repo private constructor(private val context: Context) {
 
     private suspend fun scheduleMessageInternal(
         convoId: Long, text: String, sendAt: Long, groupModeOverride: Int?, evidence: LocalAdmissionEvidence?,
+        threadRoute: ThreadSendRoute? = null,
     ): Long? = withContext(Dispatchers.IO) {
         val convo = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return@withContext null
+        if (!convo.matchesThreadRoute(threadRoute)) return@withContext null
         if (NotesChat.isNotes(convo)) {
             // A change in destination after Compose's preflight must never enter the old note path.
             return@withContext if (evidence == null) saveNote(convoId, text) else null
@@ -3384,7 +3397,8 @@ class Repo private constructor(private val context: Context) {
                 try {
                     val committed = chatFilterMutex.withLock { db.withTransaction {
                         val current = db.conversations().byId(convoId)?.withSendMode(groupModeOverride) ?: return@withTransaction null
-                        if (sendAt <= System.currentTimeMillis() || !allowOutgoingOrExplain(current, addresses, line))
+                        if (sendAt <= System.currentTimeMillis() || !current.matchesThreadRoute(threadRoute) ||
+                            !allowOutgoingOrExplain(current, addresses, line))
                             return@withTransaction null
                         evidence?.started = true
                         val inserted = db.messages().insert(msg)

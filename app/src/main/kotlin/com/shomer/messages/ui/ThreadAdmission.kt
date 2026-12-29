@@ -12,7 +12,8 @@ internal class ThreadAdmission(
     private val queue: suspend (Long, ForwardHandoff.State, Long?, LocalAdmissionEvidence) -> Long?,
 ) {
     constructor(context: Context, repo: Repo) : this(context, { conversation, state, sendAt, evidence ->
-        repo.queueComposeAdmission(conversation, state.text, state.attachments, null, sendAt, evidence)
+        repo.queueComposeAdmission(conversation, state.text, state.attachments, null, sendAt, evidence,
+            Repo.ThreadSendRoute(state.recipients.toList(), state.mode))
     })
     private val app = context.applicationContext
     private val prefs = Prefs.get(app)
