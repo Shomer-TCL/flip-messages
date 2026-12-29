@@ -50,6 +50,21 @@ jobs:
           key: shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-release-unsigned-release-apk-${{ hashFiles('**/*.gradle.kts', '**/*.gradle', '**/gradle.properties', '**/*.versions.toml', '**/gradle.lockfile', 'gradle/**', '.github/upstream-commit', 'patches/**', '.github/workflows/release-unsigned.yml') }}
           restore-keys: |
             shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-release-unsigned-release-apk-
+      - name: Restore previously successful Android QA dependency cache on release cache miss
+        if: steps.shomer_dependencies.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          # Same exact cache layout as the already verified debug QA build.
+          # Restore dependencies only; Gradle still builds release from checked-out sources.
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-android-e2e-android-11-af18ddd8974805ac234f31e2f5f6ddd6ceb7c62bf9464fe59ded8f8165730845
+          restore-keys: |
+            shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-android-e2e-android-11-
       - name: Build the release APK
         run: |
           sdkmanager 'platforms;android-34' 'platform-tools'
