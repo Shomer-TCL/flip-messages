@@ -47,7 +47,7 @@ class ChatRouteMediaDeviceTest {
             ui(block)?.let { return it }
             SystemClock.sleep(100)
         }
-        error("Timed out: $label")
+        error("Timed out: $label; ${diagnosticState()}")
     }
 
     private fun resumed(): Activity? =
@@ -74,7 +74,75 @@ class ChatRouteMediaDeviceTest {
         context.startActivity(Intent(context, component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).apply(extras))
     }
 
-    private fun key(code: Int) = instrumentation.sendKeyDownUpSync(code)
+    private fun key(code: Int) {
+        // API 30 Instrumentation.sendKeyDownUpSync creates two independent
+        // zero-timestamp KeyEvents. sendKeySync fills their downTime separately;
+        // that is not a physical press and exact release ownership rejects it.
+        val down = SystemClock.uptimeMillis()
+        instrumentation.sendKeySync(KeyEvent(down, down, KeyEvent.ACTION_DOWN, code, 0))
+        SystemClock.sleep(20)
+        val up = SystemClock.uptimeMillis()
+        instrumentation.sendKeySync(KeyEvent(down, up, KeyEvent.ACTION_UP, code, 0))
+        println("Physical ${KeyEvent.keyCodeToString(code)} downTime=$down upTime=$up (paired)")
+    }
+
+    /** Disposable synthetic AOSP fixture only. Capture the actual activity,
+     * active/modal accessibility window, selected page and decoder readiness. */
+    private fun diagnosticState(): String {
+        val activities = runCatching {
+            ui {
+                listOf(Stage.RESUMED, Stage.STARTED, Stage.PAUSED).flatMap { stage ->
+                    ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(stage).map { activity ->
+                        val details = StringBuilder("$stage:${activity.javaClass.simpleName},windowFocus=${activity.hasWindowFocus()}," +
+                            "touch=${activity.window.decorView.isInTouchMode},focusId=${activity.currentFocus?.id}")
+                        if (activity is ThreadActivity) {
+                            val list = activity.findViewById<RecyclerView>(R.id.msgList)
+                            val adapter = list?.adapter
+                            val selected = list?.let { rv -> rv.focusedChild?.let { rv.getChildViewHolder(it).itemId } }
+                            details.append(",thread=${activity.navigationConversation()},selected=$selected,rows=" +
+                                (if (adapter == null) emptyList() else (0 until adapter.itemCount).map(adapter::getItemId)))
+                        } else if (activity is MediaViewerActivity) {
+                            val pager = activity.findViewById<ViewPager2>(R.id.pager)
+                            val recycler = pager?.getChildAt(0) as? RecyclerView
+                            val holder = pager?.let { recycler?.findViewHolderForAdapterPosition(it.currentItem) }
+                            val image = holder?.itemView?.findViewById<ZoomImageView>(R.id.pageImage)
+                            val label = holder?.itemView?.findViewById<TextView>(R.id.pageLabel)
+                            val status = activity.findViewById<TextView>(R.id.mediaStatus)
+                            details.append(",name=${activity.findViewById<TextView>(R.id.mediaName)?.text}," +
+                                "counter=${activity.findViewById<TextView>(R.id.mediaCounter)?.text}," +
+                                "page=${pager?.currentItem},selectedPart=${holder?.itemId}," +
+                                "status=${status?.text}/${status?.visibility},label=${label?.text}/${label?.visibility}," +
+                                "imageShown=${image?.isShown},drawable=${image?.drawable?.javaClass?.simpleName}," +
+                                "zoomed=${image?.isZoomedIn}")
+                        }
+                        details.toString()
+                    }
+                }
+            }
+        }.getOrElse { listOf("activity diagnostics failed: ${it.javaClass.simpleName}") }
+        val activeWindow = runCatching {
+            val root = instrumentation.uiAutomation.rootInActiveWindow
+            if (root == null) "none" else {
+                val lines = ArrayList<String>()
+                fun walk(node: android.view.accessibility.AccessibilityNodeInfo) {
+                    if (lines.size >= 80) return
+                    if (node.packageName?.toString() != context.packageName) {
+                        lines.add("outside-app: ${node.packageName}")
+                        return
+                    }
+                    lines.add("${node.className}:${node.viewIdResourceName}:" +
+                        "text=${node.text?.take(80)},focused=${node.isFocused}")
+                    for (index in 0 until node.childCount) {
+                        if (lines.size >= 80) break
+                        node.getChild(index)?.let(::walk)
+                    }
+                }
+                walk(root)
+                lines.joinToString(separator = " | ")
+            }
+        }.getOrElse { "active-window diagnostics failed: ${it.javaClass.simpleName}" }
+        return "activities=$activities; activeWindow=$activeWindow"
+    }
 
     private fun imageFile(label: String): File {
         val file = File.createTempFile("synthetic-route-", ".png", File(context.filesDir, "parts").apply { mkdirs() })
@@ -303,6 +371,9 @@ class ChatRouteMediaDeviceTest {
                         ?.startsWith(it.getString(R.string.media_counter, 2, 2)) == true }
             }
             key(KeyEvent.KEYCODE_BACK) // reset zoom
+            await("first physical Back resets zoom without leaving exact viewer") {
+                activeImage(viewer)?.takeIf { resumed() === viewer && !it.isZoomedIn }
+            }
             key(KeyEvent.KEYCODE_BACK) // leave media
             assertSame(original, thread(a))
 
