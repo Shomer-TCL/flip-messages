@@ -410,7 +410,7 @@ def incoming_sms_stress():
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         work = pool.submit(inject)
         assert started.wait(30), "synthetic modem injection did not start"
-        wait_for("first list row during ingress", lambda: any(prefix in t for t in list_texts()), seconds=40)
+        wait_for("first list row during ingress", lambda: prefix in list_texts(), seconds=40)
         for _ in range(3):
             key("DPAD_DOWN")
             key("DPAD_UP")

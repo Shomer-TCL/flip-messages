@@ -93,7 +93,9 @@ class ComposeScheduleAndNotesAdmissionTest {
         val receipt = schedule.indexOf("evidence?.acceptedId = committed")
         assertTrue(room >= 0 && room < arm && arm < insert && insert < alarm && alarm < receipt)
         assertTrue(schedule.contains("armedId?.let { runCatching { cancelAlarm(it) } }"))
-        assertTrue(schedule.indexOf("if (sendAt <= System.currentTimeMillis() || !allowOutgoingOrExplain(current, addresses, line))") in 0 until arm)
+        assertTrue(schedule.indexOf("sendAt <= System.currentTimeMillis()", room) in room until arm)
+        assertTrue(schedule.indexOf("!current.matchesThreadRoute(threadRoute)", room) in room until arm)
+        assertTrue(schedule.indexOf("!allowOutgoingOrExplain(current, addresses, line)", room) in room until arm)
     }
 
     @Test fun actualComposeNotesUsesAllOrNothingRowAndNeverConsumesJournalOriginals() {
