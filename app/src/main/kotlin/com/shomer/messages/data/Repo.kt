@@ -4266,8 +4266,8 @@ class Repo private constructor(private val context: Context) {
                         messageCommitted(convo)
                     }
                 }
-                // Keep legacy trim/summary behavior, but outside the provider cursor.
-                for (id in changed) refreshConversation(id)
+                // Publish exact summaries; messageCommitted already queues independent retention.
+                for (id in changed) refreshConversationSummary(id)
                 changed.clear()
                 kotlinx.coroutines.yield()
                 if (ids.size < 128) break

@@ -15,7 +15,12 @@ internal fun messageRowMetaOnly(old: MessageRow, next: MessageRow): Boolean {
         status = updated.status,
         date = updated.date,
         scheduledAt = updated.scheduledAt,
-        recipientStatuses = updated.recipientStatuses
+        recipientStatuses = updated.recipientStatuses,
+        read = updated.read,
+        dispatchToken = updated.dispatchToken,
+        deliveryDebug = updated.deliveryDebug,
+        elementsExtracted = updated.elementsExtracted,
+        incomingNoticeClaimed = updated.incomingNoticeClaimed
     )) == next
 }
 

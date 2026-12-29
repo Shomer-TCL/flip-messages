@@ -32,6 +32,16 @@ class MessageRowRenderPolicyTest {
         assertFalse(messageRowMetaOnly(row, row))
     }
 
+    @Test fun nonrenderedReceiptAndReadTokensDoNotRebindWhilePrivacyAndTransferStillDo() {
+        val receipt = row.copy(msg = message.copy(read = !message.read, dispatchToken = "fixture-token",
+            deliveryDebug = "fixture-receipt", elementsExtracted = !message.elementsExtracted,
+            incomingNoticeClaimed = !message.incomingNoticeClaimed))
+        assertTrue(messageRowMetaOnly(row, receipt))
+        assertFalse(messageRowMetaOnly(row, row.copy(msg = message.copy(mmsTransferState = 1))))
+        assertFalse(messageRowMetaOnly(row, row.copy(msg = message.copy(filterCode = "fixture-code"))))
+        assertFalse(messageRowMetaOnly(row, row.copy(msg = message.copy(policyRevoked = !message.policyRevoked))))
+    }
+
     @Test fun emptyMmsStatusAndIncompleteNoticeRequireFullBind() {
         val empty = row.copy(msg = message.copy(body = "", isMms = true), parts = emptyList())
         assertFalse(messageRowMetaOnly(empty, empty.copy(msg = empty.msg.copy(status = MsgStatus.FAILED))))

@@ -95,6 +95,9 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private var observingChanges = false
     private var initialViewportQueued = false
     private var windowRevision = 0L
+    private var publishedWindowPolicy: Pair<Boolean, Boolean>? = null
+    private var lastBoundRowStyle: List<Any>? = null
+    private var styleRefreshRequested = true
     private var viewportNavigation = 0L
     private val boundaryJumpPress = ThreadBoundaryJumpPress()
     private var pendingRestoredViewport: SavedThreadViewport? = null
@@ -479,9 +482,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         // was on top; rebind so they take effect on return without reopening
         if (::adapter.isInitialized) {
             applyChatBackground()
-            // Never republish cached body rows after a settings screen.
-            // The invalidation/reload path reapplies reaction settings on the live projection.
-            onDataChanged()
+            // Style changes request one fresh authorized rebind, not a cached
+            // raw-body rebind or an all-row bind on each Room invalidation.
         }
     }
 
@@ -966,6 +968,37 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     private fun canViewFilteredThread(c: ConversationEntity): Boolean {
+        // Revoke an already published projection synchronously as soon as a
+        // different visibility policy is observed. Composer/diff/DB work below
+        // may suspend; old body/attachment buttons must not remain actionable.
+        val livePolicy = c.filtered to c.walled
+        if (publishedWindowPolicy?.let { it != livePolicy } == true) {
+            publishedWindowPolicy = null
+            binding.msgList.visibility = View.INVISIBLE
+            binding.emptyLabel.visibility = View.GONE
+            viewportNavigation++
+            windowRevision++
+            pendingRoute = null
+            boundaryJumpPress.cancel()
+            scroller?.cancelPendingFocus()
+            binding.msgList.removeCallbacks(markReadSoon)
+            selectionAction?.cancel()
+            if (selecting) exitSelection()
+            pendingRecovery = emptyList()
+            // The one already running recovery observes empty rows and will
+            // no longer bind; keep its ownership until it finishes.
+            windowMessages = emptyList()
+            rows = ArrayList()
+            loadedRows = ArrayList()
+            hiddenTargets = emptyMap()
+            hiddenIds = emptySet()
+            if (::adapter.isInitialized) {
+                adapter.rows = rows
+                adapter.notifyDataSetChanged()
+            }
+            binding.composeBar.visibility = View.GONE
+            tailDirty = true
+        }
         if (c.filtered && !c.walled && filteredAccess) privacy.update(true)
         if (!c.filtered || c.walled || filteredAccess) return true
         binding.msgList.visibility = View.INVISIBLE
@@ -1204,8 +1237,12 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             fresh to (unchangedBodies && currentParts.toSet() == window.rows.flatMap { it.parts }.toSet())
         }
         if (live == null) { finish(); return false }
-        if (!observingChanges || isFinishing || isDestroyed || pendingRoute != null || revision != windowRevision || rows !== old ||
-            !canViewFilteredThread(live)) return false
+        if (!observingChanges || isFinishing || isDestroyed) return false
+        if (!canViewFilteredThread(live)) return false
+        if (pendingRoute != null || revision != windowRevision || rows !== old) {
+            tailDirty = true
+            return false
+        }
         // A filter transition changes the membership projection, not just the title.
         if (!stillVisible || window.policy != (live.filtered to live.walled)) {
             convo = live
@@ -1213,6 +1250,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             return false
         }
         convo = live
+        publishedWindowPolicy = window.policy
         windowMessages = window.messages
         hasMoreOlder = window.before > 0
         hasMoreNewer = window.after > 0
@@ -1221,11 +1259,17 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         rows = display.rows
         hiddenTargets = display.targets
         hiddenIds = display.hidden
-        if (useSubmit && diff != null) adapter.applyDiff(rows, diff)
+        // Compare only when a real style/background/resume event requested it.
+        // The first bind captures the signature; normal Room refreshes use diff.
+        val checkedStyle = if (styleRefreshRequested || lastBoundRowStyle == null) rowStyleSignature() else null
+        val styleChanged = checkedStyle != null && checkedStyle != lastBoundRowStyle
+        if (useSubmit && diff != null && !styleChanged) adapter.applyDiff(rows, diff)
         else {
             adapter.rows = rows
             adapter.notifyDataSetChanged()
         }
+        if (checkedStyle != null) lastBoundRowStyle = checkedStyle
+        styleRefreshRequested = false
         (binding.msgList.layoutManager as? BoundedLinearLayoutManager)?.let {
             it.totalBefore = window.before
             it.totalAfter = window.after
@@ -2653,7 +2697,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     private fun pressMessage(row: MessageRow) {
-        if (row.isSystemLine) return
+        if (row.isSystemLine || publishedWindowPolicy == null || !binding.msgList.isShown ||
+            rows.none { it.msg.id == row.msg.id }) return
         if (selecting) { toggleSelected(row); return }
         val navigation = viewportNavigation
         lifecycleScope.launch {
@@ -3085,7 +3130,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     private fun holdMessage(row: MessageRow) {
-        if (row.isSystemLine) return
+        if (row.isSystemLine || publishedWindowPolicy == null || !binding.msgList.isShown ||
+            rows.none { it.msg.id == row.msg.id }) return
         if (selecting) { selectionActionsDialog(); return }
         val navigation = viewportNavigation
         lifecycleScope.launch {
@@ -3358,6 +3404,24 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
     }
 
+    /** All presentation settings used by MessageAdapter; evaluate on a style
+     * event at authorized publication, not for every inbound message. */
+    private fun rowStyleSignature(): List<Any> = listOf(
+        prefs.theme, ThemeUtils.themeGeneration, ThemeUtils.isNight(this),
+        ThemeUtils.accentColor(this), ThemeUtils.tintColor(this),
+        prefs.messageStyle, prefs.msgTextSp, prefs.timeTextSp, prefs.thumbMaxDp,
+        prefs.sentColored, prefs.sentColor, prefs.colorIncoming, prefs.incomingColor,
+        prefs.groupMemberColors, ThemeUtils.densityPad(this), prefs.focusStrokeDp,
+        currentBackdropColor(), resources.displayMetrics.densityDpi,
+        resources.configuration.fontScale, java.util.Locale.getDefault(),
+        java.util.TimeZone.getDefault().id, android.text.format.DateFormat.is24HourFormat(this)
+    )
+
+    private fun requestAuthorizedStyleRefresh() {
+        styleRefreshRequested = true
+        if (::adapter.isInitialized) onDataChanged()
+    }
+
     private fun applyChatBackground() {
         val v = resolvedChatBg()
         when {
@@ -3378,6 +3442,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 binding.chatBackdrop.visibility = View.VISIBLE
             }
         }
+        requestAuthorizedStyleRefresh()
     }
 
     override fun applyBackgroundForCurrent() { applyChatBackground() }
@@ -3598,7 +3663,6 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 androidx.preference.PreferenceManager.getDefaultSharedPreferences(this)
                     .edit().putString("message_style", values[w]).apply()
                 applyChatBackground()
-                adapter.notifyDataSetChanged()
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
@@ -3621,7 +3685,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 isFocusable = true
                 setOnCheckedChangeListener { _, on ->
                     sp.edit().putBoolean(key, on).apply()
-                    adapter.notifyDataSetChanged()
+                    requestAuthorizedStyleRefresh()
                     if (on) chooser()
                 }
             }
@@ -3632,18 +3696,18 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 this, topOptionRes = R.string.sent_color_accent,
                 onTop = {
                     prefs.sentColor = ""
-                    adapter.notifyDataSetChanged()
+                    requestAuthorizedStyleRefresh()
                 }
-            ) { hex -> prefs.sentColor = hex; adapter.notifyDataSetChanged() }
+            ) { hex -> prefs.sentColor = hex; requestAuthorizedStyleRefresh() }
         }
         addSwitch(R.string.pref_color_incoming, "color_incoming", false) {
             com.shomer.messages.ui.ChatBackground.chooseColor(
                 this, topOptionRes = R.string.incoming_color_accent,
                 onTop = {
                     prefs.incomingColor = "accent"
-                    adapter.notifyDataSetChanged()
+                    requestAuthorizedStyleRefresh()
                 }
-            ) { hex -> prefs.incomingColor = hex; adapter.notifyDataSetChanged() }
+            ) { hex -> prefs.incomingColor = hex; requestAuthorizedStyleRefresh() }
         }
         if (convo?.isGroup == true) {
             addSwitch(R.string.pref_group_colors, "group_member_colors", false) {}
