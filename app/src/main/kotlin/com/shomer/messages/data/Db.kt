@@ -94,6 +94,7 @@ private const val RETENTION_HISTORY = "deletedAt IS NULL AND locked = 0 AND mmsI
     MsgStatus.SENT + ", " + MsgStatus.DELIVERED + ", " + MsgStatus.READ_BY_RECIPIENT + ")))"
 
 data class RetentionKey(val id: Long, val date: Long)
+data class InboxVisibility(val id: Long, val filtered: Boolean, val walled: Boolean)
 
 object GroupMode {
     const val BROADCAST = 0
@@ -352,6 +353,13 @@ interface ConversationDao {
            (c.draft != '' OR EXISTS(SELECT 1 FROM messages m WHERE m.convoId = c.id AND m.deletedAt IS NULL AND m.blockedByKeyword = 0))"""
     )
     suspend fun visible(): List<ConversationEntity>
+
+    /** Compact final visibility fence for a prepared inbox diff. */
+    @Query(
+        """SELECT c.id,c.filtered,c.walled FROM conversations c WHERE c.hidden = 0 AND c.archived = 0 AND $UNFILTERED_CHAT AND
+           (c.draft != '' OR EXISTS(SELECT 1 FROM messages m WHERE m.convoId = c.id AND m.deletedAt IS NULL AND m.blockedByKeyword = 0))"""
+    )
+    suspend fun visibleIds(): List<InboxVisibility>
 
     @Query(
         """SELECT $VISIBLE_CONVERSATION_COLUMNS FROM conversations c WHERE c.hidden = 0 AND c.archived = 1 AND $UNFILTERED_CHAT AND

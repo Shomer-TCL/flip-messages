@@ -26,6 +26,7 @@ class App : Application(), ImageLoaderFactory {
 
     private val handler = Handler(Looper.getMainLooper())
     private var pendingSync: Runnable? = null
+    private var pendingSyncSince = 0L
     // Kept as a field: SharedPreferences listeners are weakly held.
     private val reactionPrefListener =
         android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -166,14 +167,22 @@ class App : Application(), ImageLoaderFactory {
         repo.rescheduleAllAlarms()
         com.shomer.messages.util.Reminders.rescheduleAll(this)
         repo.runElementBacklog()
+        repo.reconcileSummariesAfterOpen()
 
         // reconciliation safety net: another app wrote to the telephony store
         val telephonyObserver = object : ContentObserver(handler) {
             override fun onChange(selfChange: Boolean) {
                 pendingSync?.let { handler.removeCallbacks(it) }
-                val r = Runnable { Repo.get(this@App).syncRecentFromTelephony() }
+                val now = android.os.SystemClock.uptimeMillis()
+                if (pendingSyncSince == 0L) pendingSyncSince = now
+                val r = Runnable {
+                    pendingSync = null
+                    pendingSyncSince = 0L
+                    Repo.get(this@App).syncRecentFromTelephony()
+                }
                 pendingSync = r
-                handler.postDelayed(r, 2500)
+                // A continuous provider stream cannot postpone reconciliation forever.
+                handler.postDelayed(r, minOf(2500L, (pendingSyncSince + 5000L - now).coerceAtLeast(0L)))
             }
         }
         try {

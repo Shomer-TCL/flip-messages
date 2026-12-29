@@ -37,6 +37,8 @@ import com.shomer.messages.util.Perf
 import com.shomer.messages.util.PhoneUtils
 import com.shomer.messages.util.ReactionSettings
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
@@ -981,62 +983,67 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     private suspend fun buildRows(messages0: List<MessageEntity>, deduplicate: Boolean = true): List<MessageRow> {
         val c = convo ?: return emptyList()
-        // a copy already stored twice for the same provider
-        // row (made by the old ingest race) shows once
-        val seenT = HashSet<String>()
-        val messages = if (!deduplicate) messages0 else messages0.filter { m ->
-            val t = m.telephonyId ?: return@filter true
-            val fingerprint = m.providerFingerprint ?: return@filter true
-            seenT.add((if (m.telephonyIsMms) "m" else "s") + "$t:$fingerprint")
-        }
-        val ids = messages.map { it.id }
-        val parts = if (ids.isEmpty()) emptyList() else repo.db.parts().visibleByMessages(ids)
-        if (parts.isNotEmpty()) repo.restoreIncomingMmsCopies(parts)
-        val elements = if (ids.isEmpty()) emptyList() else repo.db.elements().visibleByMessages(ids)
-        val partsBy = parts.groupBy { it.messageId }
-        val elsBy = elements.groupBy { it.messageId }
-        val names = HashMap<String, String>()
-        c.addressList().forEachIndexed { i, a ->
-            names[PhoneUtils.normalize(a)] = c.nameList().getOrNull(i)?.takeIf { it.isNotBlank() } ?: a
-        }
-        return messages.map { m ->
-            MessageRow(
-                msg = m,
-                parts = partsBy[m.id] ?: emptyList(),
-                elements = elsBy[m.id] ?: emptyList(),
-                senderName = names[PhoneUtils.normalize(m.address)] ?: m.address
-            )
-        }
+        return ThreadSnapshotReader.read(repo.db, c, messages0, deduplicate)
     }
 
-    /** Hide matched reaction texts and attach pills. Nothing is deleted from the store. */
-    private fun displayFrom(raw: List<MessageRow>): ArrayList<MessageRow> {
-        if (raw.isEmpty() || !ReactionSettings.enabled(this)) {
-            hiddenTargets = emptyMap()
-            hiddenIds = emptySet()
-            return ArrayList(raw.map { if (it.reactions.isEmpty()) it else it.copy(reactions = emptyList()) })
+    /** Pure display projection. Never changes the screen from a worker. */
+    private data class DisplayWindow(
+        val rows: ArrayList<MessageRow>, val targets: Map<Long, Long>, val hidden: Set<Long>
+    )
+
+    private fun displayFrom(raw: List<MessageRow>, reactions: Boolean): DisplayWindow {
+        if (raw.isEmpty() || !reactions) {
+            return DisplayWindow(ArrayList(raw.map { if (it.reactions.isEmpty()) it else it.copy(reactions = emptyList()) }),
+                emptyMap(), emptySet())
         }
         val result = MessageReactions.resolve(raw.map { it.toReactionItem() })
-        hiddenIds = result.hidden.map { it.id }.toSet()
-        hiddenTargets = result.targets.entries.associate { it.key.id to it.value.id }
-        return ArrayList(raw.mapNotNull { row ->
-            if (row.msg.id in hiddenIds) null
+        val hidden = result.hidden.map { it.id }.toSet()
+        val targets = result.targets.entries.associate { it.key.id to it.value.id }
+        val displayed = ArrayList(raw.mapNotNull { row ->
+            if (row.msg.id in hidden) null
             else {
                 val rx = result.reactions[MessageReactions.Key(row.msg.id)].orEmpty()
                 if (rx == row.reactions) row else row.copy(reactions = rx)
             }
         })
+        return DisplayWindow(displayed, targets, hidden)
     }
 
-    private fun publishWindow(raw: List<MessageRow>, useSubmit: Boolean) {
-        windowRevision++
-        loadedRows = ArrayList(raw)
-        rows = displayFrom(raw)
-        if (!::adapter.isInitialized) return
-        if (useSubmit) adapter.submit(rows)
-        else {
-            adapter.rows = rows
-            adapter.notifyDataSetChanged()
+    // One active lazy cache recovery, one latest waiting window. Never use the
+    // attachment mutex from a Room transaction or block publishing text on it.
+    private var recoveryJob: Job? = null
+    private var pendingRecovery = emptyList<com.shomer.messages.data.PartEntity>()
+    private val recoveryAttempt = LinkedHashMap<com.shomer.messages.data.PartEntity, Long>()
+
+    private fun recoverVisibleParts(raw: List<MessageRow>) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val wanted = raw.asReversed().asSequence()
+            .filter { it.msg.isMms && !it.msg.isMine && !it.msg.mmsIncomplete }
+            .flatMap { it.parts.asSequence() }.distinct()
+            .filter { part -> recoveryAttempt[part]?.let { now - it in 0 until 10_000L } != true }
+            .take(256).toList()
+        pendingRecovery = wanted
+        if (wanted.isEmpty() || recoveryJob?.isActive == true) return
+        recoveryJob = lifecycleScope.launch {
+            try {
+                while (observingChanges && pendingRecovery.isNotEmpty()) {
+                    val next = pendingRecovery
+                    pendingRecovery = emptyList()
+                    for (part in next) {
+                        if (!observingChanges || isFinishing || isDestroyed) break
+                        if (loadedRows.none { it.msg.id == part.messageId && part in it.parts }) continue
+                        recoveryAttempt[part] = android.os.SystemClock.elapsedRealtime()
+                        while (recoveryAttempt.size > 512) recoveryAttempt.remove(recoveryAttempt.keys.first())
+                        val restored = try { repo.restoreIncomingMmsCopies(listOf(part)) }
+                            catch (e: CancellationException) { throw e }
+                            catch (_: Exception) { false }
+                        if (restored && observingChanges && ::adapter.isInitialized) {
+                            val pos = rows.indexOfFirst { it.msg.id == part.messageId && part in it.parts }
+                            if (pos >= 0) adapter.notifyItemChanged(pos)
+                        }
+                    }
+                }
+            } finally { recoveryJob = null }
         }
     }
 
@@ -1059,7 +1066,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         val messages: List<MessageEntity>,
         val rows: List<MessageRow>,
         val before: Int,
-        val after: Int
+        val after: Int,
+        val policy: Pair<Boolean,Boolean>
     )
 
     /** Called in a Room transaction: membership, content and extent reflect one snapshot. */
@@ -1068,25 +1076,75 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         val first = messages.firstOrNull()
         val last = messages.lastOrNull()
         val dao = repo.db.messages()
+        val projectedConvo = repo.db.conversations().byId(convoId) ?: error("Conversation unavailable")
         return PreparedWindow(
-            messages, buildRows(messages),
+            messages, ThreadSnapshotReader.read(repo.db, projectedConvo, messages),
             if (first == null) 0 else dao.countOlderThan(convoId, first.date, first.id),
-            if (last == null) 0 else dao.countNewerThan(convoId, last.date, last.id)
+            if (last == null) 0 else dao.countNewerThan(convoId, last.date, last.id),
+            projectedConvo.filtered to projectedConvo.walled
         )
     }
 
-    private fun applyWindow(window: PreparedWindow, useSubmit: Boolean) {
+    private suspend fun applyWindow(window: PreparedWindow, useSubmit: Boolean): Boolean {
+        val old = rows
+        val revision = windowRevision
+        val reactions = ReactionSettings.enabled(this)
+        val (display, diff) = withContext(Dispatchers.Default) {
+            val next = displayFrom(window.rows, reactions)
+            next to if (useSubmit) MessageAdapter.prepareDiff(old, next.rows) else null
+        }
+        if (isFinishing || isDestroyed || !observingChanges || pendingRoute != null || revision != windowRevision || rows !== old) {
+            tailDirty = true
+            return false
+        }
+        // Re-check policy after the worker, before materializing any message body.
+        val (live, stillVisible) = repo.db.withTransaction {
+            val fresh = repo.db.conversations().byId(convoId)
+            val ids = window.messages.map { it.id }
+            val current = if (ids.isEmpty()) emptyList() else repo.db.messages().visibleByIds(convoId, ids)
+            val byId = current.associateBy { it.id }
+            val unchangedBodies = current.size == ids.size && window.messages.all { oldMessage ->
+                byId[oldMessage.id]?.let { now ->
+                    now.body == oldMessage.body && now.filterCode == oldMessage.filterCode &&
+                        now.isMms == oldMessage.isMms && now.mmsIncomplete == oldMessage.mmsIncomplete
+                } == true
+            }
+            val rowIds = window.rows.map { it.msg.id }
+            val currentParts = if (rowIds.isEmpty()) emptyList() else repo.db.parts().visibleByMessages(rowIds)
+            fresh to (unchangedBodies && currentParts.toSet() == window.rows.flatMap { it.parts }.toSet())
+        }
+        if (live == null) { finish(); return false }
+        if (!observingChanges || isFinishing || isDestroyed || pendingRoute != null || revision != windowRevision || rows !== old ||
+            !canViewFilteredThread(live)) return false
+        // A filter transition changes the membership projection, not just the title.
+        if (!stillVisible || window.policy != (live.filtered to live.walled)) {
+            convo = live
+            tailDirty = true
+            return false
+        }
+        convo = live
         windowMessages = window.messages
         hasMoreOlder = window.before > 0
         hasMoreNewer = window.after > 0
-        publishWindow(window.rows, useSubmit)
+        windowRevision++
+        loadedRows = ArrayList(window.rows)
+        rows = display.rows
+        hiddenTargets = display.targets
+        hiddenIds = display.hidden
+        if (useSubmit && diff != null) adapter.applyDiff(rows, diff)
+        else {
+            adapter.rows = rows
+            adapter.notifyDataSetChanged()
+        }
         (binding.msgList.layoutManager as? BoundedLinearLayoutManager)?.let {
             it.totalBefore = window.before
             it.totalAfter = window.after
         }
         binding.msgList.invalidate()
         binding.emptyLabel.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
-        if (observingChanges) binding.msgList.visibility = View.VISIBLE
+        binding.msgList.visibility = View.VISIBLE
+        recoverVisibleParts(window.rows)
+        return true
     }
 
     private fun loadLatest(
@@ -1104,7 +1162,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 }
                 if (navigationRequest != null &&
                     (!hasWindowFocus() || !navigationRequest.mayMoveViewport(currentViewport()))) return@launch
-                applyWindow(prepared, useSubmit = false)
+                if (!applyWindow(prepared, useSubmit = false)) return@launch
                 Perf.logLoad(this@ThreadActivity, rows, System.currentTimeMillis() - t0, 0, 0, t0)
                 if (focusBottom) {
                     binding.msgList.scrollToPosition(rows.lastIndex.coerceAtLeast(0))
@@ -1112,6 +1170,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 }
                 scheduleMarkRead()
                 then?.invoke()
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (observingChanges && !isFinishing) DsmsToast.makeText(this@ThreadActivity,
+                    R.string.thread_page_load_failed, Toast.LENGTH_SHORT).show()
             } finally {
                 finishWindowLoad()
             }
@@ -1157,9 +1219,39 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
     }
 
+    private data class PendingRoute(val target: Long, val atBox: Boolean, val navigation: Long)
+    private var pendingRoute: PendingRoute? = null
+
+    private fun requestRoute(targetMessageId: Long, atBox: Boolean) {
+        viewportNavigation++
+        scroller?.cancelPendingFocus()
+        pendingRoute = PendingRoute(targetMessageId, atBox, viewportNavigation)
+        drainRoute()
+    }
+
+    private fun acceptedLocalSend(conversationId: Long, messageId: Long, viewportNavigationAtSubmit: Long) {
+        if (conversationId != convoId || messageId <= 0) return
+        tailDirty = true
+        if (viewportNavigationAtSubmit == viewportNavigation && observingChanges) {
+            pendingRoute = PendingRoute(messageId, true, viewportNavigation)
+            drainRoute()
+        } else if (!loading && !refreshingTail) onDataChanged()
+    }
+
+    private fun drainRoute(): Boolean {
+        if (loading || refreshingTail || !observingChanges || !initialViewportQueued) return false
+        val route = pendingRoute ?: return false
+        pendingRoute = null
+        if (route.navigation != viewportNavigation || isFinishing || isDestroyed) return false
+        if (route.target > 0 && !route.atBox) loadAround(route.target, explicit = true)
+        else if (route.target > 0) loadAround(route.target, explicit = true, atBox = true)
+        else loadLatest(focusBottom = true)
+        return true
+    }
+
     private fun finishWindowLoad() {
         loading = false
-        if (tailDirty && !refreshingTail) onDataChanged()
+        if (observingChanges && !drainRoute() && tailDirty && !refreshingTail) onDataChanged()
     }
 
     private fun loadOlder() = loadAdjacent(older = true)
@@ -1219,10 +1311,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
     }
 
-    private fun updateKeepingViewport(window: PreparedWindow, followTail: Boolean = false) {
+    private suspend fun updateKeepingViewport(window: PreparedWindow, followTail: Boolean = false) {
         val now = currentViewport()
-        applyWindow(window, useSubmit = true)
-        if (hasWindowFocus()) {
+        if (!applyWindow(window, useSubmit = true)) return
+        if (hasWindowFocus() && now.navigation == viewportNavigation) {
             if (followTail && now.focus == ThreadViewport.Focus.Reply && now.atTail && rows.isNotEmpty()) {
                 binding.msgList.scrollToPosition(rows.lastIndex)
             } else {
@@ -1257,7 +1349,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     window to focusId
                 }
                 if (viewportNavigation != startNavigation) return@launch
-                applyWindow(prepared, useSubmit = false)
+                if (!applyWindow(prepared, useSubmit = false)) return@launch
                 val position = rows.indexOfFirst { it.msg.id == restoredId }
                 if (position >= 0 && saved.scrollMode) {
                     scroller?.cancelPendingFocus()
@@ -1286,6 +1378,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                         ?.scrollToPositionWithOffset(position, if (restoredId == saved.id) saved.offset else 0)
                 }
                 scheduleMarkRead()
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (observingChanges && !isFinishing) DsmsToast.makeText(this@ThreadActivity,
+                    R.string.thread_page_load_failed, Toast.LENGTH_SHORT).show()
             } finally {
                 pendingRestoredViewport = null
                 finishWindowLoad()
@@ -1297,9 +1393,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         return id.takeIf { any { row -> row.msg.id == id } }
     }
 
-    private fun loadAround(targetId: Long, explicit: Boolean = false) {
+    private fun loadAround(targetId: Long, explicit: Boolean = false, atBox: Boolean = false) {
         if (loading) return
         loading = true
+        val requestedNavigation = viewportNavigation
         lifecycleScope.launch {
             var useLatest = false
             try {
@@ -1310,18 +1407,26 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     val newer = dao.newerThan(convoId, target.date, target.id, PAGE / 2)
                     prepareWindow(older + target + newer)
                 }
+                if (requestedNavigation != viewportNavigation) return@launch
                 if (prepared == null) {
                     if (explicit) DsmsToast.makeText(this@ThreadActivity,
                         R.string.thread_message_unavailable, Toast.LENGTH_SHORT).show()
                     useLatest = true
                 } else {
-                    applyWindow(prepared, useSubmit = false)
+                    if (!applyWindow(prepared, useSubmit = false)) return@launch
                     val focusId = hiddenTargets[targetId] ?: targetId
                     val pos = rows.indexOfFirst { it.msg.id == focusId }
-                    if (pos >= 0) enterScrollMode(focusPos = pos)
+                    if (atBox) {
+                        if (pos >= 0) binding.msgList.scrollToPosition(pos)
+                        enterComposeMode()
+                    } else if (pos >= 0) enterScrollMode(focusPos = pos)
                     else enterComposeMode()
                     scheduleMarkRead()
                 }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (observingChanges && !isFinishing) DsmsToast.makeText(this@ThreadActivity,
+                    R.string.thread_page_load_failed, Toast.LENGTH_SHORT).show()
             } finally {
                 if (useLatest) {
                     loading = false
@@ -1333,6 +1438,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     private fun onDataChanged() {
         if (!observingChanges || !initialViewportQueued || !::adapter.isInitialized) return
+        if (drainRoute()) return
         if (loading || refreshingTail) {
             tailDirty = true
             return
@@ -1341,7 +1447,8 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         refreshingTail = true
         val request = currentViewport()
         val base = windowMessages
-        val followTail = !hasMoreNewer && request.mayFollowTail(request)
+        val wasTailWindow = !hasMoreNewer
+        val followTail = wasTailWindow && request.mayFollowTail(request)
         lifecycleScope.launch {
             try {
                 repo.db.conversations().byId(convoId)?.let {
@@ -1357,13 +1464,18 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     } else {
                         val first = base.first()
                         val last = base.last()
-                        val slice = dao.visibleBetween(
+                        val original = dao.visibleBetween(
                             convoId, first.date, first.id, last.date, last.id, MAX_WINDOW + 1
                         )
+                        // Membership follows a formerly current tail even if a message
+                        // bubble owns focus. Only viewport movement requires reply focus.
+                        val slice = if (wasTailWindow) original + dao.newerThan(
+                            convoId, last.date, last.id, PAGE_MORE
+                        ) else original
                         if (slice.isNotEmpty()) {
                             val anchorIndex = slice.indexOfFirst { it.id == request.viewportId }
                             slice.slice(ThreadWindowPolicy.boundedRange(
-                                slice.size, MAX_WINDOW, anchorIndex, towardOlder = true
+                                slice.size, MAX_WINDOW, anchorIndex, towardOlder = !wasTailWindow
                             ))
                         } else {
                             // If every row in this historical window disappeared, reload
@@ -1387,9 +1499,11 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 // Refresh even when reading an old page. Stable RecyclerView IDs keep
                 // an existing focused row; any explicit correction targets that same ID.
                 updateKeepingViewport(window, followTail)
-            } finally {
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Keep the last authorized window; next invalidation retries. */ }
+            finally {
                 refreshingTail = false
-                if (tailDirty && !loading) onDataChanged()
+                if (!drainRoute() && tailDirty && !loading) onDataChanged()
             }
         }
     }
@@ -1686,7 +1800,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     prepareWindow(repo.db.messages().newerThan(convoId, Long.MIN_VALUE, Long.MIN_VALUE, PAGE))
                 }
                 if (hasWindowFocus() && request.mayMoveViewport(currentViewport())) {
-                    applyWindow(prepared, useSubmit = false)
+                    if (!applyWindow(prepared, useSubmit = false)) return@launch
                     binding.msgList.scrollToPosition(0)
                     scroller?.postFocusPosition(0, false)
                 }

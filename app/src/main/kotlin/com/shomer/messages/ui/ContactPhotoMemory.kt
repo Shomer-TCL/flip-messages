@@ -8,6 +8,8 @@ import android.util.LruCache
  * store; entries are dropped when a contact photo may have changed. */
 object ContactPhotoMemory {
     private val lock = Any()
+    private val revision = java.util.concurrent.atomic.AtomicLong()
+    fun generation(): Long = revision.get()
     // ~24 finished 42dp badges (~1–2 MB). Low-RAM keypad phones stay bounded.
     // Views can retain a cached bitmap after eviction; only drop the cache reference.
     private val cache = LruCache<String, Bitmap>(24)
@@ -30,9 +32,10 @@ object ContactPhotoMemory {
         val needle = address.trim()
         if (needle.isEmpty()) return
         synchronized(lock) {
+            revision.incrementAndGet()
             cache.snapshot().keys.filter { it.startsWith("round|$needle|") }.forEach { cache.remove(it) }
         }
     }
 
-    fun clear() { synchronized(lock) { cache.evictAll() } }
+    fun clear() { synchronized(lock) { revision.incrementAndGet(); cache.evictAll() } }
 }

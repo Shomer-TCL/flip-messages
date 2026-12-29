@@ -1384,13 +1384,23 @@ object BackupHelper {
             val targetNotes = repo.db.conversations().byKey(NotesChat.KEY)
             targetNotes?.let { repo.refreshConversation(it.id) }
 
-            repo.db.withTransaction {
-            for (m in scheduledLater) {
+            // Resolve conversation ownership before the Room write. Direct inbound
+            // admission takes convoMutex then DB; taking it in a Room transaction
+            // here would invert that order and deadlock concurrent delivery.
+            val scheduledTargets = scheduledLater.mapNotNull { m ->
                 val addrs = m.entity.address.split("|").filter { it.isNotBlank() }
                     .ifEmpty { convoById[m.oldConvoId]?.entity?.addresses?.split("|")
                         ?.filter { a -> a.isNotBlank() }.orEmpty() }
-                if (addrs.isEmpty() || m.entity.body.isBlank()) { notRestored++; continue }
-                val convo = repo.getOrCreateConversation(addrs)
+                if (addrs.isEmpty() || m.entity.body.isBlank()) {
+                    notRestored++
+                    null
+                } else m to repo.getOrCreateConversation(addrs)
+            }
+            repo.db.withTransaction {
+            for ((m, expected) in scheduledTargets) {
+                val convo = repo.db.conversations().byId(expected.id)
+                    ?.takeIf { it.convoKey == expected.convoKey && it.addresses == expected.addresses }
+                if (convo == null) { notRestored++; continue }
                 val existing = repo.db.messages().existsSimilar(
                     convo.id, true, m.entity.body, m.entity.date, m.entity.date)
                 if (existing) continue

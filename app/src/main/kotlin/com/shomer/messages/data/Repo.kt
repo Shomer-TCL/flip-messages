@@ -44,7 +44,14 @@ object ChangeBus {
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
     fun register(l: () -> Unit) { listeners.add(l) }
     fun unregister(l: () -> Unit) { listeners.remove(l) }
-    fun ping() { main.post { listeners.forEach { it() } } }
+    private val scheduled = java.util.concurrent.atomic.AtomicBoolean()
+    fun ping() {
+        if (!scheduled.compareAndSet(false, true)) return
+        main.post {
+            scheduled.set(false)
+            listeners.forEach { it() }
+        }
+    }
 }
 
 class Repo private constructor(private val context: Context) {
@@ -170,10 +177,10 @@ class Repo private constructor(private val context: Context) {
         db.conversations().byKey(wireKey) ?: insertConversation(convo)
     }
 
-    suspend fun getOrCreateConversation(addresses: List<String>): ConversationEntity = convoMutex.withLock {
+    suspend fun getOrCreateConversation(addresses: List<String>): ConversationEntity = withContext(Dispatchers.IO) { convoMutex.withLock {
         val clean = addresses.map { it.trim() }.filter { it.isNotBlank() }.distinctBy { PhoneUtils.normalize(it) }
         val key = PhoneUtils.convoKey(clean)
-        findConversationForAddresses(clean)?.let { return it }
+        findConversationForAddresses(clean)?.let { return@withLock it }
         if (clean.size > 1) {
             // MULTIPLE group chats with the same members are allowed — never
             // merge them. But the transport can only hand us the member set,
@@ -194,7 +201,7 @@ class Repo private constructor(private val context: Context) {
                     "same-member group routed to most recent convo=${match.id} " +
                         "(of key '$key' miss)"
                 )
-                return match
+                return@withLock match
             }
         }
         val isGroup = clean.size > 1
@@ -216,8 +223,8 @@ class Repo private constructor(private val context: Context) {
         )
         val fresh = withFilter(c)
         val id = db.conversations().insert(fresh)
-        return if (id > 0) fresh.copy(id = id) else db.conversations().byKey(key)!!
-    }
+        if (id > 0) fresh.copy(id = id) else db.conversations().byKey(key)!!
+    } }
 
     private suspend fun insertConversation(c: ConversationEntity): ConversationEntity {
         val fresh = withFilter(c)
@@ -398,17 +405,124 @@ class Repo private constructor(private val context: Context) {
         db.conversations().all().forEach { refreshConversation(it.id) }
     }
 
-    suspend fun refreshConversation(convoId: Long, allowTrim: Boolean = true) {
-        val convo = db.conversations().byId(convoId) ?: return
-        // A left-out chat is in the main list only for its code, so that is what its row shows.
+    /** Pure Room snapshot: a later summary can never be overwritten by an
+     * earlier independent read. Safe inside the owning message transaction.
+     * No provider/file work, retention or external mutex under this lock. */
+    internal suspend fun refreshConversationSummary(convoId: Long) = db.withTransaction {
+        val convo = db.conversations().byId(convoId) ?: return@withTransaction
         val passed = if (convo.filtered) db.messages().newestPass(convoId) else null
         val newest = passed ?: db.messages().newest(convoId)
         val unread = if (passed != null) db.messages().unreadPassCount(convoId) else db.messages().unreadCount(convoId)
         val snippet = newest?.let { snippetFor(it) } ?: ""
-        db.conversations().updateSummary(
-            convoId, snippet, newest?.date ?: convo.snippetDate, newest?.isMine ?: false, unread
-        )
+        val date = newest?.date ?: convo.snippetDate
+        val mine = newest?.isMine ?: false
+        if (convo.snippet != snippet || convo.snippetDate != date ||
+            convo.snippetIsMine != mine || convo.unreadCount != unread)
+            db.conversations().updateSummary(convoId, snippet, date, mine, unread)
+    }
+
+    suspend fun refreshConversation(convoId: Long, allowTrim: Boolean = true) {
+        refreshConversationSummary(convoId)
         if (allowTrim) maybeTrimConversation(convoId)
+    }
+
+    // One worker, a bounded exact dirty set and an overflow rescan. Each summary
+    // is an independent short transaction; no presentation/retention work can
+    // hold up a newly committed message. Startup reconciles interrupted commits.
+    private val summaryLock = Any()
+    private val dirtySummaries = LinkedHashSet<Long>()
+    private var summaryRescan = false
+    private val summarySignal = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    private val summaryWorker by lazy {
+        scope.launch {
+            for (signal in summarySignal) {
+                while (true) {
+                    val (rescan, ids) = synchronized(summaryLock) {
+                        val all = summaryRescan
+                        summaryRescan = false
+                        val batch = dirtySummaries.take(32)
+                        dirtySummaries.removeAll(batch.toSet())
+                        all to batch
+                    }
+                    if (!rescan && ids.isEmpty()) break
+                    val targets = try { if (rescan) db.conversations().all().map { it.id } else ids }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) {
+                        synchronized(summaryLock) { summaryRescan = true }
+                        break
+                    }
+                    for (id in targets) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        try { refreshConversationSummary(id) }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { /* Durable rows remain; next refresh retries. */ }
+                        kotlinx.coroutines.yield()
+                    }
+                    ChangeBus.ping()
+                }
+            }
+        }
+    }
+
+    internal fun messageCommitted(convoId: Long) {
+        if (convoId <= 0) return
+        synchronized(summaryLock) {
+            if (dirtySummaries.size < 1024) dirtySummaries.add(convoId)
+            else summaryRescan = true
+        }
+        summaryWorker.start()
+        summarySignal.trySend(Unit)
+        scheduleCommittedRetention(convoId)
+    }
+
+    // Retention is a separate bounded queue; direct ingress never waits for
+    // provider deletion or attachment storage after accepting an incoming row.
+    private val retentionQueueLock = Any()
+    private val dirtyRetention = LinkedHashSet<Long>()
+    private var retentionRescan = false
+    private val retentionSignal = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    private val retentionWorker by lazy {
+        scope.launch {
+            for (signal in retentionSignal) {
+                while (true) {
+                    val (rescan, batch) = synchronized(retentionQueueLock) {
+                        val all = retentionRescan
+                        retentionRescan = false
+                        val ids = dirtyRetention.take(32)
+                        dirtyRetention.removeAll(ids.toSet())
+                        all to ids
+                    }
+                    if (!rescan && batch.isEmpty()) break
+                    val ids = try { if (rescan) db.conversations().all().map { it.id } else batch }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { break }
+                    for (id in ids) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        try { maybeTrimConversation(id) }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { /* Exact durable victims remain retryable. */ }
+                        kotlinx.coroutines.yield()
+                    }
+                    ChangeBus.ping()
+                }
+            }
+        }
+    }
+
+    private fun scheduleCommittedRetention(convoId: Long) {
+        if (!Prefs.get(context).autoDeleteOld) return
+        synchronized(retentionQueueLock) {
+            if (dirtyRetention.size < 1024) dirtyRetention.add(convoId)
+            else retentionRescan = true
+        }
+        retentionWorker.start()
+        retentionSignal.trySend(Unit)
+    }
+
+    internal fun reconcileSummariesAfterOpen() {
+        synchronized(summaryLock) { summaryRescan = true }
+        summaryWorker.start()
+        summarySignal.trySend(Unit)
     }
 
     private suspend fun maybeTrimConversation(convoId: Long) {
@@ -1820,24 +1934,45 @@ class Repo private constructor(private val context: Context) {
     // ============================== Elements ==============================
 
     suspend fun extractElements(messageId: Long, body: String) {
-        try {
-            db.elements().deleteByMessage(messageId)
-            val items = ElementExtractor.extract(messageId, body)
-            if (items.isNotEmpty()) db.elements().insertAll(items)
-            db.messages().markExtracted(messageId)
-        } catch (_: Exception) {}
+        extractElementsExact(messageId, body)
     }
 
-    /** Batch pass for imported / legacy messages. Runs in small chunks until done. */
+    private suspend fun extractElementsExact(messageId: Long, body: String): Boolean {
+        return try {
+            val items = withContext(Dispatchers.Default) { ElementExtractor.extract(messageId, body) }
+            db.withTransaction {
+                val current = db.messages().byId(messageId) ?: return@withTransaction true
+                if (current.body != body) return@withTransaction false
+                db.elements().deleteByMessage(messageId)
+                if (items.isNotEmpty()) db.elements().insertAll(items)
+                db.messages().markExtracted(messageId)
+                true
+            }
+        } catch (e: CancellationException) { throw e }
+          catch (_: Exception) { false }
+    }
+
+    private val elementWorkerRunning = java.util.concurrent.atomic.AtomicBoolean()
+    /** Bounded progress: one worker, no hot loop on a permanently unreadable row. */
     fun runElementBacklog() {
+        if (!elementWorkerRunning.compareAndSet(false, true)) return
         scope.launch {
             try {
                 while (db.messages().extractionBacklog() > 0) {
                     val chunk = db.messages().needingExtraction(200)
                     if (chunk.isEmpty()) break
-                    for (m in chunk) extractElements(m.id, m.body)
+                    var progress = 0
+                    for (m in chunk) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        if (extractElementsExact(m.id, m.body)) progress++
+                        kotlinx.coroutines.yield()
+                    }
+                    if (progress == 0) break
+                    kotlinx.coroutines.delay(10)
                 }
-            } catch (_: Exception) {}
+            } catch (e: CancellationException) { throw e }
+              catch (_: Exception) { /* Next startup/direct extraction can retry. */ }
+            finally { elementWorkerRunning.set(false) }
         }
     }
 
@@ -3640,8 +3775,11 @@ class Repo private constructor(private val context: Context) {
         }
 
     /** Auto-empty: does NOT respect locks (lock is already cleared when a message enters the bin). */
+    private val binCleanupRunning = java.util.concurrent.atomic.AtomicBoolean()
     fun cleanRecycleBin() {
+        if (!binCleanupRunning.compareAndSet(false, true)) return
         scope.launch {
+          try {
             val prefs = Prefs.get(context)
             val days = prefs.binRetentionDays
             if (days <= 0) return@launch
@@ -3660,6 +3798,7 @@ class Repo private constructor(private val context: Context) {
                 }
                 after = page.last()
             }
+          } finally { binCleanupRunning.set(false) }
         }
     }
 
@@ -3938,52 +4077,78 @@ class Repo private constructor(private val context: Context) {
             convo.id
         }
 
+    /** Keyset pages keep provider cursors short-lived and never nest file/DB
+     * ingestion inside an open cursor. Every pass still reconciles the entire
+     * recent range, so late writes / missed notifications remain recoverable. */
     private suspend fun syncRecentPass() {
-        run {
-            val resolver = context.contentResolver
-            val cutoff = System.currentTimeMillis() - 48 * 3600_000L
-            try {
-                val changed = mutableSetOf<Long>()
+        val resolver = context.contentResolver
+        val cutoff = System.currentTimeMillis() - 48 * 3600_000L
+        val changed = LinkedHashSet<Long>()
+        try {
+            var after = -1L
+            while (true) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                val ids = ArrayList<Long>(128)
                 resolver.query(Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID),
-                    "${Telephony.Sms.DATE} > ?", arrayOf(cutoff.toString()), null
-                )?.use { c ->
-                    while (c.moveToNext()) {
-                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                        importProviderSms(c.getLong(0), repairOnly = false, liveSync = true)
-                            ?.let { changed += it }
-                    }
-                }
-                for (id in changed) refreshConversation(id)
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: Exception) {}
-            try {
-                resolver.query(
-                    Telephony.Mms.CONTENT_URI,
-                    arrayOf(Telephony.Mms._ID, Telephony.Mms.DATE, Telephony.Mms.MESSAGE_BOX),
-                    "${Telephony.Mms.DATE} > ?", arrayOf((cutoff / 1000).toString()), null
-                )?.use { c ->
-                    while (c.moveToNext()) {
+                    "${Telephony.Sms.DATE} > ? AND ${Telephony.Sms._ID} > ?",
+                    arrayOf(cutoff.toString(), after.toString()), "${Telephony.Sms._ID} ASC")?.use { c ->
+                    while (ids.size < 128 && c.moveToNext()) {
                         val id = c.getLong(0)
-                        // BROADCAST-MMS FAN-OUT RACE (same as the SMS one): the
-                        // engine inserts each copy's pdu row, and this pass can
-                        // land before linkRow registers it — ingesting the copy
-                        // as a duplicate 1:1 message ("MMS shows in the group
-                        // AND individually", user report). Fresh outgoing rows
-                        // are mid-fan-out: next pass sees them registered.
-                        val boxNow = c.getInt(2)
-                        if (boxNow != Telephony.Mms.MESSAGE_BOX_INBOX &&
-                            System.currentTimeMillis() - c.getLong(1) * 1000 < 15_000L
-                        ) continue
-                        ingestMms(id, c.getLong(1) * 1000L, c.getInt(2))
-                        if (boxNow == Telephony.Mms.MESSAGE_BOX_INBOX &&
-                            db.messages().hasDeferredMmsNotice(id) && finishIncomingMms(id))
-                            MmsPushReceiver.finishLocalRecovery(context, id)
+                        check(id > (ids.lastOrNull() ?: after))
+                        ids.add(id)
                     }
                 }
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) {}
-            ChangeBus.ping()
-        }
+                if (ids.isEmpty()) break
+                after = ids.last()
+                for (id in ids) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    importProviderSms(id, repairOnly = false, liveSync = true)?.let { convo ->
+                        changed.add(convo)
+                        messageCommitted(convo)
+                    }
+                }
+                // Keep legacy trim/summary behavior, but outside the provider cursor.
+                for (id in changed) refreshConversation(id)
+                changed.clear()
+                kotlinx.coroutines.yield()
+                if (ids.size < 128) break
+            }
+        } catch (e: CancellationException) { throw e }
+          catch (_: Exception) { /* Next conflated/entry pass retries the recent range. */ }
+        data class NativeMmsRow(val id: Long, val date: Long, val box: Int)
+        try {
+            var after = -1L
+            while (true) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                val page = ArrayList<NativeMmsRow>(64)
+                resolver.query(Telephony.Mms.CONTENT_URI,
+                    arrayOf(Telephony.Mms._ID, Telephony.Mms.DATE, Telephony.Mms.MESSAGE_BOX),
+                    "${Telephony.Mms.DATE} > ? AND ${Telephony.Mms._ID} > ?",
+                    arrayOf((cutoff / 1000).toString(), after.toString()), "${Telephony.Mms._ID} ASC")?.use { c ->
+                    while (page.size < 64 && c.moveToNext()) {
+                        val id = c.getLong(0)
+                        check(id > (page.lastOrNull()?.id ?: after))
+                        page.add(NativeMmsRow(id, c.getLong(1), c.getInt(2)))
+                    }
+                }
+                if (page.isEmpty()) break
+                after = page.last().id
+                for (row in page) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    // Do not ingest a still-in-flight outgoing fan-out copy.
+                    if (row.box != Telephony.Mms.MESSAGE_BOX_INBOX &&
+                        System.currentTimeMillis() - row.date * 1000 < 15_000L) continue
+                    ingestMms(row.id, row.date * 1000L, row.box)
+                    if (row.box == Telephony.Mms.MESSAGE_BOX_INBOX &&
+                        db.messages().hasDeferredMmsNotice(row.id) && finishIncomingMms(row.id))
+                        MmsPushReceiver.finishLocalRecovery(context, row.id)
+                }
+                kotlinx.coroutines.yield()
+                if (page.size < 64) break
+            }
+        } catch (e: CancellationException) { throw e }
+          catch (_: Exception) { /* A subsequent pass retries exact physical rows. */ }
+        ChangeBus.ping()
     }
 
     // ============================== misc ==============================

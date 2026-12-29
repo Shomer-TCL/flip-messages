@@ -136,6 +136,7 @@ object ChatTargetPicker {
             } catch (_: Exception) {
                 null
             }
+            val blocked = if (convos != null) ConversationAdapter.blockedSnapshot(activity, convos) else emptyMap()
             if (!p.dialog.isShowing || activity.isFinishing || activity.isDestroyed ||
                 !opening.publish()) return@launch
             if (convos == null) p.setTitle(activity.getString(R.string.chat_target_load_failed))
@@ -144,6 +145,7 @@ object ChatTargetPicker {
                 // Attach after submit so publication doesn't invalidate the
                 // existing New number row or move a user's keypad focus.
                 chats.submit(convos)
+                chats.applyBlockedSnapshot(blocked)
                 rows.addAdapter(chats)
             }
         }

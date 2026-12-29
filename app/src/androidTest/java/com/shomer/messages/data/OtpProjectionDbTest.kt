@@ -1,6 +1,14 @@
 package com.shomer.messages.data
 
 import androidx.room.Room
+import androidx.room.withTransaction
+import com.shomer.messages.ui.ThreadSnapshotReader
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -77,6 +85,50 @@ class OtpProjectionDbTest {
             assertEquals(raw, db.messages().visibleById(chat, incoming)?.body)
             assertEquals(part, db.parts().visiblePart(chat, part)?.id)
             assertEquals(1, db.elements().visibleByMessages(listOf(incoming)).size)
+        } finally { db.close() }
+    }
+    @Test fun openThreadSnapshotDoesNotWaitForStorageOwnerAndLiveTailCanAdvance() = runBlocking {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = Room.inMemoryDatabaseBuilder(app, AppDb::class.java).build()
+        try {
+            val chatId = db.conversations().insert(ConversationEntity(convoKey = "synthetic", addresses = "5550101"))
+            val chat = checkNotNull(db.conversations().byId(chatId))
+            val existing = db.messages().insert(MessageEntity(convoId = chatId, address = "5550101",
+                body = "Synthetic first", date = 10, isMine = false, status = MsgStatus.RECEIVED, isMms = true))
+            db.parts().insert(PartEntity(messageId = existing, mimeType = "image/test",
+                filePath = "/synthetic/missing-copy", fileName = "synthetic.jpg", size = 4))
+            // Model the actual lock order of MMS ingest: admitted storage owner
+            // is waiting for a Room write. The production thread reader must
+            // finish its Room snapshot without trying to obtain that storage lock.
+            val storage = Mutex()
+            val storageOwned = CompletableDeferred<Unit>()
+            val readEntered = CompletableDeferred<Unit>()
+            val writer = async(Dispatchers.IO) {
+                storage.withLock {
+                    storageOwned.complete(Unit)
+                    readEntered.await()
+                    db.withTransaction {
+                        db.messages().insert(MessageEntity(convoId = chatId, address = "5550101",
+                            body = "Synthetic second", date = 20, isMine = false, status = MsgStatus.RECEIVED))
+                    }
+                }
+            }
+            withTimeout(5000) { storageOwned.await() }
+            val first = withTimeout(5000) {
+                db.withTransaction {
+                    readEntered.complete(Unit)
+                    ThreadSnapshotReader.read(db, chat, db.messages().latest(chatId, 60).reversed())
+                }
+            }
+            assertEquals(listOf(existing), first.map { it.msg.id })
+            assertEquals("Synthetic first", first.single().msg.body)
+            assertEquals("synthetic.jpg", first.single().parts.single().fileName)
+            val accepted = withTimeout(5000) { writer.await() }
+            val after = db.withTransaction {
+                ThreadSnapshotReader.read(db, chat, db.messages().newerThan(chatId, 10, existing, 60))
+            }
+            assertEquals(listOf(accepted), after.map { it.msg.id })
+            assertEquals("Synthetic second", after.single().msg.body)
         } finally { db.close() }
     }
 }

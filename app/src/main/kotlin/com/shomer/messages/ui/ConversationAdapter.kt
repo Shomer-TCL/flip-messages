@@ -6,6 +6,7 @@ import android.view.ViewGroup
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
 import coil.dispose
+import kotlinx.coroutines.ensureActive
 import coil.load
 import com.shomer.messages.util.PhoneUtils
 import com.shomer.messages.R
@@ -32,39 +33,53 @@ class ConversationAdapter(
 
     override fun getItemId(position: Int): Long = items[position].id
 
-    /** perf: blocked-number answers per address, so scrolling doesn't ask
-     *  the system blocked-number store again for every row bind. Cleared on
-     *  every refresh, so a block/unblock shows on the next list load. */
-    private val blockedCache = HashMap<String, Boolean>()
+    // Display-only status proof, loaded by the screen on IO. Never query the
+    // system blocked-number provider from RecyclerView.onBindViewHolder.
+    private var blockedCache: Map<String, Boolean> = emptyMap()
 
-    /** a refresh no longer resets the whole list
-     *  (notifyDataSetChanged threw away every row and re-resolved focus,
-     *  which made the highlight jump). DiffUtil sends exact inserts/moves/
-     *  removals; rows still showing are re-bound in place (change animations
-     *  are off on this list), so blocked/scheduled marks stay fresh. */
-    fun submit(list: List<ConversationEntity>) {
-        val old = items
-        items = list
-        blockedCache.clear()
-        if (old.isEmpty() || list.isEmpty()) {
-            notifyDataSetChanged()
-            return
-        }
-        DiffUtil.calculateDiff(object : DiffUtil.Callback() {
-            override fun getOldListSize() = old.size
-            override fun getNewListSize() = list.size
-            override fun areItemsTheSame(o: Int, n: Int) = old[o].id == list[n].id
-            override fun areContentsTheSame(o: Int, n: Int) = old[o] == list[n]
-        }, true).dispatchUpdatesTo(this)
-        notifyItemRangeChanged(0, list.size)
+    companion object {
+        internal fun prepareDiff(old: List<ConversationEntity>, list: List<ConversationEntity>): DiffUtil.DiffResult =
+            DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                override fun getOldListSize() = old.size
+                override fun getNewListSize() = list.size
+                override fun areItemsTheSame(o: Int, n: Int) = old[o].id == list[n].id
+                override fun areContentsTheSame(o: Int, n: Int) = old[o] == list[n]
+            }, true)
+
+        internal suspend fun blockedSnapshot(context: android.content.Context, list: List<ConversationEntity>): Map<String, Boolean> =
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val repo = com.shomer.messages.data.Repo.get(context)
+                val values = HashMap<String, Boolean>()
+                for (c in list) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (!c.isGroup) c.addressList().firstOrNull()?.let { a ->
+                        if (a !in values) values[a] = repo.isNumberBlocked(a)
+                    }
+                }
+                values
+            }
     }
+
+    internal fun applyDiff(list: List<ConversationEntity>, diff: DiffUtil.DiffResult) {
+        items = list
+        diff.dispatchUpdatesTo(this)
+    }
+
+    internal fun applyBlockedSnapshot(snapshot: Map<String, Boolean>) {
+        val old = blockedCache
+        blockedCache = snapshot
+        refreshIds(items.asSequence().filter { c ->
+            !c.isGroup && c.addressList().firstOrNull()?.let { a -> (old[a] == true) != (snapshot[a] == true) } == true
+        }.map { it.id }.toList())
+    }
+
+    fun submit(list: List<ConversationEntity>) = applyDiff(list, prepareDiff(items, list))
 
     /** re-bind just the row(s) for these conversations (selection marks) */
     fun refreshIds(ids: Collection<Long>) {
-        for (id in ids) {
-            val i = items.indexOfFirst { it.id == id }
-            if (i >= 0) notifyItemChanged(i)
-        }
+        if (ids.isEmpty()) return
+        val wanted = ids.toHashSet()
+        items.forEachIndexed { position, item -> if (item.id in wanted) notifyItemChanged(position) }
     }
 
     /** re-bind every row in place, without resetting the list */
@@ -190,9 +205,7 @@ class ConversationAdapter(
             holder.b.iconGroupMode.visibility = android.view.View.GONE
         }
         val statusIcon = ConvoStatusIcon.forConversation(holder.itemView.context, c) { a ->
-            blockedCache.getOrPut(a) {
-                com.shomer.messages.data.Repo.get(ctx).isNumberBlocked(a)
-            }
+            blockedCache[a] == true
         }
         if (statusIcon == 0) {
             holder.b.iconStatus.visibility = android.view.View.GONE
@@ -287,7 +300,11 @@ class ConversationAdapter(
             holder.itemView.foreground = null
         }
 
-        holder.itemView.setOnClickListener { onOpen(c) }
-        holder.itemView.setOnLongClickListener { onOptions(c); true }
+        fun current(): ConversationEntity? {
+            val live = items.getOrNull(holder.bindingAdapterPosition) ?: return null
+            return live.takeIf { it.id == c.id && it == holder.boundConversation }
+        }
+        holder.itemView.setOnClickListener { current()?.let(onOpen) }
+        holder.itemView.setOnLongClickListener { current()?.let(onOptions); true }
     }
 }

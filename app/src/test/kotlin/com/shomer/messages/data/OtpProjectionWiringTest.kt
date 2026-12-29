@@ -18,7 +18,8 @@ class OtpProjectionWiringTest {
 
     @Test fun userReadSurfacesUseProjectedData() {
         val thread = source("ui/ThreadActivity.kt")
-        assertTrue(thread.contains("visibleByMessages(ids)"))
+        assertTrue(source("ui/ThreadSnapshotReader.kt").contains("visibleByMessages(ids)"))
+        assertTrue(thread.contains("ThreadSnapshotReader.read("))
         assertTrue(thread.contains("visibleById(row.msg.convoId, row.msg.id)"))
         assertTrue(source("ui/ForwardQueueModel.kt").contains("visibleById(sourceId, job.messageId)"))
         assertTrue(source("notify/Notify.kt").contains("visibleById(convo.id, msg.id)"))

@@ -41,4 +41,15 @@ class ThreadWindowPolicyTest {
         assertTrue(anchor in keep)
         assertTrue(keep.first > 0)
     }
+    @Test fun incomingBurstDoesNotEvictFocusedTailBubble() {
+        val prior=(1..180).toList()
+        val focused=prior.last()
+        val arrived=(181..240).toList()
+        val candidates=prior+arrived
+        val kept=candidates.slice(ThreadWindowPolicy.boundedRange(
+            candidates.size,180,candidates.indexOf(focused),towardOlder=false))
+        assertTrue(focused in kept)
+        assertTrue(kept.containsAll(arrived))
+        assertEquals(180,kept.size)
+    }
 }

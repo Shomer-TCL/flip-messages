@@ -19,6 +19,13 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.room.invalidationTrackerFlow
+import androidx.room.withTransaction
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withContext
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.shomer.messages.R
@@ -44,6 +51,24 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     private var openDatabaseJob: kotlinx.coroutines.Job? = null
     private val reminderListRequest = ReminderListRequest()
     private val changeListener: () -> Unit = { loadConversations() }
+    private var inboxStarted = false
+    private var inboxObserver: Job? = null
+    private var inboxEpoch = 0L
+    private var blockedJob: Job? = null
+    private var blockedWaiting: List<ConversationEntity>? = null
+    private var photoRevision = Long.MIN_VALUE
+
+    private fun observeInbox() {
+        if (inboxObserver != null) return
+        inboxObserver = lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                // Durable changes do not depend on a delayed manual ping.
+                repo.db.invalidationTrackerFlow("conversations", "messages", "parts").collect {
+                    loadConversations()
+                }
+            }
+        }
+    }
     /** the next list load lands on the top row. Armed on
      *  launch and whenever a conversation (or New message) is opened, so
      *  coming back shows the newest chats; consumed by that one load. */
@@ -187,10 +212,15 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
 
     override fun onStart() {
         super.onStart()
+        inboxStarted = true
         ChangeBus.register(changeListener)
+        if (databaseReady) observeInbox()
     }
 
     override fun onStop() {
+        inboxStarted = false
+        inboxEpoch++
+        blockedWaiting = null
         reminderListRequest.invalidate()
         super.onStop()
         ChangeBus.unregister(changeListener)
@@ -282,6 +312,10 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         binding.gateView.visibility = if (isDefault) View.GONE else View.VISIBLE
         binding.contentView.visibility = if (isDefault) View.VISIBLE else View.GONE
         if (isDefault) {
+            observeInbox()
+            // Settings/permission/color changes own explicit rebinds; ordinary
+            // incoming messages should not repaint unchanged rows.
+            adapter.rebindAll()
             prefs.wasDefaultSms = true
             askFirstRunPermissions()
             if (!onboardingPermissionsPending) runOnboardingChain()
@@ -436,11 +470,14 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     private var loadAgain = false
 
     private fun loadConversations() {
-        if (!databaseReady) return
+        if (!databaseReady || !inboxStarted || !isDefaultSmsApp()) return
         if (loadRunning) { loadAgain = true; return }
         loadRunning = true
         lifecycleScope.launch {
-            try { loadConversationsOnce() } finally {
+            try { loadConversationsOnce() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Keep current authorized list; next change retries. */ }
+            finally {
                 loadRunning = false
                 if (loadAgain) { loadAgain = false; loadConversations() }
             }
@@ -449,31 +486,53 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
 
     private suspend fun loadConversationsOnce() {
         run {
-            // perf: one read of the chat list per refresh (it was read twice)
-            // the "Note to self" chat joins (switch on) or leaves
-            // (switch off) here; it sorts like any other chat
-            val allVisible = com.shomer.messages.data.NotesChat.applyToList(
-                this, repo.db, repo.db.conversations().visible())
-            var list = allVisible
+            val epoch = inboxEpoch
+            val filter = prefs.filterMode
+            val sort = prefs.sortMode
+            val unreadTop = prefs.unreadOnTop || sort == "unread"
+            val notes = prefs.notesEnabled
+            val oldItems = adapter.items
+            val (allVisible, scheduled) = repo.db.withTransaction {
+                com.shomer.messages.data.NotesChat.applyToList(
+                    this@MainActivity, repo.db, repo.db.conversations().visible()) to
+                    repo.db.messages().convoIdsWithScheduled().toHashSet()
+            }
+            val (list, diff) = withContext(Dispatchers.Default) {
+                val filtered = when (filter) {
+                    "unread" -> allVisible.filter { it.unreadCount > 0 }
+                    "unknown" -> allVisible.filter { c -> !com.shomer.messages.data.NotesChat.isNotes(c) && c.nameList().all { it.isBlank() } }
+                    "groups" -> allVisible.filter { it.isGroup }
+                    else -> allVisible
+                }
+                val base = compareByDescending<ConversationEntity> { it.pinned }
+                    .thenByDescending { unreadTop && it.unreadCount > 0 }
+                    .thenByDescending { if (unreadTop && it.unreadCount > 0) it.snippetDate else 0L }
+                val sorted = when (sort) {
+                    "alpha" -> filtered.sortedWith(base.thenBy { it.displayTitle().lowercase() })
+                    "oldest" -> filtered.sortedWith(base.thenBy { it.snippetDate })
+                    else -> filtered.sortedWith(base.thenByDescending { it.snippetDate })
+                }
+                sorted to ConversationAdapter.prepareDiff(oldItems, sorted)
+            }
+            if (!inboxStarted || epoch != inboxEpoch || isFinishing || isDestroyed || !isDefaultSmsApp() ||
+                adapter.items !== oldItems) return
+            if (filter != prefs.filterMode || sort != prefs.sortMode || notes != prefs.notesEnabled ||
+                unreadTop != (prefs.unreadOnTop || prefs.sortMode == "unread")) {
+                loadAgain = true
+                return
+            }
+            // Membership proof is compact: a just-hidden/archived/walled row must
+            // never be republished from an older prepared diff.
+            val liveIds = repo.db.conversations().visibleIds().associateBy { it.id }
+            val ordinary = allVisible.filterNot { com.shomer.messages.data.NotesChat.isNotes(it) }
+            if (!inboxStarted || epoch != inboxEpoch || isFinishing || isDestroyed || !isDefaultSmsApp()) return
+            if (notes != prefs.notesEnabled || ordinary.any { c ->
+                    liveIds[c.id]?.let { it.filtered == c.filtered && it.walled == c.walled } != true
+                }) {
+                loadAgain = true
+                return
+            }
             updateFilterChip()
-            list = when (prefs.filterMode) {
-                "unread" -> list.filter { it.unreadCount > 0 }
-                "unknown" -> list.filter { c -> !com.shomer.messages.data.NotesChat.isNotes(c) && c.nameList().all { it.isBlank() } }
-                "groups" -> list.filter { it.isGroup }
-                else -> list
-            }
-            // pinned first; then (setting "Unread chats on top", default on)
-            // chats with unread messages, newest first, until read; then the
-            // rest in the chosen order. Notes never count as unread.
-            val unreadTop = prefs.unreadOnTop || prefs.sortMode == "unread"
-            val base = compareByDescending<ConversationEntity> { it.pinned }
-                .thenByDescending { unreadTop && it.unreadCount > 0 }
-                .thenByDescending { if (unreadTop && it.unreadCount > 0) it.snippetDate else 0L }
-            list = when (prefs.sortMode) {
-                "alpha" -> list.sortedWith(base.thenBy { it.displayTitle().lowercase() })
-                "oldest" -> list.sortedWith(base.thenBy { it.snippetDate })
-                else -> list.sortedWith(base.thenByDescending { it.snippetDate })
-            }
             // was the list resting on its top row before this
             // refresh? Then a new message that lands above keeps it on top.
             val lmTop = binding.convoList.layoutManager as? LinearLayoutManager
@@ -482,7 +541,16 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
             val wasAtTop = adapter.items.isEmpty() ||
                 ((lmTop?.findFirstVisibleItemPosition() ?: 0) <= 0 && focusedPos <= 0)
             val oldTopId = adapter.items.firstOrNull()?.id
-            adapter.submit(list)
+            adapter.applyDiff(list, diff)
+            val currentPhotoRevision = ContactPhotoMemory.generation()
+            if (photoRevision != currentPhotoRevision) {
+                photoRevision = currentPhotoRevision
+                if (oldItems.isNotEmpty()) adapter.rebindAll()
+            }
+            val changedScheduled = (scheduled - scheduledConvoIds) + (scheduledConvoIds - scheduled)
+            scheduledConvoIds.clear(); scheduledConvoIds.addAll(scheduled)
+            adapter.refreshIds(changedScheduled)
+            loadBlockedStatuses(list)
             val topChanged = list.firstOrNull()?.id != oldTopId
             val follow = followConvoId
             val followIdx = if (follow != null &&
@@ -538,7 +606,6 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
                 binding.unreadPill.visibility = View.GONE
                 binding.allRead.visibility = View.VISIBLE
             }
-            refreshScheduledIds()
             binding.emptyLabel.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
         }
     }
@@ -1010,14 +1077,20 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
 
     private val scheduledConvoIds = HashSet<Long>()
 
-    private fun refreshScheduledIds() {
-        lifecycleScope.launch {
-            val ids = repo.db.messages().convoIdsWithScheduled().toHashSet()
-            if (ids != scheduledConvoIds) {
-                val changed = (ids - scheduledConvoIds) + (scheduledConvoIds - ids)
-                scheduledConvoIds.clear(); scheduledConvoIds.addAll(ids)
-                adapter.refreshIds(changed)
-            }
+    private fun loadBlockedStatuses(list: List<ConversationEntity>) {
+        blockedWaiting = list
+        if (blockedJob?.isActive == true) return
+        blockedJob = lifecycleScope.launch {
+            try {
+                while (inboxStarted) {
+                    val next = blockedWaiting ?: break
+                    blockedWaiting = null
+                    val answers = ConversationAdapter.blockedSnapshot(this@MainActivity, next)
+                    if (inboxStarted && isDefaultSmsApp() && adapter.items === next) adapter.applyBlockedSnapshot(answers)
+                }
+            } catch (e: CancellationException) { throw e }
+              catch (_: Exception) { /* Status presentation only; action checks stay fresh. */ }
+            finally { blockedJob = null }
         }
     }
 

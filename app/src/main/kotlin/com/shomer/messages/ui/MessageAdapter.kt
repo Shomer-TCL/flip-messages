@@ -62,9 +62,8 @@ class MessageAdapter(
 
     /** Replace the data with a minimal diff — only genuinely changed rows
      *  rebind, so a status tick no longer repaints (and flashes) the screen. */
-    fun submit(newRows: List<MessageRow>) {
-        val old = rows
-        val diff = androidx.recyclerview.widget.DiffUtil.calculateDiff(
+    companion object {
+        internal fun prepareDiff(old: List<MessageRow>, newRows: List<MessageRow>): androidx.recyclerview.widget.DiffUtil.DiffResult = androidx.recyclerview.widget.DiffUtil.calculateDiff(
             object : androidx.recyclerview.widget.DiffUtil.Callback() {
                 override fun getOldListSize() = old.size
                 override fun getNewListSize() = newRows.size
@@ -80,9 +79,14 @@ class MessageAdapter(
                 }
             }, false
         )
+    }
+
+    internal fun applyDiff(newRows: List<MessageRow>, diff: androidx.recyclerview.widget.DiffUtil.DiffResult) {
         rows = newRows
         diff.dispatchUpdatesTo(this)
     }
+
+    fun submit(newRows: List<MessageRow>) = applyDiff(newRows, prepareDiff(rows, newRows))
 
     override fun getItemId(position: Int): Long = rows[position].msg.id
 
