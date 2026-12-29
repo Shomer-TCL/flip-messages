@@ -2712,14 +2712,22 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
     }
 
-    private suspend fun currentVisibleRow(row: MessageRow): MessageRow? =
-        repo.db.withTransaction {
+    private suspend fun currentVisibleRow(row: MessageRow): MessageRow? {
+        val authorizedPolicy = publishedWindowPolicy ?: return null
+        val unlockedFilter = filteredAccess
+        return repo.db.withTransaction {
+            // Do not let an action on a formerly visible row cross a fresh
+            // visibility-policy transition while notification delivery is pending.
+            val liveConversation = repo.db.conversations().byId(convoId) ?: return@withTransaction null
+            if ((liveConversation.filtered to liveConversation.walled) != authorizedPolicy ||
+                (liveConversation.filtered && !liveConversation.walled && !unlockedFilter)) return@withTransaction null
             val live = repo.db.messages().visibleById(convoId, row.msg.id) ?: return@withTransaction null
             val parts = repo.db.parts().visibleByMessages(listOf(live.id))
             val elements = repo.db.elements().visibleByMessages(listOf(live.id))
             row.copy(msg = live, parts = parts, elements = elements,
                 reactions = if (live.filterCode.isNotEmpty() || live.body != row.msg.body) emptyList() else row.reactions)
         }
+    }
 
     private fun pressVisibleMessage(row: MessageRow) {
         val m = row.msg
