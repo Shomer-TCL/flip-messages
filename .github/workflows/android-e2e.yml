@@ -60,14 +60,28 @@ jobs:
           git merge-base --is-ancestor "$base" "$GITHUB_SHA"
           # A changed APK input, build dependency, instrumentation source or
           # CI shell helper invalidates the previous build and all prior tests.
+          # One narrow, exact historical exception: the failed routes-media
+          # group alone omitted the existing AOSP keypad-only fixture setup.
+          # Pin prior run/SHA and the entire new shell blob; no other changes.
+          route_fixture=false
+          if [[ "$PRIOR" == 52440362386 && "$base" == 1b444524ebb7f8582b7ad123046803abcf7322a9 ]] &&
+             [[ "$(git rev-parse "$GITHUB_SHA:tools/ci/android-e2e.sh")" == c4e591b54adadece39c4e647e6a5308573159c22 ]] &&
+             [[ "$(git diff --name-only "$base" "$GITHUB_SHA")" == $'.github/workflows/android-e2e.yml\ntools/ci/android-e2e.sh' ]]; then
+            route_fixture=true
+          fi
           while IFS= read -r file; do
             case "$file" in
               .github/workflows/android-e2e.yml|tools/ci/android_smoke.py|tools/ci/check_qa_aggregate.py) ;;
+              tools/ci/android-e2e.sh) [[ "$route_fixture" == true ]] || { echo "Cannot reuse APK: changed $file" >&2; exit 1; } ;;
               *) echo "Cannot reuse APK: changed $file" >&2; exit 1 ;;
             esac
           done < <(git diff --name-only "$base" "$GITHUB_SHA")
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR/jobs?filter=all&per_page=100" > "$RUNNER_TEMP/prior-jobs.json"
           shards=$(python3 tools/ci/check_qa_aggregate.py prior "$RUNNER_TEMP/prior-jobs.json" "$PRIOR" "$base")
+          if [[ "$route_fixture" == true ]]; then
+            [[ "$shards" == '["routes-media"]' ]]
+            echo 'Exact prior 18 native successes retained; retrying only routes-media with corrected keypad fixture'
+          fi
           mkdir -p "$RUNNER_TEMP/shared-apks"
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR/artifacts?per_page=100" > "$RUNNER_TEMP/prior-artifacts.json"
           artifact=$(jq -ce '[.[].artifacts[] | select(.name=="shared-apks" and .expired==false)] | if length==1 then .[0] else error("expected exactly one shared APK artifact") end' "$RUNNER_TEMP/prior-artifacts.json")

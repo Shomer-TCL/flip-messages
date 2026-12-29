@@ -95,6 +95,17 @@ adb shell svc data disable
 adb shell svc wifi disable
 adb install "${apks[0]}"
 if [[ "$shard" == routes-media ]]; then
+  # Same keypad-only AOSP fixture used by android_smoke.py::hide_soft_keyboard.
+  # The Flip 2 has no full-screen soft keyboard; the stock AOSP IME otherwise
+  # can intercept Back while the restored draft has focus. The separate keys
+  # shard still exercises the actual pinned ROM keyboard.
+  adb shell settings put secure show_ime_with_hard_keyboard 0
+  while IFS= read -r ime; do
+    [[ -z "$ime" ]] || adb shell ime disable "$ime"
+  done < <(adb shell ime list -s | tr -d '\r')
+  remaining_imes=$(adb shell ime list -s | tr -d '\r')
+  [[ -z "$remaining_imes" ]]
+  echo 'Routes-media hardware-keypad fixture: no enabled AOSP input methods'
   adb install app/build/outputs/apk/androidTest/debug/*.apk
   adb shell cmd role add-role-holder android.app.role.SMS com.shomer.messages.debug
   adb shell pm grant com.shomer.messages.debug android.permission.READ_CONTACTS
