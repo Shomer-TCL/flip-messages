@@ -672,6 +672,10 @@ class Repo private constructor(private val context: Context) {
         return ""
     }
 
+    private suspend fun resolveSentDispatch(sent: ProviderMessageIdentity.Snapshot, recipient: String? = null) =
+        MmsSentDispatchProof.resolve(db.dispatches().byProvider(true, sent.id, sent.fingerprint),
+            sent, recipient, PhoneUtils::normalize)
+
     /** Legacy links may prevent twins when the complete row still matches, but
      * never become deletion authority retroactively. New links are exact stamps. */
     private suspend fun matchingMmsIdentity(
@@ -689,13 +693,29 @@ class Repo private constructor(private val context: Context) {
                 buildList { while (rows.moveToNext()) add(rows.getLong(0)) }
             }
         }.getOrNull().orEmpty()
+        if (sentOnly && matches.size != 1) return false
         for (id in matches) {
             val candidate = ProviderMessageIdentity.read(context, true, id) ?: continue
             if (candidate.carrierId != carrierId || candidate.line != snapshot.line) continue
-            val msg = linkedProviderRow(candidate) ?: continue
             if (sentOnly) {
-                if (msg.isMine && msg.providerFingerprint != null) return true
-            } else if (!msg.isMine && !MmsStub.isStub(msg.body) && msg.address == sender) return true
+                if (!MmsSentDispatchProof.verifiedSent(candidate, carrierId, snapshot.line)) continue
+                when (val proof = resolveSentDispatch(candidate)) {
+                    is MmsSentDispatchProof.Result.Exact -> {
+                        // Exact own-SIM echo may belong to any retained fan-out
+                        // copy, not just the primary row. No legacy fallback
+                        // when an ambiguous or PREPARED ledger claim exists.
+                        if (db.messages().byId(proof.attempt.messageId)?.isMine == true) return true
+                    }
+                    MmsSentDispatchProof.Result.NoLedger -> {
+                        val msg = linkedProviderRow(candidate) ?: continue
+                        if (msg.isMine && candidate.matchesVerified(msg.providerFingerprint, expectedMine = true)) return true
+                    }
+                    MmsSentDispatchProof.Result.Refused -> Unit
+                }
+            } else {
+                val msg = linkedProviderRow(candidate) ?: continue
+                if (!msg.isMine && !MmsStub.isStub(msg.body) && msg.address == sender) return true
+            }
         }
         return false
     }
@@ -3241,12 +3261,21 @@ class Repo private constructor(private val context: Context) {
             )?.use { if (it.moveToFirst()) it.getLong(0).takeIf { _ -> !it.moveToNext() } else null }
         }.getOrNull() ?: return@withContext
         val sent = ProviderMessageIdentity.read(context, true, sentId)?.takeIf {
-            it.carrierId == mid && it.line == indication.line && !it.isIncoming && it.canDelete
+            MmsSentDispatchProof.verifiedSent(it, mid, indication.line)
         } ?: return@withContext
-        val message = linkedProviderRow(sent)?.takeIf {
-            sent.matchesVerified(it.providerFingerprint, expectedMine = true)
-        } ?: com.shomer.messages.util.BroadcastCopies.messageIdFor(context, sent)
-            ?.let { db.messages().byId(it) } ?: return@withContext
+        val initialProof = resolveSentDispatch(sent, recipient)
+        val message = when (initialProof) {
+            is MmsSentDispatchProof.Result.Exact -> db.messages().byId(initialProof.attempt.messageId)
+            MmsSentDispatchProof.Result.NoLedger -> linkedProviderRow(sent)?.takeIf {
+                sent.matchesVerified(it.providerFingerprint, expectedMine = true)
+            } ?: com.shomer.messages.util.BroadcastCopies.messageIdFor(context, sent)?.let { db.messages().byId(it) }
+            MmsSentDispatchProof.Result.Refused -> null
+        } ?: return@withContext
+        // The box/type/filter query is not an immutable identity. Confirm the
+        // exact native row again before entering a short Room-only transaction.
+        val freshSent = ProviderMessageIdentity.read(context, true, sentId)?.takeIf {
+            MmsSentDispatchProof.verifiedSent(it, mid, indication.line) && it.fingerprint == sent.fingerprint
+        } ?: return@withContext
 
         val changed = db.withTransaction {
             val current = db.messages().byId(message.id) ?: return@withTransaction false
@@ -3255,14 +3284,22 @@ class Repo private constructor(private val context: Context) {
                 return@withTransaction false
             val targets = current.address.split('|').map(PhoneUtils::normalize).filter(String::isNotBlank).distinct()
             if (recipient !in targets) return@withTransaction false
-            val attempts = db.dispatches().forMessage(current.id)
-            if (attempts.isNotEmpty() && attempts.none {
-                    it.isMms && it.providerId == sentId && it.providerFingerprint == sent.fingerprint &&
-                        (it.target.isEmpty() || PhoneUtils.normalize(it.target) == recipient) &&
-                        current.dispatchToken.isNotBlank() &&
-                        (it.token == current.dispatchToken || (it.sent.isNotEmpty() && it.sent.all { part -> part == 'Y' }))
+            val currentProof = resolveSentDispatch(freshSent, recipient)
+            when (initialProof) {
+                is MmsSentDispatchProof.Result.Exact -> {
+                    val exact = (currentProof as? MmsSentDispatchProof.Result.Exact)?.attempt
+                        ?: return@withTransaction false
+                    if (exact.messageId != current.id || !MmsSentDispatchProof.sameAttempt(initialProof.attempt, exact) ||
+                        !MmsSentDispatchProof.ownsCurrent(exact, current.dispatchToken)) return@withTransaction false
                 }
-            ) return@withTransaction false
+                MmsSentDispatchProof.Result.NoLedger -> {
+                    // A legacy claim must not override a newly recorded or
+                    // ambiguous modern owner. Re-read any prior attempts too.
+                    if (currentProof != MmsSentDispatchProof.Result.NoLedger ||
+                        db.dispatches().forMessage(current.id).isNotEmpty()) return@withTransaction false
+                }
+                MmsSentDispatchProof.Result.Refused -> return@withTransaction false
+            }
             val mayUpdateQueue = current.status != MsgStatus.SENDING
             if (targets.size == 1) {
                 if (!mayUpdateQueue) return@withTransaction false
@@ -3290,7 +3327,7 @@ class Repo private constructor(private val context: Context) {
                 resolver.update(ProviderMessageIdentity.uri(true, indId),
                     ContentValues().apply { put("read", 1) }, where, args)
             }
-            refreshAndPing(message.convoId)
+            messageCommitted(message.convoId)
         }
     }
 
