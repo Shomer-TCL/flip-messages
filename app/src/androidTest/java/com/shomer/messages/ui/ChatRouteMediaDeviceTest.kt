@@ -111,7 +111,7 @@ class ChatRouteMediaDeviceTest {
             ?.startsWith(name) == true && image != null && image.isShown && image.drawable != null }
     }
 
-    @Test fun singleChatRouteAndMediaSurviveConcurrentLocalState() = runBlocking {
+    @Test fun singleChatRouteAndMediaSurviveConcurrentLocalState(): Unit = runBlocking {
         assertTrue("Synthetic Android11 emulator only", Build.VERSION.SDK_INT == 30 &&
             (Build.HARDWARE == "ranchu" || Build.HARDWARE == "goldfish" ||
                 Build.FINGERPRINT.contains("generic") || Build.MODEL.contains("sdk_gphone", true)))
