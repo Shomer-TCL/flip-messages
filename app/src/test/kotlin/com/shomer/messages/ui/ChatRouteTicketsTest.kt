@@ -88,4 +88,33 @@ class ChatRouteTicketsTest {
         assertTrue(open.indexOf("prepareTaskForChatNavigation") < open.indexOf("from.startActivity(threadIntent"))
     }
 
+
+    @Test fun resumeRestoresOnlyActualAuthorizedComposerOwnershipWithoutMovingViewport() {
+        val path = "src/main/kotlin/com/shomer/messages/ui/ThreadActivity.kt"
+        val source = listOf(java.io.File(path), java.io.File("app/$path")).first { it.isFile }.readText()
+        val owns = source.substringAfter("private fun ownsComposerFocus()").substringBefore("private fun restoreAuthorizedComposerFocus()")
+        assertTrue(owns.contains("composeMode && draftEditable && !submitting"))
+        assertTrue(owns.contains("!selecting && convo?.filtered == false"))
+        assertTrue(owns.contains("binding.composeInput.isShown"))
+        assertTrue(owns.contains("binding.composeInput.isEnabled && binding.composeInput.hasFocus()"))
+        val pause = source.substringAfter("override fun onPause()").substringBefore("private fun attachTouchDateBubble()")
+        assertTrue(pause.indexOf("val ownedComposer = ownsComposerFocus()") < pause.indexOf("super.onPause()"))
+        assertTrue(pause.contains("pausedComposerOwned = ownedComposer"))
+        val resume = source.substringAfter("override fun onResume()").substringBefore("override fun onPause()")
+        assertTrue(resume.indexOf("applyComposerPolicy(it)") < resume.indexOf("pendingResumeComposerFocus = focusTicket"))
+        assertTrue(resume.contains("focusTicket.generation == resumeFocusGeneration && focusTicket.navigation == viewportNavigation"))
+        val restore = source.substringAfter("private fun restoreAuthorizedComposerFocus()").substringBefore("private var replySelection")
+        assertTrue(restore.contains("ticket.generation != resumeFocusGeneration || ticket.navigation != viewportNavigation"))
+        assertTrue(restore.contains("convo?.filtered != false"))
+        assertTrue(restore.contains("!hasWindowFocus()"))
+        assertTrue(restore.contains("Lifecycle.State.RESUMED"))
+        assertTrue(restore.lastIndexOf("pendingResumeComposerFocus = null") < restore.indexOf("binding.composeInput.requestFocus()"))
+        assertFalse(restore.contains("enterComposeMode()"))
+        assertFalse(restore.contains("viewportNavigation++"))
+        val touch = source.substringAfter("override fun dispatchTouchEvent(").substringBefore("override fun dispatchKeyEvent(")
+        val key = source.substringAfter("override fun dispatchKeyEvent(").substringBefore("override fun onGreenKey()")
+        assertTrue(touch.contains("ACTION_DOWN) cancelResumeComposerFocus()"))
+        assertTrue(key.contains("cancelResumeComposerFocus()"))
+    }
+
 }

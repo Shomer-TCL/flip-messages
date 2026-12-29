@@ -97,6 +97,7 @@ class ChatRouteMediaDeviceTest {
         val resumed: Boolean, val shown: Boolean, val inTouchMode: Boolean,
         val ids: List<Long>, val bound: List<String>, val focusedId: Long?,
         val focusViewId: Int?, val header: Boolean, val targetFocused: Boolean,
+        val composerShown: Boolean, val composerEnabled: Boolean, val composerFocused: Boolean,
     )
 
     private fun rowFocusState(thread: ThreadActivity, id: Long): RowFocusState = ui {
@@ -114,13 +115,15 @@ class ChatRouteMediaDeviceTest {
         val focusedId = list?.let { rv -> rv.focusedChild?.let { rv.getChildViewHolder(it).itemId } }
         val focusView = thread.currentFocus
         val target = list?.findViewHolderForItemId(id)?.itemView
+        val composer = thread.findViewById<EditText>(R.id.composeInput)
         RowFocusState(resumed() === thread, list?.isShown == true,
             thread.window.decorView.isInTouchMode, ids, bound, focusedId,
             focusView?.id, focusView?.id == R.id.btnBack || focusView?.id == R.id.btnOverflow,
-            focusedId == id && target?.isShown == true && target.hasFocus())
+            focusedId == id && target?.isShown == true && target.hasFocus(),
+            composer?.isShown == true, composer?.isEnabled == true, composer?.hasFocus() == true)
     }
 
-    private fun focusExactRow(thread: ThreadActivity, id: Long, fromComposer: Boolean = false) {
+    private fun focusExactRow(thread: ThreadActivity, id: Long) {
         // The row deliberately is not focusable in touch mode. Do not bypass
         // the real compose->scroll boundary with requestFocus() or a click.
         // First prove exact adapter membership, then use physical D-pad only.
@@ -134,11 +137,6 @@ class ChatRouteMediaDeviceTest {
         assertTrue("Exact synthetic row absent or window unavailable: target=$id state=$state",
             state.resumed && state.shown && id in state.ids)
 
-        if (fromComposer) {
-            await("thread composer owns focus before entering scroll mode") {
-                thread.findViewById<EditText>(R.id.composeInput)?.takeIf { it.hasFocus() && it.isShown }
-            }
-        }
         val actions = mutableListOf<String>()
         val focusDeadline = SystemClock.uptimeMillis() + 35_000
         var presses = 0
@@ -165,6 +163,40 @@ class ChatRouteMediaDeviceTest {
         assertTrue("Physical D-pad did not focus exact synthetic row $id after $presses keys: " +
             "last=$state actions=$actions",
             state.targetFocused && state.resumed && state.shown && !state.inTouchMode)
+    }
+
+    private fun composerOwnsFocus(state: RowFocusState) = state.resumed && state.shown &&
+        !state.inTouchMode && state.composerShown && state.composerEnabled && state.composerFocused
+
+    private fun focusComposerFromNewestRow(thread: ThreadActivity, newestId: Long) {
+        focusExactRow(thread, newestId)
+        val actions = mutableListOf<String>()
+        val until = SystemClock.uptimeMillis() + 35_000
+        var state = rowFocusState(thread, newestId)
+        val before = state
+        while (!composerOwnsFocus(state) && actions.size < 20 && SystemClock.uptimeMillis() < until) {
+            assertTrue("Lost exact newest row/window before reaching composer: before=$before last=$state actions=$actions",
+                state.resumed && state.shown && newestId in state.ids &&
+                    (state.focusedId == newestId || state.composerFocused))
+            actions.add("press DPAD_DOWN: $state")
+            key(KeyEvent.KEYCODE_DPAD_DOWN)
+            SystemClock.sleep(300)
+            state = rowFocusState(thread, newestId)
+        }
+        assertTrue("Physical Down did not reach the exact composer: before=$before last=$state actions=$actions",
+            composerOwnsFocus(state))
+    }
+
+    private fun verifyComposerRemainsFocused(thread: ThreadActivity, target: Long, before: RowFocusState) {
+        val until = SystemClock.uptimeMillis() + 35_000
+        var state = rowFocusState(thread, target)
+        val first = state
+        while (!composerOwnsFocus(state) && SystemClock.uptimeMillis() < until) {
+            SystemClock.sleep(100)
+            state = rowFocusState(thread, target)
+        }
+        assertTrue("Same-route notification failed to restore actual composer ownership: " +
+            "before=$before initial=$first last=$state", composerOwnsFocus(state))
     }
 
     private fun viewerNamed(name: String): MediaViewerActivity = await("exact image decoded") {
@@ -225,11 +257,19 @@ class ChatRouteMediaDeviceTest {
             start(MainActivity::class.java)
             open(main(), ChatRoute(a, atBox = true))
             val original = thread(a)
+            // Establish actual non-touch composer focus with the physical
+            // navigation boundary, rather than assuming the launch intent
+            // or a direct requestFocus made the editor own the keypad.
+            focusComposerFromNewestRow(original, pendingMessage)
+            val beforeNotification = rowFocusState(original, pendingMessage)
+            assertTrue("Real composer ownership before same-chat notification: $beforeNotification",
+                composerOwnsFocus(beforeNotification))
             start(NotificationOpenActivity::class.java) { putExtra("convo_id", a) }
             SystemClock.sleep(700) // let the transient notification activity deliver its route
             await("same chat resumes actual existing activity") {
                 (resumed() as? ThreadActivity)?.takeIf { it === original && threads().size == 1 }
             }
+            verifyComposerRemainsFocused(original, pendingMessage, beforeNotification)
 
             // Assert the actual rendered held-transfer row, not merely the
             // seeded database flag, before opening a different local media row.
@@ -248,7 +288,7 @@ class ChatRouteMediaDeviceTest {
                     it.isShown && it.text.toString() == original.getString(R.string.mms_downloading)
                 }
             }
-            focusExactRow(original, aMessage, fromComposer = true)
+            focusExactRow(original, aMessage)
             key(KeyEvent.KEYCODE_DPAD_CENTER)
             val viewer = viewerNamed("synthetic-a.png")
             key(KeyEvent.KEYCODE_DPAD_CENTER)

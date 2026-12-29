@@ -102,6 +102,36 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private val boundaryJumpPress = ThreadBoundaryJumpPress()
     private var pendingRestoredViewport: SavedThreadViewport? = null
     private var composeMode = true
+    private data class ResumeComposerFocus(val generation: Long, val navigation: Long)
+    private var resumeFocusGeneration = 0L
+    private var pausedComposerOwned = false
+    private var pendingResumeComposerFocus: ResumeComposerFocus? = null
+
+    private fun cancelResumeComposerFocus() {
+        ++resumeFocusGeneration
+        pausedComposerOwned = false
+        pendingResumeComposerFocus = null
+    }
+
+    private fun ownsComposerFocus(): Boolean = composeMode && draftEditable && !submitting &&
+        !selecting && convo?.filtered == false && binding.composeInput.isShown &&
+        binding.composeInput.isEnabled && binding.composeInput.hasFocus()
+
+    private fun restoreAuthorizedComposerFocus() {
+        val ticket = pendingResumeComposerFocus ?: return
+        if (ticket.generation != resumeFocusGeneration || ticket.navigation != viewportNavigation ||
+            !composeMode || selecting || submitting || !draftEditable || convo?.filtered != false ||
+            !binding.composeInput.isShown || !binding.composeInput.isEnabled || isFinishing || isDestroyed) {
+            pendingResumeComposerFocus = null
+            return
+        }
+        if (!threadShown || !hasWindowFocus() || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        pendingResumeComposerFocus = null
+        // The prior exact input already owned the editor. Do not change the
+        // viewport, selection or pending route merely to repair Android focus.
+        binding.composeInput.requestFocus()
+    }
+
     private var replySelection: Pair<Int, Int>? = null
     /** staged attachments: (path, mime, displayName) — sent together with the next Send */
     private val pendingAttachments = ArrayList<Triple<String, String, String>>()
@@ -401,6 +431,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         if (route.conversation != convoId || !ChatNavigation.canonical(intent) ||
             !ChatNavigation.current(intent)) return
         if (route.secureSource) privacy.update(true)
+        if (route.targetMessage > 0 || route.atBox || route.shareToken != null) cancelResumeComposerFocus()
         if (route.shareToken != null) {
             val c = convo
             if (c != null && !c.filtered) applySharedContent(c, route.shareToken)
@@ -461,6 +492,11 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     override fun onResume() {
         super.onResume()
         visibleConvoId = convoId
+        // Hiding the compose bar while checking fresh policy can evict its
+        // input focus. Only a genuinely owned pre-pause editor may get it back.
+        val restoreComposer = pausedComposerOwned
+        cancelResumeComposerFocus()
+        val focusTicket = if (restoreComposer) ResumeComposerFocus(resumeFocusGeneration, viewportNavigation) else null
         // the mute / blocked / vibrate state can be changed from the list or
         // this thread's own menu — re-read it so the top-bar badge is current
         binding.composeBar.visibility = View.GONE
@@ -471,6 +507,12 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 if (!canViewFilteredThread(it)) return@launch
                 applyComposerPolicy(it)
                 updateNotifStatusIcon(it)
+                if (focusTicket != null && !it.filtered && convo?.filtered == false && draftEditable &&
+                    focusTicket.generation == resumeFocusGeneration && focusTicket.navigation == viewportNavigation) {
+                    pendingResumeComposerFocus = focusTicket
+                    restoreAuthorizedComposerFocus()
+                    binding.root.post { restoreAuthorizedComposerFocus() }
+                }
             }
         }
         applyTopBarSymbols()
@@ -488,6 +530,9 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     override fun onPause() {
+        val ownedComposer = ownsComposerFocus()
+        cancelResumeComposerFocus()
+        pausedComposerOwned = ownedComposer
         boundaryJumpPress.cancel()
         viewportNavigation++
         holdToRecord.cancel()
@@ -541,6 +586,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     // ============================== bulk selection ==============================
 
     private fun enterSelection(first: MessageRow) {
+        cancelResumeComposerFocus()
         selecting = true
         selectedIds.clear()
         selectedIds.add(first.msg.id)
@@ -973,6 +1019,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         // may suspend; old body/attachment buttons must not remain actionable.
         val livePolicy = c.filtered to c.walled
         if (publishedWindowPolicy?.let { it != livePolicy } == true) {
+            cancelResumeComposerFocus()
             publishedWindowPolicy = null
             binding.msgList.visibility = View.INVISIBLE
             binding.emptyLabel.visibility = View.GONE
@@ -1012,6 +1059,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         val changed = composerPolicyBlocked != c.filtered
         composerPolicyBlocked = c.filtered
         if (c.filtered) {
+            cancelResumeComposerFocus()
             if (changed && draftLoaded && !submitting) saveDraft()
             holdToRecord.cancel()
             composeMode = false
@@ -1357,6 +1405,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private var pendingRoute: PendingRoute? = null
 
     private fun requestRoute(targetMessageId: Long, atBox: Boolean) {
+        cancelResumeComposerFocus()
         viewportNavigation++
         scroller?.cancelPendingFocus()
         pendingRoute = PendingRoute(targetMessageId, atBox, viewportNavigation)
@@ -1861,6 +1910,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             (binding.msgList.focusedChild?.let(binding.msgList::getChildViewHolder) as? MessageAdapter.VH)?.cancelPress?.invoke()
             holdToRecord.cancel()
         } else {
+            restoreAuthorizedComposerFocus()
             scheduleMarkRead()
             // The text just written can be stored before this screen is in front; ask then.
         }
@@ -1970,8 +2020,14 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         else -> false
     }
 
+    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) cancelResumeComposerFocus()
+        return super.dispatchTouchEvent(event)
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
+            cancelResumeComposerFocus()
             if (event.repeatCount == 0) boundaryJumpPress.cancel()
             val repeatedBoundaryKey = event.repeatCount > 0 &&
                 (event.keyCode == KeyEvent.KEYCODE_1 || event.keyCode == KeyEvent.KEYCODE_7)
@@ -2184,6 +2240,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         if (text.isBlank() && pendingAttachments.isEmpty() && stagingJob?.isActive != true) return
         val expected = draftBaseline ?: return
         val submitNavigation = viewportNavigation
+        cancelResumeComposerFocus()
         submitting = true
         binding.composeInput.isEnabled = false
         lifecycleScope.launch {
@@ -2299,6 +2356,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             DsmsToast.makeText(this, R.string.thread_share_waiting_draft, Toast.LENGTH_LONG).show()
             return
         }
+        cancelResumeComposerFocus()
         submitting = true
         binding.composeInput.isEnabled = false
         lifecycleScope.launch {
