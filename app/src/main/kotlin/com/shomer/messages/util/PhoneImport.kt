@@ -153,8 +153,7 @@ object PhoneImport {
     }
 
     private fun openApp(ctx: Context): PendingIntent {
-        val i = Intent(ctx, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val i = com.shomer.messages.notify.NotificationOpenActivity.homeIntent(ctx)
         val f = if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0
         return PendingIntent.getActivity(ctx, NOTIF_ID, i, f or PendingIntent.FLAG_UPDATE_CURRENT)
     }

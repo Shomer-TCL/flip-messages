@@ -56,7 +56,6 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         const val EXTRA_FROM_ALERT = "from_alert"
         /** Opened to write to this number: land in the text box even when messages are waiting to be read. */
         const val EXTRA_AT_BOX = "at_box"
-        private val openThreads = mutableSetOf<ThreadActivity>()
         /** Pause between forwarded messages (and between chats). */
         const val FORWARD_GAP_MS = 1000L
         private const val REQ_CHAT_BG = 207
@@ -139,12 +138,30 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         setContentView(binding.root)
         repo = Repo.get(this)
         convoId = intent.getLongExtra(EXTRA_CONVO_ID, -1L)
-        if (intent.getBooleanExtra(EXTRA_AT_BOX, false)) closeOlderCopies()
-        openThreads.add(this)
         if (convoId <= 0) { finish(); return }
+        // Legacy root/direct routes from an older task or PendingIntent must
+        // rejoin the one inbox-owned chat rather than stack another copy.
+        if (!ChatNavigation.canonical(intent) && !ChatNavigation.inspection(intent)) {
+            val route = ChatNavigation.fromIntent(intent)
+            lifecycleScope.launch {
+                try {
+                    if (com.shomer.messages.data.DatabaseRecovery.ready(this@ThreadActivity)) {
+                        val c = repo.db.conversations().byId(route.conversation)
+                        if (c != null && (!c.hidden || route.secureSource)) {
+                            ChatNavigation.open(this@ThreadActivity, route)
+                        }
+                    }
+                } finally { finish() }
+            }
+            return
+        }
+        if (savedInstanceState == null && !ChatNavigation.current(intent)) {
+            finish()
+            return
+        }
+        ChatNavigation.threadCreated(this)
         filteredAccess = FilteredThreadAccess.consume(convoId, intent.getStringExtra(FilteredThreadAccess.EXTRA))
         intent.removeExtra(FilteredThreadAccess.EXTRA)
-        if (intent.getBooleanExtra(EXTRA_FROM_ALERT, false)) ChatFromAlert.opened(this)
         lifecycleScope.launch {
             repo.db.conversations().observeHidden(convoId).collect { privacy.update(it) }
         }
@@ -214,8 +231,11 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         setHeaderFocusable(false)
         binding.btnBack.setOnClickListener { goBack() }
         binding.unreadChip.setOnClickListener {
-            binding.msgList.scrollToPosition((rows.size - 1).coerceAtLeast(0))
-            scheduleMarkRead()
+            if (hasMoreNewer) requestRoute(-1L, atBox = true)
+            else {
+                binding.msgList.scrollToPosition((rows.size - 1).coerceAtLeast(0))
+                scheduleMarkRead()
+            }
         }
         binding.msgList.addOnScrollListener(object : androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(rv: androidx.recyclerview.widget.RecyclerView, newState: Int) {
@@ -367,9 +387,29 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
     }
 
-    /** This chat was left open earlier and is now opened again by a number: its draft is saved, one screen is enough. */
-    private fun closeOlderCopies() = openThreads.toList().forEach {
-        if (it.convoId == convoId && it.prepareForNavigation()) it.finish()
+    internal fun navigationConversation(): Long = convoId
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val route = ChatNavigation.fromIntent(intent)
+        // Never retarget a live editor to a different identity. A different
+        // chat always enters through Main with a new editor owner.
+        if (route.conversation != convoId || !ChatNavigation.canonical(intent) ||
+            !ChatNavigation.current(intent)) return
+        if (route.secureSource) privacy.update(true)
+        if (route.shareToken != null) {
+            val c = convo
+            if (c != null && !c.filtered) applySharedContent(c, route.shareToken)
+            else if (c == null) {
+                // The initial coroutine will consume the latest private
+                // share token after its destination projection is available.
+                setIntent(intent)
+            }
+        }
+        if (route.targetMessage > 0 || route.atBox) {
+            if (!initialViewportQueued) setIntent(intent)
+            else requestRoute(route.targetMessage, route.atBox)
+        }
     }
 
     override fun onStart() {
@@ -1095,7 +1135,10 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     /** Opened straight into this thread (notification, dialer)? Back should
      *  land on the conversation list, not exit the app. */
     private fun goBack() {
-        if (!prepareForNavigation()) return
+        if (!prepareForNavigation()) {
+            DsmsToast.makeText(this, R.string.chat_navigation_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
         viewportNavigation++
         scroller?.cancelPendingFocus()
         if (isTaskRoot) {
@@ -1779,7 +1822,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     }
 
     override fun onDestroy() {
-        openThreads.remove(this)
+        ChatNavigation.threadDestroyed(this)
         if (isFinishing) cameraCapture.abandon(this)
         draftRunnable?.let(draftHandler::removeCallbacks)
         holdToRecord.cancel()
@@ -2086,8 +2129,9 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private fun send() = submitDraft(null)
 
     private fun submitDraft(scheduleAt: Long?) {
-        if (submitting || !draftEditable || convo == null) return
-        if (convo?.filtered == true) {
+        if (submitting || !draftEditable) return
+        val submittedConversation = convo ?: return
+        if (submittedConversation.filtered) {
             DsmsToast.makeText(this, R.string.send_chat_filtered, Toast.LENGTH_LONG).show()
             return
         }
@@ -2100,6 +2144,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         lifecycleScope.launch {
             var replacements = emptyList<Triple<String, String, String>>()
             var ownershipTransferred = false
+            var acceptedMessageId: Long? = null
             try {
                 stagingJob?.join()
                 val attachments = pendingAttachments.toList()
@@ -2107,14 +2152,15 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                     DsmsToast.makeText(this@ThreadActivity, R.string.schedule_needs_text, Toast.LENGTH_SHORT).show()
                     return@launch
                 }
-                val ready = if (attachments.isNotEmpty() && !com.shomer.messages.data.NotesChat.isNotes(convo)) {
+                val ready = if (attachments.isNotEmpty() &&
+                    !com.shomer.messages.data.NotesChat.isNotes(submittedConversation)) {
                     offerVideoCutIfNeeded(text, attachments) ?: return@launch
                 } else attachments
                 val original = attachments.mapTo(HashSet()) { it.first }
                 replacements = ready.filterNot { it.first in original }
                 val submitted = liveDraft(expected, ready).copy(text = text)
-                val state = ForwardHandoff.State(text, ready, convo?.addressList().orEmpty(), "", convo?.groupMode ?: 0,
-                    submitted.start, submitted.end)
+                val state = ForwardHandoff.State(text, ready, submittedConversation.addressList(), "",
+                    submittedConversation.groupMode, submitted.start, submitted.end)
                 val result = withContext(NonCancellable + kotlinx.coroutines.Dispatchers.IO) {
                     // First make the exact editor durable, even if checkpoint creation
                     // later fails or Android kills the process before local admission.
@@ -2130,7 +2176,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 // local queue admission is rejected or cannot be confirmed.
                 ownershipTransferred = true
                 if (result.acceptedId != null) {
-                    acceptedLocalSend(convoId, result.acceptedId, submitNavigation)
+                    acceptedMessageId = result.acceptedId
                     com.shomer.messages.util.ClipboardGuard.clearIfStillPasted(applicationContext)
                 }
                 // Only install the exact owned outcome. A concurrent editor's
@@ -2156,7 +2202,13 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 binding.composeInput.isEnabled = draftEditable
                 binding.btnSend.isEnabled = draftEditable
                 binding.btnAttach.isEnabled = draftEditable
-                if (draftEditable && threadShown && hasWindowFocus() && viewportNavigation == submitNavigation && composeMode) enterComposeMode()
+                val ownsViewport = viewportNavigation == submitNavigation
+                if (draftEditable && threadShown && hasWindowFocus() && ownsViewport && composeMode) enterComposeMode()
+                // Focus restoration itself advances the viewport token.
+                // Only a user navigation (not our own focus repair) may
+                // supersede the exact accepted local receipt route.
+                acceptedMessageId?.let { acceptedLocalSend(convoId, it,
+                    if (ownsViewport) viewportNavigation else submitNavigation) }
             }
         }
     }
@@ -2604,21 +2656,19 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         if (selecting) { toggleSelected(row); return }
         val navigation = viewportNavigation
         lifecycleScope.launch {
-            val live = repo.db.messages().visibleById(convoId, row.msg.id)
+            // One fresh projection, not two full-row comparisons: delivery
+            // ticks/read flags between queries must not swallow a media tap.
+            val current = currentVisibleRow(row)
             if (navigation != viewportNavigation || !hasWindowFocus()) return@launch
-            if (live == null) {
-                DsmsToast.makeText(this@ThreadActivity, R.string.thread_message_unavailable, Toast.LENGTH_SHORT).show()
-            } else {
-                val current = currentVisibleRow(row, live)
-                if (current != null && navigation == viewportNavigation && hasWindowFocus()) pressVisibleMessage(current)
-            }
+            if (current == null) DsmsToast.makeText(this@ThreadActivity,
+                R.string.thread_message_unavailable, Toast.LENGTH_SHORT).show()
+            else pressVisibleMessage(current)
         }
     }
 
-    private suspend fun currentVisibleRow(row: MessageRow, observed: MessageEntity? = null): MessageRow? =
+    private suspend fun currentVisibleRow(row: MessageRow): MessageRow? =
         repo.db.withTransaction {
             val live = repo.db.messages().visibleById(convoId, row.msg.id) ?: return@withTransaction null
-            if (observed != null && live != observed) return@withTransaction null
             val parts = repo.db.parts().visibleByMessages(listOf(live.id))
             val elements = repo.db.elements().visibleByMessages(listOf(live.id))
             row.copy(msg = live, parts = parts, elements = elements,
@@ -2627,6 +2677,13 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     private fun pressVisibleMessage(row: MessageRow) {
         val m = row.msg
+        // A complete local attachment is independent of its carrier's
+        // delivery state. Retry, cancel and receipt details remain in Menu.
+        if (row.parts.isNotEmpty()) {
+            if (row.parts.size > 1 || hasLongText(row)) chooseAttachment(row)
+            else openAttachment(row, 0)
+            return
+        }
         when (m.status) {
             MsgStatus.FAILED, MsgStatus.RETRYING -> {
                 val waiting = m.status == MsgStatus.RETRYING
@@ -2679,25 +2736,17 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
                 return
             }
         }
-        val stub = com.shomer.messages.data.MmsStub.decode(m.body)
         when {
-            stub != null -> {
+            com.shomer.messages.data.MmsStub.isStub(m.body) -> {
                 lifecycleScope.launch {
                     val ok = withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        com.shomer.messages.sms.MmsPushReceiver.fetch(applicationContext, m.telephonyId, stub)
+                        com.shomer.messages.sms.MmsPushReceiver.fetch(applicationContext, m.telephonyId, m.providerFingerprint)
                     }
                     DsmsToast.makeText(this@ThreadActivity,
                         if (ok) R.string.mms_downloading else R.string.mms_download_unavailable,
                         Toast.LENGTH_SHORT).show()
                 }
             }
-            // one attachment (and no long text) opens
-            // straight away (a picture/video full screen). Several
-            // attachments, or long text with attachments, show a pick list
-            // with sharp thumbnails (+ "Read text" for the long text).
-            row.parts.size > 1 || (row.parts.isNotEmpty() && hasLongText(row)) ->
-                chooseAttachment(row)
-            row.parts.isNotEmpty() -> openAttachment(row, 0)
             // a long text opens the full-screen reader; OK inside
             // it still offers the links/numbers
             row.parts.isEmpty() && isLongRow(row) -> LongTextReader.show(
@@ -2732,8 +2781,7 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
     private fun messageNumber(number: String) {
         lifecycleScope.launch {
             val c = repo.getOrCreateConversation(listOf(number))
-            startActivity(Intent(this@ThreadActivity, ThreadActivity::class.java)
-                .putExtra(EXTRA_CONVO_ID, c.id))
+            ChatNavigation.open(this@ThreadActivity, ChatRoute(c.id, atBox = true))
         }
     }
 
@@ -2752,8 +2800,12 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         mimeOverride: String? = null
     ) {
         lifecycleScope.launch {
-            val part = visibleAttachment(candidate) ?: return@launch
-            openVisiblePartExternally(part, mimeOverride ?: part.mimeType)
+            val navigation = viewportNavigation
+            val part = VisibleAttachment.load(applicationContext, repo, convoId, candidate)
+            if (navigation != viewportNavigation || !hasWindowFocus() || isFinishing) return@launch
+            if (part == null) DsmsToast.makeText(this@ThreadActivity, R.string.thread_attachment_unavailable,
+                Toast.LENGTH_SHORT).show()
+            else openVisiblePartExternally(part, mimeOverride ?: part.mimeType)
         }
     }
 
@@ -2953,8 +3005,15 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         val candidate = row.parts.getOrNull(index) ?: return
         val navigation = viewportNavigation
         lifecycleScope.launch {
-            val part = visibleAttachment(candidate) ?: return@launch
-            if (navigation == viewportNavigation && !isFinishing) openVisibleAttachment(part)
+            val visible = visibleAttachment(candidate) ?: return@launch
+            // A visual viewer can show precise loading/error/retry state.
+            // Audio and external actions must first acquire complete bytes.
+            val part = if (visible.isImage() || visible.isVideo()) visible
+                else VisibleAttachment.load(applicationContext, repo, convoId, visible)
+            if (navigation != viewportNavigation || !hasWindowFocus() || isFinishing) return@launch
+            if (part == null) DsmsToast.makeText(this@ThreadActivity, R.string.thread_attachment_unavailable,
+                Toast.LENGTH_SHORT).show()
+            else openVisibleAttachment(part)
         }
     }
 
@@ -3066,10 +3125,19 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
         }
         items += getString(R.string.forward) to { forward(row) }
         items += getString(R.string.remind_me) to { remindAbout(row) }
-        if (row.parts.size > 1) {
-            items += getString(R.string.attachments_n, row.parts.size) to { chooseAttachment(row) }
+        if (m.status == MsgStatus.SEND_UNCONFIRMED) {
+            items += getString(R.string.message_options) to {
+                DsmsAlertBuilder(this).setMessage(R.string.send_unconfirmed_explanation)
+                    .setPositiveButton(android.R.string.ok, null).show()
+            }
         }
         if (row.parts.isNotEmpty()) {
+            val openLabel = if (row.parts.size > 1) getString(R.string.attachments_n, row.parts.size)
+                else getString(R.string.open)
+            items += openLabel to {
+                if (row.parts.size > 1) chooseAttachment(row) else openAttachment(row, 0)
+            }
+
             // already saves every part; the label just owns up to it now
             items += getString(
                 if (row.parts.size > 1) R.string.save_all_attachments else R.string.save_attachment
@@ -3319,7 +3387,11 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
 
     private fun savePart(candidate: com.shomer.messages.data.PartEntity) {
         lifecycleScope.launch {
-            val part = visibleAttachment(candidate) ?: return@launch
+            val part = VisibleAttachment.load(applicationContext, repo, convoId, candidate)
+            if (part == null) {
+                DsmsToast.makeText(this@ThreadActivity, R.string.thread_attachment_unavailable, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
             val loc = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Saver.save(this@ThreadActivity, File(part.filePath), part.fileName, part.mimeType) }
             com.shomer.messages.ui.DsmsToast.makeText(
                 this@ThreadActivity,

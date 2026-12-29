@@ -24,7 +24,11 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import com.shomer.messages.R
-import java.util.concurrent.Executors
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
 import coil.load
 import coil.dispose
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -46,14 +50,19 @@ import kotlinx.coroutines.asCoroutineDispatcher
  */
 object MediaPickerDialog {
 
-    private class Item(val id: Long, val video: Boolean, val durationMs: Long) {
+    private class Item(val id: Long, val video: Boolean, val durationMs: Long, val modified: Long?) {
         val uri: Uri get() = ContentUris.withAppendedId(
             if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
             else MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
     }
 
-    private val pool = Executors.newFixedThreadPool(2)
-    private val thumbnailDispatcher = pool.asCoroutineDispatcher()
+    private const val PAGE_SIZE = 250
+    private val queries = ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS,
+        ArrayBlockingQueue(4))
+    private val thumbnails = ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS,
+        ArrayBlockingQueue(24)) // Coil cancels rejected stale decode work.
+    private val thumbnailDispatcher = thumbnails.asCoroutineDispatcher()
+    private data class Page(val items: List<Item>, val more: Boolean)
     private val main = Handler(Looper.getMainLooper())
 
     fun show(
@@ -84,6 +93,13 @@ object MediaPickerDialog {
         var generation = 0
         val activation = MediaPickerActivation()
         var querySignal: android.os.CancellationSignal? = null
+        var queryFuture: Future<*>? = null
+        fun cancelQuery() {
+            querySignal?.cancel()
+            queryFuture?.cancel(true)
+            (queryFuture as? Runnable)?.let(queries::remove)
+            queryFuture = null
+        }
 
         // 2 columns (was 3): bigger thumbnails on the 240px-wide screen
         val cell = (activity.resources.displayMetrics.widthPixels - dp(activity, 8)) / 2
@@ -263,33 +279,67 @@ object MediaPickerDialog {
         }
 
         var readFailed = false
+        var hasMore = false
+        var pageLoading = false
+
+        fun requestPage(video: Boolean, gen: Int, after: Item?) {
+            if (pageLoading) return
+            pageLoading = true
+            val signal = android.os.CancellationSignal().also { querySignal = it }
+            queryFuture = try { queries.submit(Runnable {
+                if (signal.isCanceled) return@Runnable
+                val page = query(activity, video, signal, after)
+                main.post {
+                    if (gen != generation || signal.isCanceled || !panel.dialog.isShowing) return@post
+                    pageLoading = false
+                    readFailed = page == null
+                    if (page == null) {
+                        empty.visibility = View.VISIBLE
+                        empty.text = activity.getString(R.string.media_read_error)
+                        return@post
+                    }
+                    hasMore = page.more
+                    // Append IDs only; existing physical cells still own the
+                    // same selection. Provider insertions cannot duplicate them.
+                    val seen = items.mapTo(HashSet()) { it.id }
+                    items = if (after == null) page.items else items + page.items.filter { seen.add(it.id) }
+                    adapter.notifyDataSetChanged()
+                    if (items.isEmpty()) {
+                        empty.visibility = View.VISIBLE
+                        empty.text = activity.getString(
+                            if (video) R.string.media_no_videos else R.string.media_no_photos)
+                    } else empty.visibility = View.GONE
+                }
+            }) } catch (_: RejectedExecutionException) {
+                pageLoading = false
+                readFailed = true
+                empty.visibility = View.VISIBLE
+                empty.text = activity.getString(R.string.media_read_error)
+                null
+            }
+        }
+
         fun load(video: Boolean) {
             activation.clear()
             tabShortcut.clear()
             readFailed = false
             videoTab = video; styleTabs()
             val gen = ++generation
-            querySignal?.cancel()
-            val signal = android.os.CancellationSignal().also { querySignal = it }
+            cancelQuery()
+            pageLoading = false
+            hasMore = false
             empty.visibility = View.VISIBLE; empty.text = activity.getString(R.string.media_loading)
             items = emptyList(); adapter.notifyDataSetChanged()
-            pool.execute {
-                if (signal.isCanceled) return@execute
-                val list = query(activity, video, signal)
-                main.post {
-                    if (gen != generation) return@post
-                    readFailed = list == null
-                    items = list.orEmpty()
-                    adapter.notifyDataSetChanged()
-                    if (list == null) {
-                        empty.text = activity.getString(R.string.media_read_error)
-                    } else if (list.isEmpty()) {
-                        empty.text = activity.getString(
-                            if (video) R.string.media_no_videos else R.string.media_no_photos)
-                    } else empty.visibility = View.GONE
-                }
-            }
+            requestPage(video, gen, null)
         }
+
+        grid.setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
+            override fun onScrollStateChanged(view: android.widget.AbsListView?, state: Int) {}
+            override fun onScroll(view: android.widget.AbsListView?, first: Int, visible: Int, total: Int) {
+                if (hasMore && !readFailed && total > 0 && first + visible >= total - 12)
+                    items.lastOrNull()?.let { requestPage(videoTab, generation, it) }
+            }
+        })
 
         photosTab.setOnClickListener { if (videoTab || (readFailed && panel.dialog.isShowing)) load(false) }
         videosTab.setOnClickListener { if (!videoTab || (readFailed && panel.dialog.isShowing)) load(true) }
@@ -412,29 +462,38 @@ object MediaPickerDialog {
         d.setOnDismissListener {
             activation.clear()
             tabShortcut.clear()
-            generation++; querySignal?.cancel()
+            generation++; cancelQuery()
             for (i in 0 until grid.childCount) (grid.getChildAt(i) as? ViewGroup)?.getChildAt(0)?.let { (it as? ImageView)?.dispose() }
         }   // drop late loads
         panel.show()
         load(false)
     }
 
-    private fun query(activity: Activity, video: Boolean, signal: android.os.CancellationSignal): List<Item>? {
-        val out = ArrayList<Item>()
+    private fun query(activity: Activity, video: Boolean, signal: android.os.CancellationSignal,
+                      after: Item?): Page? {
+        val out = ArrayList<Item>(PAGE_SIZE + 1)
         val uri = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        val proj = if (video) arrayOf(MediaStore.Video.Media._ID, MediaStore.Video.Media.DURATION)
-        else arrayOf(MediaStore.Images.Media._ID)
+        val id = MediaStore.MediaColumns._ID
+        val date = MediaStore.MediaColumns.DATE_MODIFIED
+        val proj = if (video) arrayOf(id, date, MediaStore.Video.Media.DURATION) else arrayOf(id, date)
+        val where = after?.let {
+            if (it.modified == null) "$date IS NULL AND $id < ?"
+            else "$date < ? OR ($date = ? AND $id < ?) OR $date IS NULL"
+        }
+        val args = after?.let {
+            if (it.modified == null) arrayOf(it.id.toString())
+            else arrayOf(it.modified.toString(), it.modified.toString(), it.id.toString())
+        }
         try {
-            activity.contentResolver.query(uri, proj, null, null,
-                // Verified TCL LocalAlbum.mOrderClause (both image/video buckets).
-                MediaStore.MediaColumns.DATE_MODIFIED + " DESC, " + MediaStore.MediaColumns._ID + " DESC", signal)?.use { c ->
-                while (!signal.isCanceled && c.moveToNext()) {
-                    out.add(Item(c.getLong(0), video, if (video) c.getLong(1) else 0L))
+            activity.contentResolver.query(uri, proj, where, args, "$date DESC, $id DESC", signal)?.use { c ->
+                while (!signal.isCanceled && out.size <= PAGE_SIZE && c.moveToNext()) {
+                    out.add(Item(c.getLong(0), video, if (video) c.getLong(2) else 0L,
+                        if (c.isNull(1)) null else c.getLong(1)))
                 }
             } ?: return null
         } catch (_: Exception) { return null }
-        return if (signal.isCanceled) null else out
+        return if (signal.isCanceled) null else Page(out.take(PAGE_SIZE), out.size > PAGE_SIZE)
     }
 
 }

@@ -5,6 +5,7 @@ import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
+import androidx.room.Embedded
 import androidx.room.Fts4
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -74,8 +75,13 @@ private const val VISIBLE_MESSAGE_COLUMNS = "id, convoId, address," +
 private const val VISIBLE_PARTS = "SELECT p.* FROM parts p JOIN messages m ON p.messageId = m.id " +
     "WHERE m.convoId = :convoId AND m.deletedAt IS NULL AND m.blockedByKeyword = 0 " +
     "AND $NOT_WALLED_LIST"
-private const val VISIBLE_MEDIA = VISIBLE_PARTS +
-    " AND (p.mimeType LIKE 'image/%' OR p.mimeType LIKE 'video/%')" +
+private const val MEDIA_VISIBILITY = " FROM parts p JOIN messages m ON p.messageId = m.id " +
+    "WHERE m.convoId = :convoId AND m.deletedAt IS NULL AND m.blockedByKeyword = 0 " +
+    "AND $NOT_WALLED_LIST AND (p.mimeType LIKE 'image/%' OR p.mimeType LIKE 'video/%')"
+private const val MEDIA_ROWS = "SELECT p.*,m.date AS mediaDate" + MEDIA_VISIBILITY
+private const val MEDIA_NEWER = " AND (m.date > :date OR (m.date = :date AND p.id > :id))"
+private const val MEDIA_OLDER = " AND (m.date < :date OR (m.date = :date AND p.id < :id))"
+private const val VISIBLE_MEDIA = "SELECT p.*" + MEDIA_VISIBILITY +
     " ORDER BY m.date DESC, p.id DESC"
 // A list entry may appear before its cached summary is refreshed. Never use
 // the unfiltered summary/draft in a code-only chat.
@@ -265,6 +271,9 @@ data class PartEntity(
     fun isVCard() = mimeType.contains("vcard") || fileName.endsWith(".vcf", true)
 }
 
+/** Projected media key; not another stored entity or a schema change. */
+data class MediaPartRow(@Embedded val part: PartEntity, val mediaDate: Long)
+
 @Entity(tableName = "elements", indices = [Index(value = ["messageId"])])
 data class ElementEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -340,6 +349,9 @@ interface ConversationDao {
 
     @Query("SELECT hidden FROM conversations WHERE id = :id")
     fun observeHidden(id: Long): kotlinx.coroutines.flow.Flow<Boolean?>
+
+    @Query("SELECT (filtered=0 AND walled=0) FROM conversations WHERE id=:id")
+    fun observeMediaAllowed(id: Long): kotlinx.coroutines.flow.Flow<Boolean?>
 
     @Query("SELECT * FROM conversations WHERE convoKey = :key")
     suspend fun byKey(key: String): ConversationEntity?
@@ -1070,6 +1082,24 @@ interface PartDao {
     // Visual media only, newest first (viewer: right = older, left = newer).
     @Query(VISIBLE_MEDIA)
     fun mediaForConvo(convoId: Long): kotlinx.coroutines.flow.Flow<List<PartEntity>>
+
+    @Query(MEDIA_ROWS + " AND p.id=:partId")
+    suspend fun mediaAnchor(convoId: Long, partId: Long): MediaPartRow?
+
+    @Query(MEDIA_ROWS + " ORDER BY m.date DESC,p.id DESC LIMIT 1")
+    suspend fun latestMedia(convoId: Long): MediaPartRow?
+
+    @Query(MEDIA_ROWS + MEDIA_NEWER + " ORDER BY m.date ASC,p.id ASC LIMIT :limit")
+    suspend fun newerMedia(convoId: Long, date: Long, id: Long, limit: Int): List<MediaPartRow>
+
+    @Query(MEDIA_ROWS + MEDIA_OLDER + " ORDER BY m.date DESC,p.id DESC LIMIT :limit")
+    suspend fun olderMedia(convoId: Long, date: Long, id: Long, limit: Int): List<MediaPartRow>
+
+    @Query("SELECT COUNT(*)" + MEDIA_VISIBILITY)
+    suspend fun mediaCount(convoId: Long): Int
+
+    @Query("SELECT COUNT(*)" + MEDIA_VISIBILITY + MEDIA_NEWER)
+    suspend fun countNewerMedia(convoId: Long, date: Long, id: Long): Int
 
     @Query(VISIBLE_PARTS + " AND p.id = :partId")
     suspend fun visiblePart(convoId: Long, partId: Long): PartEntity?

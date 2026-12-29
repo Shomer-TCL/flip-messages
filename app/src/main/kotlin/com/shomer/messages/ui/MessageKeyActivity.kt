@@ -23,8 +23,7 @@ class MessageKeyActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null && !frontAppOpensIt()) {
-            startActivity(Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            ChatNavigation.home(this)
         }
         finish()
     }

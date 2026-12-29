@@ -9,6 +9,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.RecyclerView
+import androidx.recyclerview.widget.DiffUtil
+import androidx.room.invalidationTrackerFlow
 import androidx.viewpager2.widget.ViewPager2
 import coil.dispose
 import coil.load
@@ -20,6 +22,8 @@ import com.shomer.messages.data.Repo
 import com.shomer.messages.databinding.ActivityMediaBinding
 import com.shomer.messages.databinding.ItemMediaPageBinding
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -54,6 +58,15 @@ class MediaViewerActivity : BaseActivity() {
     private lateinit var binding: ActivityMediaBinding
     private lateinit var repo: Repo
     private var parts: List<PartEntity> = emptyList()
+    private var mediaWindow = MediaWindow(emptyList(), 0, 0)
+    private var galleryJob: Job? = null
+    private var galleryGeneration = 0L
+    private var galleryExplicit = false
+    private var galleryDirty = false
+    private var selectedId = -1L
+    private var lastSelectedSource: AttachmentSource? = null
+    private var applyingGallery = false
+    private var initialPartId = -1L
     private var convoId = -1L
     private val pagePress = MediaPagePress()
     private var viewerDialog: android.app.Dialog? = null
@@ -84,8 +97,9 @@ class MediaViewerActivity : BaseActivity() {
                 }
             }
         }
-        val partId = savedInstanceState?.getLong(STATE_PART_ID, -1L)?.takeIf { it > 0 }
+        initialPartId = savedInstanceState?.getLong(STATE_PART_ID, -1L)?.takeIf { it > 0 }
             ?: intent.getLongExtra(EXTRA_PART_ID, -1L)
+        selectedId = initialPartId
 
         binding.pager.isSaveFromParentEnabled = false
         binding.pager.orientation = ViewPager2.ORIENTATION_HORIZONTAL
@@ -107,12 +121,21 @@ class MediaViewerActivity : BaseActivity() {
 
         binding.pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
             override fun onPageSelected(position: Int) {
-                pagePress.cancel()
-                // A picture left zoomed is shown at its start size next time.
-                stopPlayback()
-                resetOtherPages()
+                if (applyingGallery || position != binding.pager.currentItem) return
+                val p = parts.getOrNull(position) ?: return
+                val source = AttachmentSource.of(p)
+                selectedId = p.id
+                if (lastSelectedSource != source) {
+                    pagePress.cancel()
+                    stopPlayback()
+                    resetOtherPages()
+                    lastSelectedSource = source
+                }
                 onZoomChanged()
                 updateMediaSoftkeys()
+                // Fetch an overlapping bounded window before reaching an edge.
+                if (position < 5 && mediaWindow.before > 0 ||
+                    position >= parts.size - 5 && mediaWindow.after > 0) requestGallery(p.id)
             }
 
             override fun onPageScrollStateChanged(state: Int) {
@@ -121,36 +144,118 @@ class MediaViewerActivity : BaseActivity() {
             }
         })
 
+        binding.pager.visibility = View.INVISIBLE
+        binding.mediaName.setText(R.string.media_loading)
         lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                var firstEmission = true
-                repo.db.parts().mediaForConvo(convoId).collect { incoming ->
-                    val resumed = firstEmission
-                    firstEmission = false
-                    if (isFinishing) return@collect
-                    val wanted = currentPart()?.id ?: partId
-                    val start = mediaPage(incoming.map { it.id }, wanted)
-                    if (start == null) {
-                        unavailable()
-                        finish()
-                        return@collect
-                    }
-                    if (incoming == parts) {
-                        // A file can be replaced without changing its row shape
-                        // while the viewer is stopped. Rebind from disk on restart.
-                        if (resumed) binding.pager.adapter?.notifyItemChanged(start)
-                        return@collect
-                    }
-                    viewerDialog?.dismiss()
-                    pagePress.cancel()
+            repo.db.conversations().observeMediaAllowed(convoId).collect { allowed ->
+                if (allowed != true && !isFinishing) {
+                    ++galleryGeneration
+                    galleryJob?.cancel()
                     stopPlayback()
-                    parts = incoming
-                    binding.pager.adapter = PageAdapter(parts) { showBarsBriefly() }
-                    binding.pager.setCurrentItem(start, false)
-                    updateMediaSoftkeys()
+                    binding.pager.visibility = View.INVISIBLE
+                    binding.pager.adapter = null
+                    unavailable()
+                    finish()
                 }
             }
         }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                repo.db.invalidationTrackerFlow("parts", "messages", "conversations").collect {
+                    if (galleryExplicit) galleryDirty = true else requestGallery(selectedId)
+                }
+            }
+        }
+    }
+
+    /** Latest requested window wins; stable source identity preserves zoom and
+     * the exact decoder when an unrelated message or media row changes. */
+    private fun requestGallery(wanted: Long, step: Int = 0, reopenChooser: Boolean = false) {
+        val generation = ++galleryGeneration
+        galleryJob?.cancel()
+        galleryExplicit = step != 0 || reopenChooser
+        galleryJob = lifecycleScope.launch {
+            try {
+                val next = repo.mediaWindow(convoId, wanted)
+                if (generation != galleryGeneration || isFinishing ||
+                    !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@launch
+                if (next == null) {
+                    stopPlayback()
+                    binding.pager.adapter = null
+                    parts = emptyList()
+                    binding.pager.visibility = View.INVISIBLE
+                    unavailable()
+                    finish()
+                    return@launch
+                }
+                val anchor = if (wanted > 0) next.index(wanted) else 0
+                val target = (anchor + step).coerceIn(0, next.parts.lastIndex)
+                val old = parts
+                val oldSource = lastSelectedSource
+                val source = AttachmentSource.of(next.parts[target])
+                val diff = withContext(Dispatchers.Default) {
+                    DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                        override fun getOldListSize() = old.size
+                        override fun getNewListSize() = next.parts.size
+                        override fun areItemsTheSame(o: Int, n: Int) = old[o].id == next.parts[n].id
+                        override fun areContentsTheSame(o: Int, n: Int) =
+                            AttachmentSource.of(old[o]) == AttachmentSource.of(next.parts[n])
+                    }, false)
+                }
+                if (generation != galleryGeneration || isFinishing ||
+                    !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+                    selectedId != wanted && wanted > 0) return@launch
+                val wasHidden = binding.pager.visibility != View.VISIBLE
+                applyingGallery = true
+                try {
+                    if (oldSource != null && oldSource != source) {
+                        viewerDialog?.dismiss()
+                        pagePress.cancel()
+                        stopPlayback()
+                    }
+                    mediaWindow = next
+                    parts = next.parts
+                    selectedId = next.parts[target].id
+                    lastSelectedSource = source
+                    val existing = binding.pager.adapter as? PageAdapter
+                    if (existing == null) binding.pager.adapter = PageAdapter(parts) { showBarsBriefly() }
+                    else {
+                        existing.applyWindow(parts, diff)
+                        // A resumed page needs fresh file evidence even when
+                        // its database row did not change. Rebind only it.
+                        if (wasHidden && oldSource == source) existing.notifyItemChanged(target)
+                    }
+                    if (binding.pager.currentItem != target) binding.pager.setCurrentItem(target, false)
+                    binding.pager.visibility = View.VISIBLE
+                    updateMediaSoftkeys()
+                    onZoomChanged()
+                } finally { applyingGallery = false }
+                if (reopenChooser && hasWindowFocus()) chooseMedia()
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (generation == galleryGeneration && !isFinishing) {
+                    binding.pager.visibility = View.INVISIBLE
+                    binding.mediaName.setText(R.string.media_read_error)
+                    unavailable()
+                }
+            } finally {
+                if (generation == galleryGeneration) {
+                    galleryExplicit = false
+                    if (galleryDirty && !isFinishing && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        galleryDirty = false
+                        requestGallery(selectedId)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun moveMedia(delta: Int) {
+        val p = currentPart() ?: return
+        val next = binding.pager.currentItem + delta
+        if (next in parts.indices) binding.pager.setCurrentItem(next, true)
+        else if (delta < 0 && mediaWindow.before > 0 || delta > 0 && mediaWindow.after > 0)
+            requestGallery(p.id, delta)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -165,9 +270,7 @@ class MediaViewerActivity : BaseActivity() {
     }
 
     private suspend fun visibleFile(candidate: PartEntity): PartEntity? {
-        val live = repo.db.parts().visiblePart(convoId, candidate.id)
-            ?.takeIf { it.messageId == candidate.messageId } ?: return null
-        return live.takeIf { withContext(Dispatchers.IO) { File(it.filePath).isFile } }
+        return VisibleAttachment.load(applicationContext, repo, convoId, candidate, exactSource = true)
     }
 
     // ---------------- thin auto-hiding bars ----------------
@@ -228,7 +331,7 @@ class MediaViewerActivity : BaseActivity() {
         // the zoom level shows next to the counter while zoomed
         val zoom = if (iv != null && (iv.isZoomedIn || iv.percent < 100))
             "  \u00B7  " + getString(R.string.viewer_zoom_pct, iv.percent) else ""
-        binding.mediaCounter.text = getString(R.string.media_counter, position + 1, parts.size) + zoom
+        binding.mediaCounter.text = getString(R.string.media_counter, mediaWindow.ordinal(position), mediaWindow.total) + zoom
         binding.mediaName.text = p?.fileName ?: ""
     }
 
@@ -236,6 +339,10 @@ class MediaViewerActivity : BaseActivity() {
 
     /** id of the part whose video session is active (playing OR paused) */
     private var activeVideoPartId = -1L
+    private var activeVideoView: android.widget.VideoView? = null
+    private var activePoster: android.widget.ImageView? = null
+    private var activeBadge: android.widget.ImageView? = null
+    private var playbackGeneration = 0L
 
     /** the live player behind the VideoView — needed for PRECISE seeking:
      *  default seeks snap BACKWARD to the previous keyframe, so a forward hop
@@ -297,7 +404,7 @@ class MediaViewerActivity : BaseActivity() {
             p != null && p.isVideo() -> getString(R.string.play)
             else -> ""
         }
-        val several = parts.size > 1
+        val several = mediaWindow.total > 1
         softkeys?.set(
             if (several) getString(R.string.viewer_all) else getString(R.string.back),
             center, getString(R.string.save),
@@ -317,14 +424,18 @@ class MediaViewerActivity : BaseActivity() {
      *  small previews; the current one is preselected. */
     private fun chooseMedia() {
         val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
-        val labels = parts.mapIndexed { i, p ->
-            getString(R.string.media_counter, i + 1, parts.size) +
+        val snapshot = parts
+        val newer = mediaWindow.before > 0
+        val older = mediaWindow.after > 0
+        val head = if (newer) 1 else 0
+        val labels = snapshot.mapIndexed { i, p ->
+            getString(R.string.media_counter, mediaWindow.ordinal(i), mediaWindow.total) +
                 (if (p.isVideo()) "  \u25B6" else "")
         }
         val adapter = object : android.widget.BaseAdapter() {
-            override fun getCount() = parts.size
-            override fun getItem(i: Int) = parts[i]
-            override fun getItemId(i: Int) = parts[i].id
+            override fun getCount() = snapshot.size + head + if (older) 1 else 0
+            override fun getItem(i: Int): Any = snapshot.getOrNull(i - head) ?: i
+            override fun getItemId(i: Int) = snapshot.getOrNull(i - head)?.id ?: (-i - 1L)
             override fun getView(i: Int, convert: View?, parent: ViewGroup): View {
                 val row = (convert as? android.widget.LinearLayout) ?: android.widget.LinearLayout(parent.context).apply {
                     orientation = android.widget.LinearLayout.HORIZONTAL
@@ -341,21 +452,38 @@ class MediaViewerActivity : BaseActivity() {
                             ?.let { setTextColor(it) }
                     })
                 }
-                val p = parts[i]
-                (row.getChildAt(0) as android.widget.ImageView).load(File(p.filePath)) {
+                val p = snapshot.getOrNull(i - head)
+                val thumb = row.getChildAt(0) as android.widget.ImageView
+                thumb.dispose()
+                thumb.setImageDrawable(null)
+                if (p != null) thumb.load(File(p.filePath)) {
                     size(dp(40), dp(40))
+                    memoryCachePolicy(CachePolicy.DISABLED)
+                    diskCachePolicy(CachePolicy.DISABLED)
                     if (p.isVideo()) videoFrameMillis(1000)
                 }
-                (row.getChildAt(1) as android.widget.TextView).text = labels[i]
+                (row.getChildAt(1) as android.widget.TextView).text = if (p == null)
+                    getString(if (i == 0 && newer) R.string.media_newer else R.string.media_older)
+                    else labels[i - head]
                 return row
             }
         }
         val d = DsmsAlertBuilder(this)
             .setCustomTitle(Dialogs.title(this, getString(R.string.viewer_all_title)))
-            .setAdapter(adapter) { _, which -> binding.pager.setCurrentItem(which, false) }
+            .setAdapter(adapter) { _, which ->
+                val item = snapshot.getOrNull(which - head)
+                if (item != null) {
+                    val pos = parts.indexOfFirst { it.id == item.id }
+                    if (pos >= 0) binding.pager.setCurrentItem(pos, false)
+                } else {
+                    val edge = if (which == 0 && newer) snapshot.first() else snapshot.last()
+                    selectedId = edge.id
+                    requestGallery(edge.id, if (which == 0 && newer) -1 else 1, reopenChooser = true)
+                }
+            }
             .create()
         // the cursor starts on the picture being viewed (DialogPolish)
-        d.window?.decorView?.setTag(R.id.dsms_default_row, binding.pager.currentItem)
+        d.window?.decorView?.setTag(R.id.dsms_default_row, binding.pager.currentItem + head)
         viewerDialog = d
         d.show()
     }
@@ -449,16 +577,24 @@ class MediaViewerActivity : BaseActivity() {
                 updateVideoProgress() // freeze the bar at the paused position
                 return
             }
-            if (activeVideoPartId == p.id) {
+            if (activeVideoPartId == p.id && activeVideoView === vv) {
                 // resume a paused session
                 vv.start()
                 updateMediaSoftkeys(forcePlaying = true)
                 startProgressTicker()
                 return
             }
-            vv.setVideoPath(p.filePath)
+            stopPlayback()
+            val generation = ++playbackGeneration
+            val source = AttachmentSource.of(p)
+            activeVideoPartId = p.id
+            activeVideoView = vv
+            activePoster = poster
+            activeBadge = badge
+            fun owns(): Boolean = generation == playbackGeneration && activeVideoView === vv &&
+                currentPart()?.let { AttachmentSource.of(it) } == source
             vv.setOnPreparedListener { mp ->
-                if (activeVideoPartId != p.id || currentPart()?.id != p.id) return@setOnPreparedListener
+                if (!owns()) return@setOnPreparedListener
                 activeMediaPlayer = mp
                 // the still frame sits ABOVE the video surface — hide it now
                 poster?.visibility = View.GONE
@@ -469,24 +605,22 @@ class MediaViewerActivity : BaseActivity() {
                 startProgressTicker()
             }
             vv.setOnCompletionListener {
-                if (activeVideoPartId != p.id || currentPart()?.id != p.id) return@setOnCompletionListener
+                if (!owns()) return@setOnCompletionListener
                 poster?.visibility = View.VISIBLE
                 badge?.visibility = View.VISIBLE
-                activeVideoPartId = -1L
-                activeMediaPlayer = null
+                stopPlayback()
                 updateMediaSoftkeys()
                 binding.videoProgressRow.visibility = View.GONE
             }
             vv.setOnErrorListener { _, _, _ ->
-                if (activeVideoPartId != p.id || currentPart()?.id != p.id) return@setOnErrorListener true
+                if (!owns()) return@setOnErrorListener true
                 poster?.visibility = View.VISIBLE
-                activeVideoPartId = -1L
-                activeMediaPlayer = null
+                stopPlayback()
                 updateMediaSoftkeys()
                 showInAppVideoFailure()
                 true
             }
-            activeVideoPartId = p.id
+            vv.setVideoPath(p.filePath)
             vv.start()
             updateMediaSoftkeys(forcePlaying = true)
             startProgressTicker()
@@ -563,16 +697,24 @@ class MediaViewerActivity : BaseActivity() {
     }
 
     private fun stopPlayback() {
-        // Invalidate callbacks before touching the active surface.
+        // Retire the exact old player session before touching any surface.
+        ++playbackGeneration
         activeVideoPartId = -1L
         activeMediaPlayer = null
-        // stop whichever page's VideoView is active, restore its poster frame
-        for (p in parts) {
-            val vv = binding.pager.findViewWithTag<android.widget.VideoView>("video_${p.id}") ?: continue
-            try { vv.stopPlayback() } catch (_: Exception) {}
-            binding.pager.findViewWithTag<android.widget.ImageView>("poster_${p.id}")
-                ?.visibility = View.VISIBLE
+        val vv = activeVideoView
+        val poster = activePoster
+        val badge = activeBadge
+        activeVideoView = null
+        activePoster = null
+        activeBadge = null
+        if (vv != null) runCatching {
+            vv.setOnPreparedListener(null)
+            vv.setOnCompletionListener(null)
+            vv.setOnErrorListener(null)
+            vv.stopPlayback()
         }
+        poster?.visibility = View.VISIBLE
+        badge?.visibility = View.VISIBLE
         updateMediaSoftkeys()
         progressHandler.removeCallbacks(progressTicker)
         binding.videoProgressRow.visibility = View.GONE
@@ -591,6 +733,15 @@ class MediaViewerActivity : BaseActivity() {
                 android.widget.Toast.LENGTH_SHORT
             ).show()
         }
+    }
+
+    override fun onStop() {
+        ++galleryGeneration
+        galleryJob?.cancel()
+        galleryExplicit = false
+        galleryDirty = false
+        binding.pager.visibility = View.INVISIBLE
+        super.onStop()
     }
 
     override fun onPause() {
@@ -646,6 +797,12 @@ class MediaViewerActivity : BaseActivity() {
                 MediaPagePress.Action.PLAY_OR_ZOOM
             else -> null
         }
+        if (action == MediaPagePress.Action.PLAY_OR_ZOOM &&
+            binding.pager.visibility != View.VISIBLE && event.action == KeyEvent.ACTION_UP &&
+            !event.isCanceled && hasWindowFocus()) {
+            requestGallery(selectedId)
+            return true
+        }
         if (action != null) {
             val partId = currentPart()?.id
             val active = hasWindowFocus() && binding.pager.scrollState == ViewPager2.SCROLL_STATE_IDLE
@@ -666,12 +823,12 @@ class MediaViewerActivity : BaseActivity() {
                 pagePress.up(key, partId, action, event.isCanceled, active)) {
                 when (action) {
                     MediaPagePress.Action.PREVIOUS, MediaPagePress.Action.NEXT -> {
-                        val next = (binding.pager.currentItem + if (back) -1 else 1)
-                            .coerceIn(0, (parts.size - 1).coerceAtLeast(0))
-                        if (next != binding.pager.currentItem) binding.pager.setCurrentItem(next, true)
+                        moveMedia(if (back) -1 else 1)
                     }
                     MediaPagePress.Action.PLAY_OR_ZOOM -> {
-                        if (iv != null) { iv.toggle(); onZoomChanged() } else playCurrent()
+                        if (iv != null && iv.isShown) { iv.toggle(); onZoomChanged() }
+                        else if (currentVideoView() != null) playCurrent()
+                        else binding.pager.adapter?.notifyItemChanged(binding.pager.currentItem)
                     }
                     MediaPagePress.Action.ZOOM_IN -> { iv?.zoomIn(); onZoomChanged() }
                     MediaPagePress.Action.ZOOM_OUT -> { iv?.zoomOut(); onZoomChanged() }
@@ -687,11 +844,20 @@ class MediaViewerActivity : BaseActivity() {
     }
 
     inner class PageAdapter(
-        private val parts: List<PartEntity>,
+        private var parts: List<PartEntity>,
         private val onTap: () -> Unit
     ) : RecyclerView.Adapter<PageAdapter.VH>() {
 
-        inner class VH(val b: ItemMediaPageBinding) : RecyclerView.ViewHolder(b.root)
+        init { setHasStableIds(true) }
+        override fun getItemId(position: Int): Long = parts[position].id
+        fun applyWindow(next: List<PartEntity>, diff: DiffUtil.DiffResult) {
+            parts = next
+            diff.dispatchUpdatesTo(this)
+        }
+        inner class VH(val b: ItemMediaPageBinding) : RecyclerView.ViewHolder(b.root) {
+            var bindGeneration = 0L
+            var loadJob: Job? = null
+        }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =
             VH(ItemMediaPageBinding.inflate(LayoutInflater.from(parent.context), parent, false).also {
@@ -700,15 +866,12 @@ class MediaViewerActivity : BaseActivity() {
 
         override fun getItemCount(): Int = parts.size
 
-        override fun onBindViewHolder(holder: VH, position: Int) {
-            val p = parts[position]
-            val available = File(p.filePath).isFile
-            if (!available) lifecycleScope.launch {
-                if (repo.restoreIncomingMmsCopies(listOf(p)) && File(p.filePath).isFile &&
-                    binding.pager.adapter === this@PageAdapter &&
-                    holder.bindingAdapterPosition == position && parts.getOrNull(position)?.id == p.id
-                ) notifyItemChanged(position)
-            }
+        private fun resetHolder(holder: VH) {
+            ++holder.bindGeneration
+            holder.loadJob?.cancel()
+            holder.loadJob = null
+            if (activeVideoView === holder.b.pageVideo) stopPlayback()
+            else runCatching { holder.b.pageVideo.stopPlayback() }
             val img = holder.b.pageImage as ZoomImageView
             img.onChanged = null
             img.dispose()
@@ -720,11 +883,44 @@ class MediaViewerActivity : BaseActivity() {
             holder.b.pageImage.visibility = View.GONE
             holder.b.pageVideo.visibility = View.GONE
             holder.b.pageLabel.visibility = View.GONE
-            when {
-                !available -> {
-                    holder.b.pageLabel.visibility = View.VISIBLE
+            holder.itemView.setOnClickListener(null)
+        }
+
+        override fun onViewRecycled(holder: VH) {
+            resetHolder(holder)
+            super.onViewRecycled(holder)
+        }
+
+        override fun onBindViewHolder(holder: VH, position: Int) {
+            resetHolder(holder)
+            val p = parts[position]
+            val source = AttachmentSource.of(p)
+            val generation = holder.bindGeneration
+            val img = holder.b.pageImage as ZoomImageView
+            fun owns(): Boolean = holder.bindGeneration == generation &&
+                binding.pager.adapter === this@PageAdapter &&
+                parts.getOrNull(holder.bindingAdapterPosition)?.let { AttachmentSource.of(it) } == source &&
+                !isFinishing && !isDestroyed
+            holder.b.pageLabel.visibility = View.VISIBLE
+            holder.b.pageLabel.setText(R.string.media_loading)
+            holder.itemView.setOnClickListener { onTap() }
+            holder.loadJob = lifecycleScope.launch {
+                val available = VisibleAttachment.load(applicationContext, repo, convoId, p, exactSource = true)
+                if (!owns()) return@launch
+                if (available == null) {
                     holder.b.pageLabel.setText(R.string.thread_attachment_unavailable)
+                    holder.itemView.setOnClickListener {
+                        if (owns()) notifyItemChanged(holder.bindingAdapterPosition)
+                    }
+                    return@launch
                 }
+                holder.b.pageLabel.visibility = View.GONE
+                bindComplete(holder, available, img, ::owns)
+            }
+        }
+
+        private fun bindComplete(holder: VH, p: PartEntity, img: ZoomImageView, owns: () -> Boolean) {
+            when {
                 p.isImage() -> {
                     holder.b.pagePlayBadge.visibility = View.GONE
                     img.visibility = View.VISIBLE
@@ -760,16 +956,23 @@ class MediaViewerActivity : BaseActivity() {
                         memoryCachePolicy(CachePolicy.DISABLED)
                         diskCachePolicy(CachePolicy.DISABLED)
                         listener(onSuccess = { _, r ->
+                            if (!owns()) return@listener
                             (r.drawable as? android.graphics.drawable.BitmapDrawable)?.let { bd ->
                                 bd.bitmap?.setHasMipMap(true)
                                 bd.setFilterBitmap(true)
                                 bd.setAntiAlias(true)
                                 img.invalidate()
                             }
+                        }, onError = { _, _ ->
+                            if (owns()) {
+                                img.visibility = View.GONE
+                                holder.b.pageLabel.visibility = View.VISIBLE
+                                holder.b.pageLabel.setText(R.string.thread_attachment_unavailable)
+                            }
                         })
                     }
                     img.onChanged = {
-                        if (binding.pager.currentItem == holder.bindingAdapterPosition) onZoomChanged()
+                        if (owns() && binding.pager.currentItem == holder.bindingAdapterPosition) onZoomChanged()
                     }
                 }
                 p.isVideo() -> {
@@ -780,6 +983,7 @@ class MediaViewerActivity : BaseActivity() {
                     img.fillAllowed = false
                     img.load(File(p.filePath)) {
                         videoFrameMillis(1000) // frame zero is often black
+                        size(480, 480)
                         memoryCachePolicy(CachePolicy.DISABLED)
                         diskCachePolicy(CachePolicy.DISABLED)
                         crossfade(false)

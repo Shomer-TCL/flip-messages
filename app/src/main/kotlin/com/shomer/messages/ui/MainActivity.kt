@@ -48,6 +48,13 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
     private var onboardingPermissionsPending = false
     private var scroller: DpadScroller? = null
     private var databaseReady = false
+    private val chatRouteState by lazy {
+        androidx.lifecycle.ViewModelProvider(this)[InboxChatRouteState::class.java]
+    }
+    private var pendingChatRoute: ChatRouteTickets.Request?
+        get() = chatRouteState.pending
+        set(value) { chatRouteState.pending = value }
+    private var chatLaunchInFlight = false
     private var openDatabaseJob: kotlinx.coroutines.Job? = null
     private val reminderListRequest = ReminderListRequest()
     private val changeListener: () -> Unit = { loadConversations() }
@@ -85,6 +92,8 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ChatNavigation.mainCreated(this)
+        ChatNavigation.consume(intent)?.let { pendingChatRoute = it }
         if (savedInstanceState != null) {
             onboardingPermissionsPending = savedInstanceState.getBoolean("onboarding_permissions_pending")
             if (savedInstanceState.containsKey("background_conversation")) {
@@ -226,8 +235,44 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
         ChangeBus.unregister(changeListener)
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pendingChatRoute = ChatNavigation.consume(intent)
+        chatLaunchInFlight = false
+        dispatchChatRoute()
+    }
+
+    internal fun acceptChatRoute(request: ChatRouteTickets.Request) {
+        // The first queued launch owns the current event loop. A later route
+        // supersedes only a not-yet-dispatched request.
+        pendingChatRoute = request
+        dispatchChatRoute()
+    }
+
+    private fun dispatchChatRoute() {
+        if (!databaseReady || !isDefaultSmsApp() || chatLaunchInFlight || isFinishing || isDestroyed) return
+        binding.root.post {
+            if (!databaseReady || !isDefaultSmsApp() || chatLaunchInFlight || isFinishing ||
+                isDestroyed || !hasWindowFocus()) return@post
+            val request = pendingChatRoute ?: return@post
+            pendingChatRoute = null
+            if (!ChatNavigation.current(request)) return@post
+            chatLaunchInFlight = true
+            followConvoId = request.route.conversation
+            try { ChatNavigation.launchFromMain(this, request) }
+            catch (_: Exception) { chatLaunchInFlight = false }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ::binding.isInitialized) dispatchChatRoute()
+    }
+
     override fun onResume() {
         super.onResume()
+        chatLaunchInFlight = false
         checkDatabaseAndResume()
     }
 
@@ -322,6 +367,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
             loadConversations()
             repo.cleanRecycleBin()
             repo.refreshContactNames()
+            dispatchChatRoute()
             if (binding.gateView.visibility == View.GONE && binding.convoList.childCount == 0) {
                 // header icons are gone now; the list itself holds focus
                 binding.convoList.requestFocus()
@@ -616,7 +662,7 @@ class MainActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Host 
 
     private fun openThread(convoId: Long) {
         followConvoId = convoId
-        startActivity(Intent(this, ThreadActivity::class.java).putExtra(ThreadActivity.EXTRA_CONVO_ID, convoId))
+        ChatNavigation.open(this, ChatRoute(convoId))
     }
 
     // ============================== menus ==============================

@@ -235,10 +235,10 @@ object Reminders {
         return Preview(convo.displayTitle(), text)
     }
 
-    suspend fun withVisibleTarget(context: Context, r: Reminder, open: (Intent) -> Unit): Boolean =
+    suspend fun withVisibleTarget(context: Context, r: Reminder, open: (Intent) -> Boolean): Boolean =
         NotificationHelper.shadeAction(context, r.convoId) {
             if (visiblePreview(context, r) == null) false
-            else { open(openIntent(context, r)); true }
+            else open(openIntent(context, r))
         } ?: false
 
     private fun setAlarm(context: Context, r: Reminder, at: Long = r.at) {

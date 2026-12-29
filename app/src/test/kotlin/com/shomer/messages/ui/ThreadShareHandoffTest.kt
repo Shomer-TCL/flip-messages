@@ -23,10 +23,13 @@ class ThreadShareHandoffTest {
     @Test fun launchHandsOnlyTheTokenAndKeepsTheSourceOnFailure() {
         val s = source("ui/ComposeActivity.kt").substringAfter("private fun shareInto(")
             .substringBefore("private fun routeDialerHandoffEarly")
-        assertTrue(s.contains(".putExtra(ThreadShareHandoff.EXTRA_TOKEN, share.token)"))
+        assertTrue(s.contains("shareToken = share.token"))
+        val route = source("ui/ChatNavigation.kt")
+        assertTrue(route.contains("putExtra(ThreadShareHandoff.EXTRA_TOKEN, r.shareToken)"))
+        assertTrue(route.contains("getStringExtra(EXTRA_TICKET)"))
         assertFalse(s.contains("putStringArrayListExtra"))
         assertFalse(s.contains("EXTRA_TEXT"))
-        assertTrue(s.indexOf("startActivity(") < s.indexOf("pendingAttachments.clear()"))
+        assertTrue(s.indexOf("ChatNavigation.open(") < s.indexOf("pendingAttachments.clear()"))
         assertTrue(s.contains("ThreadShareHandoff.discard(applicationContext, convoId, share)"))
     }
 

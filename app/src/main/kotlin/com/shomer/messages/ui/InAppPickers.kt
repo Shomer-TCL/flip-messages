@@ -8,6 +8,13 @@ import android.os.Build
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import androidx.appcompat.app.AlertDialog
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
 import com.shomer.messages.R
 
 /**
@@ -283,6 +290,9 @@ object InAppPickers {
      *  at the top. [onPick] gets a content:// Uri. */
     fun pickAudio(activity: Activity, onRecord: () -> Unit, onPick: (Uri) -> Unit) {
         withMediaPermission(activity, video = false) {
+            val owner = activity as? ComponentActivity ?: return@withMediaPermission
+            owner.lifecycleScope.launch {
+            val (ids, labels) = withContext(Dispatchers.IO) {
             val ids = ArrayList<Long>()
             val labels = ArrayList<String>()
             try {
@@ -300,7 +310,12 @@ object InAppPickers {
                         labels.add(if (secs > 0) "$title  ${secs / 60}:${"%02d".format(secs % 60)}" else title)
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {}
+            ids to labels
+            }
+            if (owner.isFinishing || owner.isDestroyed ||
+                !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@launch
             val dialog = DsmsAlertBuilder(activity)
                 .setCustomTitle(Dialogs.title(activity, activity.getString(R.string.attach_menu_audio)))
             if (labels.isEmpty()) {
@@ -318,6 +333,7 @@ object InAppPickers {
                 }
             }
             dialog.show()
+            }
         }
     }
 
@@ -327,6 +343,9 @@ object InAppPickers {
      *  same contact Uri the system picker would return. */
     fun pickContact(activity: Activity, onPick: (Uri) -> Unit) {
         withContactsPermission(activity) {
+            val owner = activity as? ComponentActivity ?: return@withContactsPermission
+            owner.lifecycleScope.launch {
+            val (ids, names) = withContext(Dispatchers.IO) {
             val ids = ArrayList<Long>()
             val names = ArrayList<String>()
             try {
@@ -341,11 +360,16 @@ object InAppPickers {
                         ids.add(c.getLong(0)); names.add(n)
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {}
+            ids to names
+            }
+            if (owner.isFinishing || owner.isDestroyed ||
+                !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@launch
             if (names.isEmpty()) {
                 DsmsAlertBuilder(activity).setMessage(R.string.no_contacts_found)
                     .setPositiveButton(android.R.string.ok, null).show()
-                return@withContactsPermission
+                return@launch
             }
             DsmsAlertBuilder(activity)
                 .setCustomTitle(Dialogs.title(activity, activity.getString(R.string.attach_menu_contact)))
@@ -353,6 +377,7 @@ object InAppPickers {
                     onPick(ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, ids[which]))
                 }
                 .show()
+            }
         }
     }
 }

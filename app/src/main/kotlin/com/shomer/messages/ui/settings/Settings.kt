@@ -1552,9 +1552,8 @@ class HiddenConversationsActivity : SimpleListActivity() {
             .setTitle(c.displayTitle())
             .setItems(options) { _, which ->
                 when (which) {
-                    0 -> startActivity(Intent(this, ThreadActivity::class.java)
-                        .putExtra(ThreadActivity.EXTRA_CONVO_ID, c.id)
-                        .putExtra(com.shomer.messages.ui.ConversationPrivacy.EXTRA_SECURE_SOURCE, true))
+                    0 -> com.shomer.messages.ui.ChatNavigation.open(this,
+                        com.shomer.messages.ui.ChatRoute(c.id, secureSource = true), keepOrigin = true)
                     1 -> lifecycleScope.launch {
                         repo.setConvoHidden(c.id, false)
                         load()

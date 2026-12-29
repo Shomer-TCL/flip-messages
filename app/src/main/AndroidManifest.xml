@@ -162,7 +162,7 @@
 
         <activity
             android:name=".ui.ThreadActivity" android:configChanges="uiMode"
-            android:exported="false"
+            android:launchMode="singleTop" android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
         <activity

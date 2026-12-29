@@ -959,4 +959,7 @@
     <string name="inbox_call_target_unavailable">No phone number is available for this chat.</string>
     <string name="sim_reload_to_choose">Press Reload to choose a SIM.</string>
     <string name="send_chat_filtered">This chat is blocked by your chat filter. Your draft is kept.</string>
+    <string name="chat_navigation_busy">Finish or save the current draft first</string>
+    <string name="media_newer">Newer media</string>
+    <string name="media_older">Older media</string>
 </resources>

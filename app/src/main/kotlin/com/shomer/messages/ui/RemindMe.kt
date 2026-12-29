@@ -134,7 +134,7 @@ object RemindMe {
         actions += R.string.remind_open_chat to {
             activity.lifecycleScope.launch {
                 val opened = try {
-                    Reminders.withVisibleTarget(activity, r) { activity.startActivity(it) }
+                    Reminders.withVisibleTarget(activity, r) { ChatNavigation.open(activity, ChatNavigation.fromIntent(it)) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {

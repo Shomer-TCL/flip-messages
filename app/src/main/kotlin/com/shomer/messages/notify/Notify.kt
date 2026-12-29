@@ -121,8 +121,7 @@ object NotificationHelper {
 
     /** Shown from boot when the default-SMS role was lost across a reboot. */
     fun notifyDefaultLost(context: Context) {
-        val open = Intent(context, com.shomer.messages.ui.MainActivity::class.java)
-            .apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+        val open = NotificationOpenActivity.homeIntent(context)
         var flags = PendingIntent.FLAG_UPDATE_CURRENT
         if (Build.VERSION.SDK_INT >= 23) flags = flags or PendingIntent.FLAG_IMMUTABLE
         val pi = PendingIntent.getActivity(context, 997, open, flags)
@@ -496,8 +495,7 @@ object NotificationHelper {
 
     private fun postSummary(context: Context, total: Int, alertingConvo: ConversationEntity?, quiet: Boolean) {
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or immutable()
-        val home = Intent(context, com.shomer.messages.ui.MainActivity::class.java)
-            .apply { this.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP }
+        val home = NotificationOpenActivity.homeIntent(context)
         val markAll = Intent(context, MarkReadReceiver::class.java).putExtra("convo_id", -2L)
         val text = context.getString(R.string.new_messages_count, total)
         val builder = NotificationCompat.Builder(context, ensureChannel(context, alertingConvo))
@@ -584,8 +582,19 @@ class MarkReadReceiver : BroadcastReceiver() {
 
 // The shade is an external UI; use fresh visibility rather than a previously built preview.
 class NotificationOpenActivity : ComponentActivity() {
+    companion object {
+        private const val EXTRA_HOME = "message_notification_home"
+        internal fun homeIntent(context: Context) = Intent(context, NotificationOpenActivity::class.java)
+            .putExtra(EXTRA_HOME, true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent.getBooleanExtra(EXTRA_HOME, false)) {
+            if (savedInstanceState == null) com.shomer.messages.ui.ChatNavigation.home(this)
+            finish()
+            return
+        }
         val convoId = intent.getLongExtra("convo_id", -1L)
         if (convoId <= 0) { finish(); return }
         lifecycleScope.launch {

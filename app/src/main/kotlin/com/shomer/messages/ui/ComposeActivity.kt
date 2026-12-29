@@ -1,5 +1,7 @@
 package com.shomer.messages.ui
 
+import android.app.Activity
+
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -48,6 +50,14 @@ class ComposeActivity : BaseActivity() {
 
         /** A shared, forwarded or half-sent message is open and exists only in its own screen. */
         fun holdsUnsavedShare(): Boolean = liveScreens.any { it.holdsOwnContent() }
+
+        /** Only editors in the inbox task can be removed by Main's clear-top
+         * route. Independent external tasks stay alive with their own grants
+         * and draft checkpoints; never discard a held recovery screen. */
+        internal fun prepareTaskForChatNavigation(taskId: Int?, caller: Activity): Boolean =
+            liveScreens.toList().filter { it !== caller && !it.isFinishing && !it.isDestroyed &&
+                (if (taskId == null) !it.privateStandaloneEditor else it.taskId == taskId)
+            }.all { it.prepareForChatNavigation() }
     }
 
     private val externalEntry get() = intent.getBooleanExtra(EXTRA_PUBLIC_ENTRY, false)
@@ -538,9 +548,8 @@ class ComposeActivity : BaseActivity() {
                     ?.takeIf { ThreadShareHandoff.sameDestination(picked, it) } ?: throw ThreadShareHandoff.Unavailable()
                 val share = ThreadShareHandoff.stage(this@ComposeActivity, target, text, att)
                 try {
-                    startActivity(Intent(this@ComposeActivity, ThreadActivity::class.java)
-                        .putExtra(ThreadActivity.EXTRA_CONVO_ID, convoId)
-                        .putExtra(ThreadShareHandoff.EXTRA_TOKEN, share.token))
+                    if (!ChatNavigation.open(this@ComposeActivity, ChatRoute(convoId,
+                            atBox = true, shareToken = share.token))) throw ThreadShareHandoff.Unavailable()
                 } catch (e: Exception) {
                     // A failed launch leaves the original composer untouched.
                     withContext(NonCancellable + Dispatchers.IO) {
@@ -606,9 +615,10 @@ class ComposeActivity : BaseActivity() {
         val number = nums.first()
         lifecycleScope.launch {
             val convo = repo.getOrCreateConversation(listOf(number))
-            startActivity(Intent(this@ComposeActivity, ThreadActivity::class.java)
-                .putExtra(ThreadActivity.EXTRA_CONVO_ID, convo.id)
-                .putExtra(ThreadActivity.EXTRA_AT_BOX, true))
+            // This recipient-only trampoline has no editor content to keep.
+            // Even a busy/failed route must return to the caller, not leave a
+            // window that deliberately skipped setContentView.
+            ChatNavigation.open(this@ComposeActivity, ChatRoute(convo.id, atBox = true))
             finish()
             overridePendingTransition(0, 0)
         }
@@ -1597,6 +1607,18 @@ class ComposeActivity : BaseActivity() {
         }
     }
 
+    private fun prepareForChatNavigation(): Boolean {
+        if (!::binding.isInitialized || draftDone || pickMode) return true
+        if (submitting || stagingJob?.isActive == true || admissionHeld) return false
+        if (!hasUnsent()) return true
+        // A private or forwarded editor must complete its own explicit
+        // save/transfer first. Its independent task is otherwise left alone.
+        if (forwardToken != null || privateStandaloneEditor) return false
+        // Checkpoint without marking the live editor done: a later guard or
+        // activity launch can fail and the user must retain edit ownership.
+        return saveRegularDraft(showNow = true, durable = true)
+    }
+
     /** Something here is not in the ordinary draft and would go with this screen. */
     private fun holdsOwnContent() = !isFinishing && !draftDone && ::binding.isInitialized &&
         (admissionHeld || (privateStandaloneEditor || forwardToken != null) && hasUnsent())
@@ -1688,7 +1710,7 @@ class ComposeActivity : BaseActivity() {
         return saved
     }
 
-    private fun saveNewDraft(): Boolean {
+    private fun saveNewDraft(durable: Boolean = false): Boolean {
         if (privateStandaloneEditor || admissionHeld || draftDone || pickMode || !::binding.isInitialized) return false
         if (externalEntry && isFinishing && !transferredAdmissionDraft) {
             // External content never replaces an unrelated New Message draft.
@@ -1708,8 +1730,10 @@ class ComposeActivity : BaseActivity() {
             binding.bodyInput.selectionEnd.coerceIn(0, body.length), generation,
             if (keep) recipients.distinct().joinToString("|") else "",
             if (keep) binding.recipientInput.text?.toString()?.trim().orEmpty() else "", groupMode)
-        if (!prefs.saveDraftSnapshot(NEW_DRAFT_ID, generation, next.text, next.attachments,
-                next.start, next.end, next.recipients, next.recipientQuery, next.groupMode, expected = baseline)) return false
+        val saved = if (durable) prefs.saveThreadDraft(NEW_DRAFT_ID, baseline, next, durable = true)
+            else prefs.saveDraftSnapshot(NEW_DRAFT_ID, generation, next.text, next.attachments,
+                next.start, next.end, next.recipients, next.recipientQuery, next.groupMode, expected = baseline)
+        if (!saved) return false
         regularEditorBaseline = next
         newDraftState.edit().clear().apply()
         return true
@@ -1719,8 +1743,8 @@ class ComposeActivity : BaseActivity() {
         ::binding.isInitialized && !privateStandaloneEditor && forwardToken == null &&
             !draftDone && !pickMode && !admissionHeld && hasUnsent()
 
-    private fun saveRegularDraft(showNow: Boolean): Boolean {
-        val saved = saveNewDraft()
+    private fun saveRegularDraft(showNow: Boolean, durable: Boolean = false): Boolean {
+        val saved = saveNewDraft(durable)
         val rejected = !saved && canShowRegularDraftFailure()
         if (regularDraftSaveFeedback.afterSave(rejected, showNow)) {
             toastShort(R.string.compose_regular_draft_save_failed)
@@ -2080,8 +2104,7 @@ class ComposeActivity : BaseActivity() {
                 return@launch
             }
             // Do not finish, release the journal, transfer attachments, or place a send.
-            startActivity(Intent(this@ComposeActivity, ThreadActivity::class.java)
-                .putExtra(ThreadActivity.EXTRA_CONVO_ID, chat.id))
+            ChatNavigation.open(this@ComposeActivity, ChatRoute(chat.id), inspect = true)
         }
     }
 
@@ -2250,8 +2273,9 @@ class ComposeActivity : BaseActivity() {
                             repo.requestCompressionCleanup()
                             com.shomer.messages.util.ClipboardGuard.clearIfStillPasted(applicationContext)
                             val receipt = checkNotNull(entry.receipt)
-                            startActivity(Intent(this@ComposeActivity, ThreadActivity::class.java)
-                                .putExtra(ThreadActivity.EXTRA_CONVO_ID, receipt.conversation))
+                            // The receipt is already accepted; never retry
+                            // the send merely because navigation was busy.
+                            ChatNavigation.open(this@ComposeActivity, ChatRoute(receipt.conversation, atBox = true))
                             finish()
                         }
                         entry?.state == ComposeAdmissionJournal.State.REJECTED ||
@@ -2367,9 +2391,7 @@ class ComposeActivity : BaseActivity() {
                     return@launch
                 }
                 // A recipient-only composer opens the conversation without authorizing a write.
-                startActivity(Intent(this@ComposeActivity, ThreadActivity::class.java)
-                    .putExtra(ThreadActivity.EXTRA_CONVO_ID, convo.id))
-                finish()
+                if (ChatNavigation.open(this@ComposeActivity, ChatRoute(convo.id, atBox = true))) finish()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {

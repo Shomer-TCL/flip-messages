@@ -316,11 +316,9 @@ class FilteredChatsActivity : LockedListActivity() {
             .setTitle(c.displayTitle())
             .setItems(arrayOf(getString(R.string.open), getString(R.string.cf_remove_black))) { _, w ->
                 if (w == 0) {
-                    openingChat = true
-                    startActivity(Intent(this, ThreadActivity::class.java)
-                        .putExtra(ThreadActivity.EXTRA_CONVO_ID, c.id)
-                        .putExtra(com.shomer.messages.ui.FilteredThreadAccess.EXTRA,
-                            com.shomer.messages.ui.FilteredThreadAccess.issue(c.id)))
+                    openingChat = com.shomer.messages.ui.ChatNavigation.open(this,
+                        com.shomer.messages.ui.ChatRoute(c.id, secureSource = true,
+                            filteredGrant = com.shomer.messages.ui.FilteredThreadAccess.issue(c.id)), keepOrigin = true)
                 } else edit { repo.changeChatList(false, listOf(c.addresses), add = false) }
             }
             .show()

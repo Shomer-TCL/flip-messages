@@ -365,10 +365,7 @@ object GroupParticipants {
                             0 -> activity.lifecycleScope.launch {
                                 val c = com.shomer.messages.data.Repo
                                     .get(activity).getOrCreateConversation(listOf(addr))
-                                activity.startActivity(
-                                    android.content.Intent(activity, ThreadActivity::class.java)
-                                        .putExtra(ThreadActivity.EXTRA_CONVO_ID, c.id)
-                                )
+                                ChatNavigation.open(activity, ChatRoute(c.id, atBox = true))
                             }
                             1 -> try {
                                 activity.startActivity(android.content.Intent(
