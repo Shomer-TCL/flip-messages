@@ -96,16 +96,28 @@ internal object ChatNavigation {
      * return-to-composer route, not a generic notification stack exception. */
     fun open(from: Activity, route: ChatRoute, inspect: Boolean = false, keepOrigin: Boolean = false): Boolean {
         if (route.conversation <= 0 || from.isFinishing || from.isDestroyed) return false
+        // Preserve only the actual internal list that authorized this route.
+        // Settings can be opened by Android independently of Main's task;
+        // that legitimate private list must remain the Back destination.
+        val returnToOrigin = keepOrigin && when (from) {
+            is SearchActivity -> true
+            is com.shomer.messages.ui.settings.HiddenConversationsActivity -> route.secureSource
+            is com.shomer.messages.ui.settings.FilteredChatsActivity ->
+                route.secureSource && route.filteredGrant != null
+            else -> false
+        }
+        if (keepOrigin && !returnToOrigin) return false
+        val root = main.get()?.takeUnless { it.isDestroyed || it.isFinishing }
         val existing = threads.filterNot { it.isFinishing || it.isDestroyed }
         val same = existing.singleOrNull()?.takeIf {
             !inspect && !keepOrigin && it.navigationConversation() == route.conversation &&
-                canonical(it.intent) && !it.isTaskRoot && route.filteredGrant == null
+                canonical(it.intent) && !it.isTaskRoot && route.filteredGrant == null &&
+                root != null && it.taskId == root.taskId
         }
         // Never finish a different draft owner before it has made its own
         // exact durable checkpoint. The caller that just handed off a share
         // or a receipt owns its explicit finish after successful routing.
         if (existing.any { it !== same && !it.prepareForNavigation() }) return busy(from)
-        val root = main.get()?.takeUnless { it.isDestroyed || it.isFinishing }
         if (!inspect &&
             !ComposeActivity.prepareTaskForChatNavigation(root?.taskId, from)) return busy(from)
         val (ticket, request) = tickets.issue(route)
@@ -122,7 +134,7 @@ internal object ChatNavigation {
                     same.startActivity(threadIntent(same, request).addFlags(
                         Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
                 }
-                inspect || keepOrigin && root != null && from.taskId == root.taskId -> {
+                inspect || returnToOrigin -> {
                     tickets.cancel(ticket)
                     // Search or an explicitly unlocked list is a useful Back
                     // destination, unlike an arbitrary previously open chat.

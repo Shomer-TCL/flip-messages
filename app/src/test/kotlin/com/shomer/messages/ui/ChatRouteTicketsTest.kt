@@ -63,4 +63,29 @@ class ChatRouteTicketsTest {
         assertTrue(same.contains("Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP"))
         assertFalse(same.contains("Intent.FLAG_ACTIVITY_NEW_TASK"))
     }
+
+    @Test fun explicitSecureListOriginDoesNotDependOnAnExistingMainTask() {
+        val path = "src/main/kotlin/com/shomer/messages/ui/ChatNavigation.kt"
+        val source = listOf(java.io.File(path), java.io.File("app/$path")).first { it.isFile }.readText()
+        val open = source.substringAfter("fun open(from: Activity").substringBefore("fun home(from: Activity)")
+        val origin = open.substringAfter("val returnToOrigin = keepOrigin && when (from)")
+            .substringBefore("val root =")
+        assertTrue(origin.contains("is SearchActivity -> true"))
+        assertTrue(origin.contains("HiddenConversationsActivity -> route.secureSource"))
+        assertTrue(origin.contains("FilteredChatsActivity ->"))
+        assertTrue(origin.contains("route.secureSource && route.filteredGrant != null"))
+        assertTrue(origin.contains("else -> false"))
+        assertTrue(origin.contains("if (keepOrigin && !returnToOrigin) return false"))
+        val direct = open.substringAfter("inspect || returnToOrigin -> {")
+            .substringBefore("from is MainActivity ->")
+        assertTrue(direct.contains("from.startActivity(threadIntent(from, request, inspection = inspect))"))
+        assertFalse(direct.contains("FLAG_ACTIVITY_NEW_TASK"))
+        assertTrue(direct.contains("existing.forEach { it.finish() }"))
+        val same = open.substringAfter("val same = existing.singleOrNull()?.takeIf")
+            .substringBefore("if (existing.any")
+        assertTrue(same.contains("root != null && it.taskId == root.taskId"))
+        assertTrue(open.indexOf("prepareForNavigation()") < open.indexOf("from.startActivity(threadIntent"))
+        assertTrue(open.indexOf("prepareTaskForChatNavigation") < open.indexOf("from.startActivity(threadIntent"))
+    }
+
 }
