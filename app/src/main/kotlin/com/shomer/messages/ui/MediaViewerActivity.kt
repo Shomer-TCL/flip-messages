@@ -70,6 +70,7 @@ class MediaViewerActivity : BaseActivity() {
     private var galleryGeneration = 0L
     private var galleryExplicit = false
     private var galleryDirty = false
+    private var galleryFailure = false
     private var selectedId = -1L
     private var lastSelectedSource: AttachmentSource? = null
     private var applyingGallery = false
@@ -171,7 +172,10 @@ class MediaViewerActivity : BaseActivity() {
         })
 
         binding.pager.visibility = View.INVISIBLE
-        binding.mediaName.setText(R.string.media_loading)
+        showGalleryStatus(failed = false)
+        binding.mediaStatus.setOnClickListener {
+            if (galleryFailure && !isFinishing) requestGallery(selectedId)
+        }
         lifecycleScope.launch {
             repo.db.conversations().observeMediaPolicy(convoId).collect { policy ->
                 if (policy == 0) filteredAuthorized = false
@@ -195,6 +199,7 @@ class MediaViewerActivity : BaseActivity() {
         val generation = ++galleryGeneration
         galleryJob?.cancel()
         galleryExplicit = step != 0 || reopenChooser
+        if (binding.pager.visibility != View.VISIBLE) showGalleryStatus(failed = false)
         galleryJob = lifecycleScope.launch {
             try {
                 val role = withContext(Dispatchers.IO) {
@@ -251,16 +256,23 @@ class MediaViewerActivity : BaseActivity() {
                     }
                     if (binding.pager.currentItem != target) binding.pager.setCurrentItem(target, false)
                     binding.pager.visibility = View.VISIBLE
+                    hideGalleryStatus()
                     updateMediaSoftkeys()
                     onZoomChanged()
                 } finally { applyingGallery = false }
                 if (reopenChooser && hasWindowFocus()) chooseMedia()
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
-                if (generation == galleryGeneration && !isFinishing) {
+                if (generation == galleryGeneration && !isFinishing &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    // An unverified cache must not be shown as current after
+                    // a failed privacy/metadata query. The exact selected ID
+                    // remains available for an explicit retry.
+                    stopPlayback()
                     binding.pager.visibility = View.INVISIBLE
-                    binding.mediaName.setText(R.string.media_read_error)
-                    unavailable()
+                    binding.pager.adapter = null
+                    parts = emptyList()
+                    showGalleryStatus(failed = true)
                 }
             } finally {
                 if (generation == galleryGeneration) {
@@ -288,12 +300,28 @@ class MediaViewerActivity : BaseActivity() {
         super.onSaveInstanceState(outState)
     }
 
+    /** The status is not one of the auto-hiding bars, and never steals
+     * keypad focus. A valid existing window stays visible on refresh. */
+    private fun showGalleryStatus(failed: Boolean) {
+        galleryFailure = failed
+        binding.mediaStatus.setText(if (failed) R.string.viewer_read_error else R.string.media_loading)
+        binding.mediaStatus.isClickable = failed
+        binding.mediaStatus.visibility = View.VISIBLE
+    }
+
+    private fun hideGalleryStatus() {
+        galleryFailure = false
+        binding.mediaStatus.isClickable = false
+        binding.mediaStatus.visibility = View.GONE
+    }
+
     private fun revokeMedia() {
         ++galleryGeneration
         galleryJob?.cancel()
         stopPlayback()
         binding.pager.visibility = View.INVISIBLE
         binding.pager.adapter = null
+        hideGalleryStatus()
         unavailable()
         finish()
     }
@@ -792,6 +820,7 @@ class MediaViewerActivity : BaseActivity() {
         galleryExplicit = false
         galleryDirty = false
         binding.pager.visibility = View.INVISIBLE
+        hideGalleryStatus()
         super.onStop()
     }
 
@@ -849,6 +878,10 @@ class MediaViewerActivity : BaseActivity() {
             else -> null
         }
         if (action == MediaPagePress.Action.PLAY_OR_ZOOM && binding.pager.visibility != View.VISIBLE) {
+            if (!galleryFailure) {
+                pagePress.cancel()
+                return true // query owns the pending state; repeated OK is not a retry
+            }
             val retry = MediaPagePress.Action.RETRY
             val retryIdentity = selectedId.coerceAtLeast(0)
             if (event.action == KeyEvent.ACTION_DOWN)

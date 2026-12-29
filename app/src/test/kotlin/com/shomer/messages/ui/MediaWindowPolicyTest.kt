@@ -57,4 +57,22 @@ class MediaWindowPolicyTest {
         now += 15_001
         assertFalse(grants.consume(1, "route-a", old))
     }
+
+    @Test fun explicitGalleryStatusDoesNotAutoHideOrStealFocus() {
+        fun source(path: String) = listOf(File(path), File("app/$path")).first { it.isFile }.readText()
+        val viewer = source("src/main/kotlin/com/shomer/messages/ui/MediaViewerActivity.kt")
+        val layout = source("src/main/res/layout/activity_media.xml")
+        val status = layout.substringAfter("mediaStatus").substringBefore("/>")
+        assertTrue(status.contains("android:focusable=\"false\""))
+        assertTrue(status.contains("android:layout_gravity=\"center\""))
+        val bars = viewer.substringAfter("private fun setBars(").substringBefore("private fun scheduleHideBars")
+        assertFalse(bars.contains("mediaStatus"))
+        val query = viewer.substringAfter("private fun requestGallery(").substringBefore("private fun moveMedia(")
+        assertTrue(query.contains("if (binding.pager.visibility != View.VISIBLE) showGalleryStatus(failed = false)"))
+        assertTrue(query.contains("binding.pager.visibility = View.VISIBLE\n                    hideGalleryStatus()"))
+        assertTrue(query.contains("showGalleryStatus(failed = true)"))
+        assertTrue(query.contains("generation == galleryGeneration"))
+        assertTrue(viewer.contains("if (!galleryFailure)"))
+        assertTrue(viewer.contains("R.string.viewer_read_error"))
+    }
 }

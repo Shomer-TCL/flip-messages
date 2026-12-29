@@ -966,4 +966,5 @@
     <string name="chat_navigation_busy">Finish or save the current draft first</string>
     <string name="media_newer">Newer media</string>
     <string name="media_older">Older media</string>
+    <string name="viewer_read_error">Could not open media. Press OK to retry.</string>
 </resources>
