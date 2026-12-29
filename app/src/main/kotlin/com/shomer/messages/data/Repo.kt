@@ -2160,10 +2160,7 @@ class Repo private constructor(private val context: Context) {
             val id = NotesChat.saveFromCompose(context, db, convoId, text, attachments, evidence)
                 ?: return@withContext null
             messageCommitted(convoId)
-            scope.launch {
-                if (text.isNotBlank()) extractElements(id, text)
-                refreshAndPing(convoId)
-            }
+            scope.launch { if (text.isNotBlank()) extractElements(id, text); ChangeBus.ping() }
             return@withContext id
         }
         if (sendAt != null) scheduleMessageInternal(convoId, text, sendAt, groupModeOverride, evidence, threadRoute)
@@ -2265,10 +2262,7 @@ class Repo private constructor(private val context: Context) {
         } else {
             Sender.sendSmsToAll(context, id, text, addresses)
         }
-        scope.launch {
-            extractElements(id, text)
-            refreshAndPing(convoId)
-        }
+        scope.launch { extractElements(id, text); ChangeBus.ping() }
         return id
     }
 
@@ -2375,7 +2369,6 @@ class Repo private constructor(private val context: Context) {
         messageCommitted(convoId)
         // The durable queue owns these files now. Opening another screen must
         // not cancel the prepared send after the draft was accepted.
-        scope.launch { refreshAndPing(convoId) }
         scope.launch {
             // videos over the carrier ceiling go through the compression
             // engine; a failed compression keeps the original path so nothing
@@ -2470,10 +2463,7 @@ class Repo private constructor(private val context: Context) {
                 Sender.sendMms(context, id, text, addresses, staged)
             } finally {
                 if (needsCompress) requestCompressionCleanup()
-                scope.launch {
-                    if (text.isNotBlank()) extractElements(id, text)
-                    refreshAndPing(convoId)
-                }
+                scope.launch { if (text.isNotBlank()) extractElements(id, text); ChangeBus.ping() }
             }
         }
         return id
@@ -2668,20 +2658,30 @@ class Repo private constructor(private val context: Context) {
             ?.takeIf { it.canDelete && !it.isIncoming && (providerDate == null || it.cells["date"]?.toLongOrNull() == providerDate) }
         if (providerId != null && snapshot == null) return false
         return db.withTransaction {
-        val row = db.dispatches().find(messageId, target, token) ?: return@withTransaction false
-        val m = db.messages().byId(messageId) ?: return@withTransaction false
-        if (m.deletedAt != null || m.dispatchToken != token || m.status != MsgStatus.SENDING ||
-            row.handoffState != DispatchPolicy.PREPARED
-        ) return@withTransaction false
-        db.dispatches().put(row.copy(
-            sent = DispatchPolicy.pending(partCount), delivered = DispatchPolicy.pending(partCount),
-            providerId = snapshot?.id, providerDate = providerDate, stagedFile = stagedFile,
-            providerFingerprint = snapshot?.fingerprint
-        ))
-        if (snapshot != null && m.telephonyId == null) {
-            db.messages().linkProvider(messageId, snapshot.id, row.isMms, snapshot.fingerprint)
-        }
-        true
+            val row = db.dispatches().find(messageId, target, token) ?: return@withTransaction false
+            val m = db.messages().byId(messageId) ?: return@withTransaction false
+            if (row.handoffState != DispatchPolicy.PREPARED) return@withTransaction false
+            if (row.providerId != null && (row.providerId != snapshot?.id ||
+                    row.providerFingerprint != snapshot?.fingerprint)) return@withTransaction false
+            if (m.deletedAt != null || m.dispatchToken != token || m.status != MsgStatus.SENDING) {
+                // The mirror was already created, but its durable send owner
+                // was revoked before handoff. Retain exact native proof for
+                // the bin/retention path without restoring send authority.
+                if (snapshot != null && row.providerId == null) db.dispatches().put(row.copy(
+                    providerId = snapshot.id, providerDate = providerDate,
+                    providerFingerprint = snapshot.fingerprint
+                ))
+                return@withTransaction false
+            }
+            db.dispatches().put(row.copy(
+                sent = DispatchPolicy.pending(partCount), delivered = DispatchPolicy.pending(partCount),
+                providerId = snapshot?.id, providerDate = providerDate, stagedFile = stagedFile,
+                providerFingerprint = snapshot?.fingerprint
+            ))
+            if (snapshot != null && m.telephonyId == null) {
+                db.messages().linkProvider(messageId, snapshot.id, row.isMms, snapshot.fingerprint)
+            }
+            true
         }
     }
 
@@ -3490,8 +3490,7 @@ class Repo private constructor(private val context: Context) {
                 }
             }
         } ?: return@withContext null
-        // A preview/notification failure isn't failure to schedule; do not invite a duplicate.
-        scope.launch { refreshAndPing(convoId) }
+        // The postcommit summary owns preview/retention; failure is not failure to schedule.
         id
     }
 
@@ -3713,24 +3712,25 @@ class Repo private constructor(private val context: Context) {
 
     // ============================== Recycle bin ==============================
 
-    /** Delete only an exact native row owned by this message, with the same
-     * provider predicate in the delete to close the check/write race. */
-    private suspend fun deleteFromTelephony(m: MessageEntity): Boolean {
-        val id = m.telephonyId ?: return true
-        val snapshot = ProviderMessageIdentity.read(context, m.telephonyIsMms, id) ?: return false
-        if (!snapshot.matchesVerified(m.providerFingerprint, m.isMine)) {
-            // A legacy row that still matches can be hidden locally, but its
-            // inferred link is never allowed to delete native content.
-            if (m.providerFingerprint == null && linkedProviderRow(snapshot)?.id == m.id)
-                com.shomer.messages.util.BroadcastCopies.suppress(context, snapshot)
-            return false
-        }
-        val (where, args) = snapshot.guard()
-        val deleted = runCatching {
-            context.contentResolver.delete(ProviderMessageIdentity.uri(m.telephonyIsMms, id), where, args) == 1
-        }.getOrDefault(false)
-        if (!deleted) com.shomer.messages.util.BroadcastCopies.suppress(context, snapshot)
-        return deleted
+    /** Delete every exact native mirror, including historical retry and fan-out
+     * copies. A partial failure keeps the local ledger available for repair. */
+    private suspend fun deleteFromTelephony(m: MessageEntity, allowDelete: Boolean = true): Boolean {
+        val proofs = NativeCopyDeletion.proofs(m, db.dispatches().forMessage(m.id))
+        return NativeCopyDeletion.complete(proofs, expectedMine = m.isMine, allowDelete = allowDelete,
+            read = { locator -> ProviderMessageIdentity.readForImport(context, locator.isMms, locator.id) },
+            delete = { native ->
+                val (where, args) = native.guard()
+                context.contentResolver.delete(ProviderMessageIdentity.uri(native.isMms, native.id), where, args) == 1
+            },
+            onUnverified = { native ->
+                // Preserve the existing legacy suppression behavior, but never
+                // suppress or delete a reused locator that does not match.
+                if (m.providerFingerprint == null && native.id == m.telephonyId &&
+                    native.isMms == m.telephonyIsMms && linkedProviderRow(native)?.id == m.id)
+                    com.shomer.messages.util.BroadcastCopies.suppress(context, native)
+            },
+            onOwnedFailure = { native -> com.shomer.messages.util.BroadcastCopies.suppress(context, native) },
+        )
     }
 
     private enum class LocalDelete { COMPLETE, PHONE_COPY_KEPT, ATTACHMENT_MISSING }
@@ -3897,6 +3897,7 @@ class Repo private constructor(private val context: Context) {
         expectedDeletedAt: Long? = null
     ) =
         withContext(Dispatchers.IO) {
+            var phoneCopyKept = false
             val m = attachmentStorageMutex.withLock {
                 val removed = db.withTransaction {
                     val row = db.messages().byId(messageId) ?: return@withTransaction null
@@ -3905,6 +3906,13 @@ class Repo private constructor(private val context: Context) {
                     val deletedAt = row.deletedAt ?: return@withTransaction null
                     if (expectedDeletedAt != null && deletedAt != expectedDeletedAt) return@withTransaction null
                     if (expiredBefore != null && deletedAt >= expiredBefore) return@withTransaction null
+                    if (row.isMine && db.dispatches().forMessage(row.id).any { it.providerId != null } &&
+                        !deleteFromTelephony(row, allowDelete = expiredBefore == null)) {
+                        // A cascading hard delete would erase the only exact
+                        // provider-copy proofs. Keep this bin row for repair.
+                        phoneCopyKept = true
+                        return@withTransaction null
+                    }
                     val owned = db.parts().byMessage(messageId)
                     db.parts().deleteByMessage(messageId)
                     db.elements().deleteByMessage(messageId)
@@ -3914,6 +3922,8 @@ class Repo private constructor(private val context: Context) {
                 discardUnreferencedRetentionParts(removed.second, Prefs.get(context))
                 removed.first
             }
+            if (phoneCopyKept && expiredBefore == null)
+                reportAttachmentOperationFailed(com.shomer.messages.R.string.delete_phone_copy_kept)
             m?.let {
                 if (allowTrim) refreshAndPing(it.convoId) else {
                     refreshConversation(it.convoId, allowTrim = false)

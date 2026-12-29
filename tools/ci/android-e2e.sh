@@ -94,6 +94,18 @@ apks=(app/build/outputs/apk/debug/*.apk)
 adb shell svc data disable
 adb shell svc wifi disable
 adb install "${apks[0]}"
+if [[ "$shard" == routes-media ]]; then
+  adb install app/build/outputs/apk/androidTest/debug/*.apk
+  adb shell cmd role add-role-holder android.app.role.SMS com.shomer.messages.debug
+  adb shell pm grant com.shomer.messages.debug android.permission.READ_CONTACTS
+  adb shell pm grant com.shomer.messages.debug android.permission.READ_PHONE_STATE
+  adb shell am instrument -w -e class com.shomer.messages.ui.ChatRouteMediaDeviceTest \
+    com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/route-media.txt"
+  grep -q '^OK (1 test)' "$RUNNER_TEMP/route-media.txt"
+  adb uninstall com.shomer.messages.debug.test
+  echo "PASS: Android 11 shard routes-media"
+  exit 0
+fi
 if [[ "$shard" == incoming-mms ]]; then
   # Dedicated disposable emulator; fake held carrier is installed only by the
   # instrumentation class and remains isolated until this process is discarded.
@@ -137,6 +149,10 @@ adb shell am instrument -w -e class com.shomer.messages.data.IncomingQueueDevice
   com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/incoming-queue.txt"
 grep -q '^OK (3 tests)' "$RUNNER_TEMP/incoming-queue.txt"
 echo "PASS: durable ingress burst, exact legacy migration and privacy-safe provisional state"
+adb shell am instrument -w -e class com.shomer.messages.data.OutgoingCopyDeletionDeviceTest \
+  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/outgoing-copy-deletion.txt"
+grep -q '^OK (1 test)' "$RUNNER_TEMP/outgoing-copy-deletion.txt"
+echo "PASS: real Room retry ledger survives partial synthetic provider-copy deletion"
 adb uninstall com.shomer.messages.debug.test
 fi
 if [[ "$shard" != native ]]; then
