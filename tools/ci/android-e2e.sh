@@ -90,13 +90,21 @@ fi
 
 shopt -s nullglob
 if [[ -n "${SHOMER_EXACT_RELEASE_APK:-}" ]]; then
-  [[ "$shard" != native && "$shard" != incoming-mms && "$shard" != routes-media && -n "$shard" ]]
+  [[ -n "$shard" ]]
   export SHOMER_TARGET_PACKAGE=com.shomer.messages
+  target_pkg="$SHOMER_TARGET_PACKAGE"
   apks=("$SHOMER_EXACT_RELEASE_APK")
   test -s "${apks[0]}"
+  if [[ "$shard" == native || "$shard" == incoming-mms || "$shard" == routes-media ]]; then
+    test -s "${SHOMER_EXACT_RELEASE_TEST_APK:?Release instrumentation requires exact companion test APK}"
+  fi
+  test_apk="${SHOMER_EXACT_RELEASE_TEST_APK:-}"
 else
+  target_pkg=com.shomer.messages.debug
   apks=(app/build/outputs/apk/debug/*.apk)
   (( ${#apks[@]} == 1 ))
+  test_apks=(app/build/outputs/apk/androidTest/debug/*.apk)
+  test_apk="${test_apks[0]:-}"
 fi
 adb shell svc data disable
 adb shell svc wifi disable
@@ -113,65 +121,65 @@ if [[ "$shard" == routes-media ]]; then
   remaining_imes=$(adb shell ime list -s | tr -d '\r')
   [[ -z "$remaining_imes" ]]
   echo 'Routes-media hardware-keypad fixture: no enabled AOSP input methods'
-  adb install app/build/outputs/apk/androidTest/debug/*.apk
-  adb shell cmd role add-role-holder android.app.role.SMS com.shomer.messages.debug
-  adb shell pm grant com.shomer.messages.debug android.permission.READ_CONTACTS
-  adb shell pm grant com.shomer.messages.debug android.permission.READ_PHONE_STATE
+  adb install "$test_apk"
+  adb shell cmd role add-role-holder android.app.role.SMS "$target_pkg"
+  adb shell pm grant "$target_pkg" android.permission.READ_CONTACTS
+  adb shell pm grant "$target_pkg" android.permission.READ_PHONE_STATE
   adb shell am instrument -w -e class com.shomer.messages.ui.ChatRouteMediaDeviceTest \
-    com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/route-media.txt"
+    "${target_pkg}.test/androidx.test.runner.AndroidJUnitRunner" | tee "$RUNNER_TEMP/route-media.txt"
   grep -q '^OK (1 test)' "$RUNNER_TEMP/route-media.txt"
-  adb uninstall com.shomer.messages.debug.test
+  adb uninstall "${target_pkg}.test"
   echo "PASS: Android 11 shard routes-media"
   exit 0
 fi
 if [[ "$shard" == incoming-mms ]]; then
   # Dedicated disposable emulator; fake held carrier is installed only by the
   # instrumentation class and remains isolated until this process is discarded.
-  adb shell cmd role add-role-holder android.app.role.SMS com.shomer.messages.debug
-  adb shell pm grant com.shomer.messages.debug android.permission.READ_PHONE_STATE
-  adb shell pm grant com.shomer.messages.debug android.permission.READ_CONTACTS
-  adb install app/build/outputs/apk/androidTest/debug/*.apk
+  adb shell cmd role add-role-holder android.app.role.SMS "$target_pkg"
+  adb shell pm grant "$target_pkg" android.permission.READ_PHONE_STATE
+  adb shell pm grant "$target_pkg" android.permission.READ_CONTACTS
+  adb install "$test_apk"
   adb shell am instrument -w -e class com.shomer.messages.data.IncomingMmsLifecycleDeviceTest \
-    com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/incoming-mms.txt"
+    "${target_pkg}.test/androidx.test.runner.AndroidJUnitRunner" | tee "$RUNNER_TEMP/incoming-mms.txt"
   grep -q '^OK (1 test)' "$RUNNER_TEMP/incoming-mms.txt"
   echo "PASS: Android 11 shard incoming-mms"
   exit 0
 fi
 if [[ -z "$shard" || "$shard" == native || "$shard" == quick-* ]]; then
-adb install app/build/outputs/apk/androidTest/debug/*.apk
+adb install "$test_apk"
 adb shell am instrument -w -e class com.shomer.messages.util.VerificationCodesTest \
-  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/codes.txt"
+  "${target_pkg}.test/androidx.test.runner.AndroidJUnitRunner" | tee "$RUNNER_TEMP/codes.txt"
 grep -q '^OK (8 tests)' "$RUNNER_TEMP/codes.txt"
 echo "PASS: exact code projection and ambiguity on Android 11"
 adb shell am instrument -w -e class com.shomer.messages.data.OtpProjectionDbTest \
-  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/projection.txt"
+  "${target_pkg}.test/androidx.test.runner.AndroidJUnitRunner" | tee "$RUNNER_TEMP/projection.txt"
 grep -q '^OK (2 tests)' "$RUNNER_TEMP/projection.txt"
 echo "PASS: Room code projection and bounded thread snapshot regression"
 adb shell am instrument -w -e class com.shomer.messages.util.AutoReplyScheduleStoreTest \
-  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/schedule-store.txt"
+  "${target_pkg}.test/androidx.test.runner.AndroidJUnitRunner" | tee "$RUNNER_TEMP/schedule-store.txt"
 grep -q '^OK (4 tests)' "$RUNNER_TEMP/schedule-store.txt"
 echo "PASS: Android preserves legacy schedules and serializes recurrence safely"
 adb shell am instrument -w -e class com.shomer.messages.data.AutoReplyAdmissionDbTest \
-  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/auto-reply-admission.txt"
+  "${target_pkg}.test/androidx.test.runner.AndroidJUnitRunner" | tee "$RUNNER_TEMP/auto-reply-admission.txt"
 grep -q '^OK (1 test)' "$RUNNER_TEMP/auto-reply-admission.txt"
 echo "PASS: real Room auto-reply ignores pending future schedules, not new actual traffic"
 adb shell am instrument -w -e class com.shomer.messages.util.AutoReplyDecisionTest \
-  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/auto-reply-decision.txt"
+  "${target_pkg}.test/androidx.test.runner.AndroidJUnitRunner" | tee "$RUNNER_TEMP/auto-reply-decision.txt"
 grep -q '^OK (3 tests)' "$RUNNER_TEMP/auto-reply-decision.txt"
 echo "PASS: real Android preference rules enforce independent blocked and normal auto-replies"
 adb shell am instrument -w -e class com.shomer.messages.data.ThreadAdmissionDeviceTest \
-  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/thread-admission.txt"
+  "${target_pkg}.test/androidx.test.runner.AndroidJUnitRunner" | tee "$RUNNER_TEMP/thread-admission.txt"
 grep -q '^OK (2 tests)' "$RUNNER_TEMP/thread-admission.txt"
 echo "PASS: real thread journal and local queue fixture reject a stale editor without carrier use"
 adb shell am instrument -w -e class com.shomer.messages.data.IncomingQueueDeviceTest \
-  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/incoming-queue.txt"
+  "${target_pkg}.test/androidx.test.runner.AndroidJUnitRunner" | tee "$RUNNER_TEMP/incoming-queue.txt"
 grep -q '^OK (3 tests)' "$RUNNER_TEMP/incoming-queue.txt"
 echo "PASS: durable ingress burst, exact legacy migration and privacy-safe provisional state"
 adb shell am instrument -w -e class com.shomer.messages.data.OutgoingCopyDeletionDeviceTest \
-  com.shomer.messages.debug.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/outgoing-copy-deletion.txt"
+  "${target_pkg}.test/androidx.test.runner.AndroidJUnitRunner" | tee "$RUNNER_TEMP/outgoing-copy-deletion.txt"
 grep -q '^OK (1 test)' "$RUNNER_TEMP/outgoing-copy-deletion.txt"
 echo "PASS: real Room retry ledger survives partial synthetic provider-copy deletion"
-adb uninstall com.shomer.messages.debug.test
+adb uninstall "${target_pkg}.test"
 fi
 if [[ "$shard" != native ]]; then
   python3 tools/ci/android_smoke.py
