@@ -3,6 +3,8 @@ package com.shomer.messages.ui
 import java.io.InputStream
 import java.io.OutputStream
 
+internal class AttachmentLimitExceeded : java.io.IOException("Attachment exceeds the allowed size")
+
 internal fun copyWithinLimit(input: InputStream, output: OutputStream, limit: Long, checkActive: () -> Unit = {}): Long {
     var total = 0L
     val buffer = ByteArray(16 * 1024)
@@ -10,7 +12,7 @@ internal fun copyWithinLimit(input: InputStream, output: OutputStream, limit: Lo
         checkActive()
         val n = input.read(buffer)
         if (n < 0) return total
-        if (n.toLong() > limit - total) throw java.io.IOException("Attachment exceeds the allowed size")
+        if (n.toLong() > limit - total) throw AttachmentLimitExceeded()
         output.write(buffer, 0, n)
         total += n
     }

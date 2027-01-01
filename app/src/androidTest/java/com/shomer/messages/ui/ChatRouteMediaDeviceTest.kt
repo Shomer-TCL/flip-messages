@@ -35,6 +35,47 @@ class ChatRouteMediaDeviceTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context get() = instrumentation.targetContext
 
+    @Test fun pdfAndDocumentStagingKeepsExactBytesAndSharesResolve() = runBlocking {
+        val ctx = context
+        val parts = File(ctx.filesDir, "parts").apply { mkdirs() }
+        val src = File(parts, "sample.pdf").apply { writeBytes("%PDF-1.4\n%%EOF".toByteArray()) }
+        val text = File(parts, "notes.txt").apply { writeBytes(byteArrayOf(65, 0, 66)) }
+        val huge = File(parts, "huge.pdf").apply {
+            java.io.RandomAccessFile(this, "rw").use { it.setLength(49L * 1024 * 1024) }
+        }
+        val staged = mutableListOf<Triple<String, String, String>>()
+        try {
+            for ((source, mime) in listOf(src to "application/pdf", text to "application/octet-stream")) {
+                val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", source)
+                val result = ComposeAttachments.stage(ctx, uri, staged)
+                assertNull(result.failure)
+                val item = checkNotNull(result.item)
+                staged.add(item)
+                assertEquals(mime, item.second)
+                assertEquals(source.name, item.third)
+                assertArrayEquals(source.readBytes(), File(item.first).readBytes())
+                assertNotNull("own private provider blocked on external share", ComposeAttachments.stage(ctx, uri, emptyList(), true).failure)
+            }
+            assertNotNull("raw external file URI rejected", ComposeAttachments.stage(ctx,
+                android.net.Uri.fromFile(src), emptyList(), true).failure)
+            val bigUri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", huge)
+            val rejected = ComposeAttachments.stage(ctx, bigUri, staged)
+            assertEquals(ComposeAttachments.Failure.LIMIT, rejected.failure)
+            assertNull(rejected.item)
+            val tooMany = ComposeAttachments.stage(ctx, bigUri, List(10) { staged.first() })
+            assertEquals(ComposeAttachments.Failure.LIMIT, tooMany.failure)
+            for (action in listOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE)) {
+                val share = Intent(action).setType("application/pdf").addCategory(Intent.CATEGORY_DEFAULT).setPackage(ctx.packageName)
+                assertTrue(ctx.packageManager.queryIntentActivities(share, 0).any {
+                    it.activityInfo.name.endsWith(".ExternalComposeActivity")
+                })
+            }
+        } finally {
+            staged.forEach { File(it.first).delete() }
+            src.delete(); text.delete(); huge.delete()
+        }
+    }
+
     private fun <T> ui(block: () -> T): T {
         var result: Result<T>? = null
         instrumentation.runOnMainSync { result = runCatching(block) }

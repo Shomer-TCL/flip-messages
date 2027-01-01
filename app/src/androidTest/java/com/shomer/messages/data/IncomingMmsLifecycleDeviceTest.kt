@@ -78,6 +78,11 @@ class IncomingMmsLifecycleDeviceTest {
         }
     }
 
+    companion object {
+        private val PDF = "%PDF-1.4\n1 0 obj <</Type /Catalog>> endobj\n%%EOF".toByteArray()
+        private val DOCUMENT = byteArrayOf(0x41, 0x00, 0x42, 0x7f)
+    }
+
     private fun payload(c: Context, number: String, text: String, image: ByteArray): ByteArray {
         // The pinned composer supports SendReq but not RetrieveConf. Both
         // use identical multipart body encoding; the parser requires Date and
@@ -86,21 +91,11 @@ class IncomingMmsLifecycleDeviceTest {
             from = EncodedStringValue(number)
             addTo(EncodedStringValue("2025550199"))
             date = System.currentTimeMillis()/1000
-            body = PduBody().apply {
-                addPart(PduPart().apply {
-                    contentType = "text/plain".toByteArray()
-                    contentLocation = "text.txt".toByteArray()
-                    contentId = "text".toByteArray()
-                    charset = 106
-                    data = text.toByteArray(Charsets.UTF_8)
-                })
-                addPart(PduPart().apply {
-                    contentType = "image/png".toByteArray()
-                    contentLocation = "synthetic.png".toByteArray()
-                    contentId = "synthetic".toByteArray()
-                    data = image
-                })
-            }
+            body = com.klinker.android.send_message.SystemMmsSender.buildBody(text, listOf(
+                Triple(image, "image/png", "synthetic.png"),
+                Triple(PDF, "application/pdf", "receipt.pdf"),
+                Triple(DOCUMENT, "text/plain", "notes.txt")
+            ), false)
         }
         val bytes = checkNotNull(PduComposer(c, req).make())
         assertEquals(PduHeaders.MESSAGE_TYPE, bytes[0].toInt() and 255)
@@ -108,7 +103,7 @@ class IncomingMmsLifecycleDeviceTest {
         bytes[1] = PduHeaders.MESSAGE_TYPE_RETRIEVE_CONF.toByte()
         val parsed = PduParser(bytes, true).parse() as? RetrieveConf
         assertNotNull("valid synthetic carrier RetrieveConf", parsed)
-        assertEquals(2, parsed!!.body.partsNum)
+        assertEquals(5, parsed!!.body.partsNum)
         return bytes
     }
 
@@ -195,6 +190,18 @@ class IncomingMmsLifecycleDeviceTest {
                 val output = ByteArrayOutputStream()
                 withTimeout(5_000) { repo.writeCompleteAttachment(part,output) }
                 assertArrayEquals(image,output.toByteArray())
+                for ((name, mime, expected) in listOf(
+                    Triple("receipt.pdf", "application/pdf", PDF),
+                    Triple("notes.txt", "application/octet-stream", DOCUMENT))) {
+                    val doc = eventually("verified received document $name") {
+                        repo.db.parts().byMessage(complete.id).singleOrNull { it.mimeType == mime }
+                    }
+                    assertEquals(name, doc.fileName)
+                    val contents = ByteArrayOutputStream()
+                    repo.writeCompleteAttachment(doc, contents)
+                    assertArrayEquals(expected, contents.toByteArray())
+                }
+
                 eventually("freed SIM slot advances durable backlog") {
                     fake.all().takeIf { it.size >= 3 }
                 }

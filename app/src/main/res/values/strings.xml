@@ -531,7 +531,7 @@
     <string name="log_empty">Nothing logged yet</string>
 
     <!-- v0.9.16 additions -->
-    <string name="attachment_too_large">Attachment is too large to send by MMS (limit is about 800 KB). Videos usually need to be shared another way.</string>
+    <string name="attachment_too_large">Attachments exceed the carrier MMS size limit. Try fewer or smaller files.</string>
 
     <!-- v0.9.22 additions -->
     <string name="bg_all_title">Background for all chats</string>
@@ -867,6 +867,8 @@
     <string name="err_not_settings_file">Not a Messages settings file</string>
     <string name="err_unknown">Something went wrong. Try again.</string>
     <string name="attach_skipped">%1$d not added: too many or too big for MMS</string>
+    <string name="attach_unreadable_count">%1$d not added: file unavailable or unreadable</string>
+    <string name="attach_unsupported_count">%1$d not added: unsupported MMS file type</string>
     <string name="unread_new">%1$d new</string>
     <string name="unread_new_max">99+ new</string>
     <string name="main_all_read">All read</string>

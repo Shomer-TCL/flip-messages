@@ -27,9 +27,15 @@ object AttachLimits {
         if (current.size >= MAX_ITEMS) return false
         if (shrinkable(mime)) return true
         if (mime.startsWith("video/")) return current.none { it.second.startsWith("video/") }
-        val cap = CarrierMms.limits(context).maxBytes - 30 * 1024
+        return size >= 0 && size <= fixedAllowance(context, current)
+    }
+
+    /** Non-transcoded parts share the same byte ceiling as the real sender.
+     * Read carrier configuration once per operation, not on every byte-limit probe. */
+    internal fun fixedAllowance(context: Context, current: List<Triple<String, String, String>>): Long {
+        val cap = CarrierMms.limits(context).maxBytes.toLong() - 30 * 1024
         val fixed = current.filter { !shrinkable(it.second) && !it.second.startsWith("video/") }
             .sumOf { try { File(it.first).length() } catch (_: Exception) { 0L } }
-        return fixed + size <= cap
+        return (cap - fixed).coerceAtLeast(0)
     }
 }

@@ -27,6 +27,14 @@ class LocalFolderListingTest {
         assertEquals(listOf(newer, older), listing.files)
     }
 
+    @Test fun allFilesPickerIncludesDocumentsAndUnknownExtensionsButNotHiddenFiles() {
+        val root = temporary.newFolder("files")
+        val files = listOf("receipt.pdf", "notes.txt", "archive.zip", "unknown")
+            .map { File(root, it).apply { writeText("synthetic") } }
+        File(root, ".hidden.pdf").writeText("hidden")
+        assertEquals(files.toSet(), listLocalFolder(root, root, emptyList(), true).files.toSet())
+    }
+
     @Test fun aConfinedChildCanGoUpButAnotherDirectoryCannotBeOpened() {
         val root = temporary.newFolder("backups")
         val child = File(root, "child").apply { mkdir() }

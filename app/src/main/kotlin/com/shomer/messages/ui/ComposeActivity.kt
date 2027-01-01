@@ -1132,8 +1132,9 @@ class ComposeActivity : BaseActivity() {
             } catch (_: Exception) {}
         }
         FileBrowserDialog.show(this,
-            listOf(".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".3gp", ".m4a", ".amr", ".mp3", ".ogg", ".vcf"),
-            { uri, _ -> deliverPicked(listOf(uri)) })
+            emptyList(),
+            { uri, _ -> stageIncomingUris(listOf(uri), localPicker = true) },
+            boundary = android.os.Environment.getExternalStorageDirectory())
     }
 
     /** Hand in-app picks to the same code as a picker app's result. */
@@ -1478,29 +1479,25 @@ class ComposeActivity : BaseActivity() {
 
     /** Copies content URIs into app storage and stages them as attachments.
      *  Used by the attach picker AND by media shared from other apps. */
-    private fun stageIncomingUris(uris: List<Uri>, external: Boolean = false) {
+    private fun stageIncomingUris(uris: List<Uri>, external: Boolean = false, localPicker: Boolean = false) {
+        if (admissionHeld || submitting) return
         val previous = stagingJob
         val job = lifecycleScope.launch {
             previous?.join()
-            var skipped = (uris.size - 64).coerceAtLeast(0)
+            val failures = AttachmentFailures((uris.size - 64).coerceAtLeast(0))
             for (uri in uris.take(64).distinct()) {
                 // Save a bounded hash, not raw external URI strings in the activity bundle.
                 val key = if (external) java.security.MessageDigest.getInstance("SHA-256")
                     .digest(uri.toString().toByteArray(Charsets.UTF_8))
                     .joinToString("") { "%02x".format(it) } else null
                 if (key != null && key in handledShareUris) continue
-                val result = if (pendingAttachments.size < com.shomer.messages.util.AttachLimits.MAX_ITEMS)
-                    ComposeAttachments.stage(this@ComposeActivity, uri, pendingAttachments.toList(), external)
-                    else null
-                if (result == null) skipped++ else pendingAttachments.add(result)
+                val result = ComposeAttachments.stage(this@ComposeActivity, uri, pendingAttachments.toList(), external, localPicker)
+                result.item?.let { pendingAttachments.add(it) } ?: failures.add(result.failure)
                 if (key != null) handledShareUris.add(key)
             }
             if (external) externalShareFinished = true
             updateAttachChip()
-            if (skipped > 0) com.shomer.messages.ui.DsmsToast.makeText(
-                this@ComposeActivity, getString(R.string.attach_skipped, skipped),
-                android.widget.Toast.LENGTH_LONG
-            ).show()
+            failures.show(this@ComposeActivity)
         }
         stagingJob = job
         if (external) externalShareJob = job

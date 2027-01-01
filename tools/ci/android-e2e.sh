@@ -114,6 +114,15 @@ fi
 adb shell svc data disable
 adb shell svc wifi disable
 adb install "${apks[0]}"
+if [[ "$shard" == launch && -n "${SHOMER_EXACT_RELEASE_APK:-}" ]]; then
+  for action in android.intent.action.SEND android.intent.action.SEND_MULTIPLE; do
+    for type in application/pdf application/zip application/vnd.openxmlformats-officedocument.wordprocessingml.document image/jpeg text/plain; do
+      adb shell cmd package query-activities --brief -a "$action" -t "$type" -p "$target_pkg" | grep -F "$target_pkg/" | grep -F 'ExternalComposeActivity'
+    done
+  done
+  echo "PASS: real Android resolver recognizes Messages for PDF, Office, ZIP, image and text sharing"
+  bash tools/ci/attachment-share-fixture/build.sh
+fi
 if [[ "$shard" == routes-media ]]; then
   # Same keypad-only AOSP fixture used by android_smoke.py::hide_soft_keyboard.
   # The Flip 2 has no full-screen soft keyboard; the stock AOSP IME otherwise
@@ -132,7 +141,7 @@ if [[ "$shard" == routes-media ]]; then
   adb shell pm grant "$target_pkg" android.permission.READ_PHONE_STATE
   adb shell am instrument -w -e class com.shomer.messages.ui.ChatRouteMediaDeviceTest \
     "${target_pkg}.test/androidx.test.runner.AndroidJUnitRunner" | tee "$RUNNER_TEMP/route-media.txt"
-  grep -q '^OK (1 test)' "$RUNNER_TEMP/route-media.txt"
+  grep -q '^OK (2 tests)' "$RUNNER_TEMP/route-media.txt"
   adb uninstall "${target_pkg}.test"
   echo "PASS: Android 11 shard routes-media"
   exit 0

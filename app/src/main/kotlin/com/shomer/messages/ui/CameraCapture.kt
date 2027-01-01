@@ -173,7 +173,7 @@ internal class CameraCapture {
                         notice(activity, activity.getString(R.string.camera_failed))
                         return@launch
                     }
-                    ComposeAttachments.stage(activity, returned, current(), external = true)
+                    ComposeAttachments.stage(activity, returned, current(), external = true).item
                         ?.also { dest = ComposeAttachments.ownedPart(activity, it.first) }
                         ?: run {
                             notice(activity, activity.getString(R.string.camera_storage_limit))

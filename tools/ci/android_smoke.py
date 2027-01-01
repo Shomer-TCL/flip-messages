@@ -185,6 +185,27 @@ def draft_entry():
     print("PASS: installed Messages and opened a synthetic recipient and text in the draft composer without sending")
 
 
+def document_share():
+    """Actual cross-UID URI grant plus production share entry; no transmission."""
+    if PACKAGE != "com.shomer.messages":
+        return
+    assert shell("pm", "path", "com.shomer.attachmentfixture").startswith("package:")
+    start("-n", "com.shomer.attachmentfixture/.ShareActivity")
+    wait_until("PDF staged in real external composer", lambda nodes:
+        any("fixture.pdf" in n.get("text", "") for n in resource(nodes, "attachChip")))
+    key("HOME")
+    start("-n", "com.shomer.attachmentfixture/.ShareActivity", "--ez", "multiple", "true")
+    wait_until("two documents staged via SEND_MULTIPLE", lambda nodes:
+        any("2" in n.get("text", "") for n in resource(nodes, "attachChip")))
+    root_emulator()
+    import hashlib
+    pdf = b"%PDF-1.4\n%SHOMER-SYNTHETIC-SHARE\n%%EOF"
+    doc = bytes([80, 75, 3, 4, 0, 65, 0, 66, 67])
+    stored = shell("sha256sum", "/data/data/" + PACKAGE + "/files/parts/*")
+    assert hashlib.sha256(pdf).hexdigest() in stored, stored
+    assert hashlib.sha256(doc).hexdigest() in stored, stored
+    print("PASS: separate external app shared a PDF and mixed documents, exact stored bytes", flush=True)
+
 def init_password():
     open_filter_screen()
     asked("New password")
@@ -275,6 +296,7 @@ def run_shard(shard):
         messages_key()
         green_key_stays_in_messages()
         back_after_notifications()
+        document_share()
     elif shard == "reopen":
         # clear_cards explicitly invokes a non-exported receiver; root is
         # essential only on this disposable emulator, never on a real phone.

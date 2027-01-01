@@ -1,4 +1,4 @@
-name: Messages 0.2.4 exact production R8 validation
+name: Messages 0.2.5 documents and exact production R8 validation
 on:
   workflow_dispatch:
     inputs:
@@ -36,7 +36,7 @@ jobs:
       - name: Build exact production R8 release and separate optimized debug instrumentation
         run: |
           set -euo pipefail
-          test "$GITHUB_REF_NAME" = shulem-messages-r8-024
+          test "$GITHUB_REF_NAME" = shulem-messages-documents-025
           test ! -e app/src/main/baseline-prof.txt
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
           sdkmanager 'platforms;android-34' 'platform-tools'
@@ -102,11 +102,11 @@ jobs:
           PRIOR: ${{ inputs.reuse_raw_run }}
         run: |
           set -euo pipefail
-          test "$GITHUB_REF_NAME" = shulem-messages-r8-024
+          test "$GITHUB_REF_NAME" = shulem-messages-documents-025
           [[ "$PRIOR" =~ ^[0-9]+$ ]]
           prior=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR")
           base=$(jq -er '.head_sha' <<< "$prior")
-          jq -e '.status=="completed" and .head_branch=="shulem-messages-r8-024" and .path==".github/workflows/theme-pictures.yml"' <<< "$prior" >/dev/null
+          jq -e '.status=="completed" and .head_branch=="shulem-messages-documents-025" and .path==".github/workflows/theme-pictures.yml"' <<< "$prior" >/dev/null
           git merge-base --is-ancestor "$base" "$GITHUB_SHA"
           while IFS= read -r file; do
             case "$file" in
@@ -139,7 +139,7 @@ jobs:
           keytool -genkeypair -keystore "$RUNNER_TEMP/r8-production-test.jks" -storepass throwaway -keypass throwaway -alias test -dname CN=Test -keyalg RSA -validity 2
           "$tools/apksigner" sign --ks "$RUNNER_TEMP/r8-production-test.jks" --ks-key-alias test --ks-pass pass:throwaway --key-pass pass:throwaway --out "$RUNNER_TEMP/r8-exact/release.apk" "$RUNNER_TEMP/r8-exact/unsigned.apk"
           "$tools/aapt" dump badging "$RUNNER_TEMP/r8-exact/release.apk" > "$RUNNER_TEMP/r8-exact/badging.txt"
-          grep -F "package: name='com.shomer.messages' versionCode='13' versionName='0.2.4'" "$RUNNER_TEMP/r8-exact/badging.txt"
+          grep -F "package: name='com.shomer.messages' versionCode='14' versionName='0.2.5'" "$RUNNER_TEMP/r8-exact/badging.txt"
           if grep -F 'application-debuggable' "$RUNNER_TEMP/r8-exact/badging.txt"; then echo 'Production unexpectedly debuggable' >&2; exit 1; fi
           "$tools/aapt" dump badging "$RUNNER_TEMP/r8-exact/debug.apk" > "$RUNNER_TEMP/r8-exact/debug-badging.txt"
           grep -F "package: name='com.shomer.messages.debug'" "$RUNNER_TEMP/r8-exact/debug-badging.txt"
@@ -170,8 +170,8 @@ jobs:
       - name: Measure actual APK and DEX footprint against exact shipped baseline
         run: |
           set -euo pipefail
-          curl -fLsS --retry 3 -o "$RUNNER_TEMP/old.apk" https://github.com/Shomer-TCL/flip-messages/releases/download/v0.2.3/shomer-messages-0.2.3.apk
-          echo "62317b10ee0f510a69471286c02cd2afe6915921a1b84787a228b2989624f69a  $RUNNER_TEMP/old.apk" | sha256sum -c
+          curl -fLsS --retry 3 -o "$RUNNER_TEMP/old.apk" https://github.com/Shomer-TCL/flip-messages/releases/download/v0.2.4/shomer-messages-0.2.4.apk
+          echo "95cf98dc50a4bc5bd3dc7422a053451c749d7f3848466efb1639c962ec4a6cac  $RUNNER_TEMP/old.apk" | sha256sum -c
           tools="$ANDROID_HOME/build-tools/34.0.0"
           "$tools/aapt" dump badging "$RUNNER_TEMP/old.apk" > "$RUNNER_TEMP/r8-exact/old-badging.txt"
           for which in old-badging badging; do
@@ -180,16 +180,25 @@ jobs:
           diff -u "$RUNNER_TEMP/r8-exact/old-badging-policy.txt" "$RUNNER_TEMP/r8-exact/badging-policy.txt"
           "$tools/aapt" dump xmltree "$RUNNER_TEMP/old.apk" AndroidManifest.xml > "$RUNNER_TEMP/r8-exact/old-manifest.txt"
           "$tools/aapt" dump xmltree "$RUNNER_TEMP/r8-exact/release.apk" AndroidManifest.xml > "$RUNNER_TEMP/r8-exact/release-manifest.txt"
-          # Version code/name are the only permitted manifest changes.
+          # Verify the only source-manifest changes are the public SEND MIME filter.
           python3 - <<'PY'
-          import os,pathlib
+          import os,pathlib,subprocess,xml.etree.ElementTree as E
+          path="app/src/main/AndroidManifest.xml"
+          old=E.fromstring(subprocess.check_output(["git","show","34270f1911f99e75f4125f25ae33b187a8125a32:"+path]))
+          new=E.parse(path).getroot()
+          ns="{http://schemas.android.com/apk/res/android}"
+          activity=lambda root: next(a for a in root.find("application").findall("activity") if a.get(ns+"name")==".ui.ExternalComposeActivity")
+          filters=lambda act: [f for f in act.findall("intent-filter") if any(e.get(ns+"name")=="android.intent.action.SEND" for e in f.findall("action"))]
+          old_filter=next(f for f in filters(activity(old)) if len(f.findall("data"))==4)
+          new_filter=next(f for f in filters(activity(new)) if any(d.get(ns+"mimeType")=="*/*" for d in f.findall("data")))
+          for d in list(old_filter.findall("data")): old_filter.remove(d)
+          E.SubElement(old_filter,"data",{ns+"mimeType":"*/*"})
+          def canonical(node):
+              return node.tag, sorted(node.attrib.items()), tuple(canonical(c) for c in node)
+          assert canonical(old)==canonical(new), "Unexpected manifest change outside public SEND MIME filter"
           d=pathlib.Path(os.environ["RUNNER_TEMP"])/"r8-exact"
-          old=(d/"old-manifest.txt").read_text()
-          new=(d/"release-manifest.txt").read_text()
-          code='A: android:versionCode(0x0101021b)=(type 0x10)0xc'
-          name='A: android:versionName(0x0101021c)="0.2.3" (Raw: "0.2.3")'
-          assert old.count(code)==old.count(name)==1
-          assert old.replace(code,code[:-1]+"d").replace(name,name.replace("0.2.3","0.2.4"))==new, "Unexpected manifest change"
+          binary=(d/"release-manifest.txt").read_text()
+          assert "ExternalComposeActivity" in binary and '*/*' in binary
           PY
           python3 - <<'PY'
           import os,pathlib,zipfile,re,json
@@ -200,6 +209,8 @@ jobs:
                   dex=[i for i in z.infolist() if re.fullmatch(r"classes\d*[.]dex",i.filename)]
                   out[name]={"apk_bytes":p.stat().st_size,"dex_count":len(dex),"dex_bytes":sum(i.file_size for i in dex),"dex_compressed_bytes":sum(i.compress_size for i in dex)}
                   out[name]["library_profile_bytes"]=sum(i.file_size for i in z.infolist() if i.filename.startswith("assets/dexopt/"))
+          assert out["r8"]["dex_count"]==1, out
+          assert out["r8"]["apk_bytes"] < out["original"]["apk_bytes"] + 200_000, out
           (root/"r8-exact/footprint.json").write_text(json.dumps(out,indent=2));print(out)
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

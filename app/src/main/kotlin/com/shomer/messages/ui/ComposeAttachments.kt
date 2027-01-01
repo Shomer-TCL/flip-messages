@@ -19,65 +19,76 @@ internal object ComposeAttachments {
         file.takeIf { it.path.startsWith(parts.path + File.separator) && it.isFile }
     }.getOrNull()
 
-    suspend fun stage(context: Context, uri: Uri, current: List<Triple<String, String, String>>, external: Boolean = false):
-        Triple<String, String, String>? {
-        if (uri.scheme != "content" || (external && uri.authority?.startsWith(context.packageName) == true) ||
-            current.size >= AttachLimits.MAX_ITEMS) return null
+    enum class Failure { UNREADABLE, UNSUPPORTED, LIMIT }
+    data class Staged(val item: Triple<String, String, String>? = null, val failure: Failure? = null)
+    suspend fun stage(context: Context, uri: Uri, current: List<Triple<String, String, String>>,
+                      external: Boolean = false, localPicker: Boolean = false): Staged {
+        if (current.size >= AttachLimits.MAX_ITEMS) return Staged(failure = Failure.LIMIT)
+        // A raw path may only come from our own explicit in-app file browser.
+        // Never accept file:// from a foreign intent or picker result.
+        val local = if (localPicker && !external && uri.scheme == "file") runCatching {
+            @Suppress("DEPRECATION")
+            val root = android.os.Environment.getExternalStorageDirectory().canonicalFile
+            val file = File(uri.path ?: return Staged(failure = Failure.UNREADABLE)).canonicalFile
+            file.takeIf { it.path.startsWith(root.path + File.separator) && it.isFile && it.canRead() }
+        }.getOrNull() else null
+        if (local == null && (uri.scheme != "content" ||
+                (external && uri.authority?.startsWith(context.packageName) == true)))
+            return Staged(failure = Failure.UNREADABLE)
         // WithContext checks cancellation when switching back to main too, so keep
         // the temporary path outside this block and delete it on either failure path.
         var staging: File? = null
         return try {
             val result = withContext(Dispatchers.IO) {
                 val resolver = context.contentResolver
-                val mime = resolver.getType(uri)?.lowercase(java.util.Locale.ROOT)
-                    ?: android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(
-                        uri.lastPathSegment.orEmpty().substringAfterLast('.', "").lowercase(java.util.Locale.ROOT))
-                    ?: return@withContext null
-                if (!(mime.startsWith("image/") || mime.startsWith("video/") ||
-                        mime.startsWith("audio/") || mime in setOf("text/vcard", "text/x-vcard"))) return@withContext null
+                val display = local?.name ?: runCatching {
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                }.getOrNull() ?: uri.lastPathSegment
+                val suffix = DocumentAttachmentPolicy.extensionOf(display)
+                val map = android.webkit.MimeTypeMap.getSingleton()
+                val inferred = suffix?.let(map::getMimeTypeFromExtension)
+                val declared = if (local != null) null else resolver.getType(uri)
+                val mime = DocumentAttachmentPolicy.transport(declared, inferred)
+                    ?: return@withContext Staged(failure = Failure.UNSUPPORTED)
                 val dir = File(context.filesDir, "parts").apply { mkdirs() }
                 val stagedSize = current.sumOf { File(it.first).length() }.coerceAtLeast(0)
                 val available = AttachmentStagingBudget.available(stagedSize, dir.usableSpace)
-                if (available <= 0 || !AttachLimits.fits(context, current, mime, 0)) return@withContext null
+                if (available <= 0 || !AttachLimits.fits(context, current, mime, 0)) return@withContext Staged(failure = Failure.LIMIT)
                 val limit = if (mime.startsWith("video/") || (mime.startsWith("image/") && mime != "image/gif")) {
                     // Photos and videos can be compressed after staging.
                     available
                 } else {
                     // Other media is sent as-is. Bound its source read at the
                     // exact same carrier ceiling used to accept the finished file.
-                    var fits = 0L
-                    var tooLarge = available + 1
-                    while (tooLarge - fits > 1) {
-                        val mid = fits + (tooLarge - fits) / 2
-                        if (AttachLimits.fits(context, current, mime, mid)) fits = mid else tooLarge = mid
-                    }
-                    fits
+                    minOf(available, AttachLimits.fixedAllowance(context, current))
                 }
-                if (limit <= 0) return@withContext null
-                val ext = MimeExt.forMime(mime)
-                val display = runCatching {
-                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                        ?.use { if (it.moveToFirst()) it.getString(0) else null }
-                }.getOrNull()
-                val name = display?.substringBeforeLast('.')?.replace(Regex("[^A-Za-z0-9 _-]"), "")
-                    ?.trim()?.take(40)?.takeIf(String::isNotBlank)
+                if (limit <= 0) return@withContext Staged(failure = Failure.LIMIT)
+                val mapped = MimeExt.forMime(mime)
+                val ext = if (mime == DocumentAttachmentPolicy.BINARY || mapped == ".bin")
+                    suffix?.let { ".$it" } ?: mapped else mapped
+                val name = DocumentAttachmentPolicy.label(display, ext, current.map { it.third })
                 val out = File.createTempFile("attachment_", ext, dir)
                 staging = out
                 val job = currentCoroutineContext()
-                val size = resolver.openInputStream(uri)?.use { input ->
+                val size = (local?.inputStream() ?: resolver.openInputStream(uri))?.use { input ->
                     out.outputStream().use { copyWithinLimit(input, it, limit) { job.ensureActive() } }
                 } ?: 0
-                if (size <= 0 || !AttachLimits.fits(context, current, mime, size)) return@withContext null
-                Triple(out.absolutePath, mime, (name?.plus(ext) ?: out.name))
+                if (size <= 0) return@withContext Staged(failure = Failure.UNREADABLE)
+                if (!AttachLimits.fits(context, current, mime, size)) return@withContext Staged(failure = Failure.LIMIT)
+                Staged(item = Triple(out.absolutePath, mime, name))
             }
-            if (result == null) staging?.delete()
+            if (result.item == null) staging?.delete()
             result
         } catch (e: CancellationException) {
             staging?.delete()
             throw e
+        } catch (_: AttachmentLimitExceeded) {
+            staging?.delete()
+            Staged(failure = Failure.LIMIT)
         } catch (_: Exception) {
             staging?.delete()
-            null
+            Staged(failure = Failure.UNREADABLE)
         }
     }
 }
@@ -106,5 +117,26 @@ internal fun showDraftAttachmentActions(
             .setMessage(activity.getString(com.shomer.messages.R.string.remove_one_confirm, item.third))
             .setPositiveButton(com.shomer.messages.R.string.remove) { _, _ -> remove() }
             .setNegativeButton(android.R.string.cancel, null).show()
+    }
+}
+
+/** Report the actual failure categories instead of calling every rejected file too big. */
+internal class AttachmentFailures(private var limited: Int = 0) {
+    private var unreadable = 0
+    private var unsupported = 0
+    fun add(reason: ComposeAttachments.Failure?) {
+        when (reason) {
+            ComposeAttachments.Failure.LIMIT -> limited++
+            ComposeAttachments.Failure.UNSUPPORTED -> unsupported++
+            else -> unreadable++
+        }
+    }
+    fun show(context: Context) {
+        val messages = ArrayList<String>(3)
+        if (limited > 0) messages.add(context.getString(com.shomer.messages.R.string.attach_skipped, limited))
+        if (unreadable > 0) messages.add(context.getString(com.shomer.messages.R.string.attach_unreadable_count, unreadable))
+        if (unsupported > 0) messages.add(context.getString(com.shomer.messages.R.string.attach_unsupported_count, unsupported))
+        if (messages.isNotEmpty()) DsmsToast.makeText(context, messages.joinToString("\n"),
+            android.widget.Toast.LENGTH_LONG).show()
     }
 }

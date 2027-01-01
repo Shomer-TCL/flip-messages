@@ -98,44 +98,9 @@ object SystemMmsSender {
             try { req.subject = EncodedStringValue(subj) } catch (_: Exception) {}
         }
 
-        val body = PduBody()
-        var size = 0
-        var index = 0
-        if (text.isNotBlank()) {
-            // EMAIL EXPERIMENT (08-09 log: the one email that got through
-            // carried the text as an attached text_0.txt): the gateway names
-            // the email attachment after our Content-Location. Sending the
-            // text part WITHOUT a filename gives it nothing to attach-as,
-            // which is the best available lever for getting it inlined as
-            // the email body. Phone-to-phone sends keep the filename —
-            // handsets expect it.
-            // EMAIL EXPERIMENT round 3 (user's call): national From is the
-            // strongest lever found — test it WITH the extensionless part so
-            // one clean result answers both delivery AND body inlining. If
-            // this bounces, text_N.txt (the once-delivered shape) returns.
-            if (hasEmailRecipient) {
-                size += addPart(body, text.toByteArray(Charsets.UTF_8), "text/plain", "text_body")
-            } else {
-                size += addPart(body, text.toByteArray(Charsets.UTF_8), "text/plain", "text_$index.txt")
-            }
-            index++
-        }
-        for ((bytes, mime, name) in attachments) {
-            size += addPart(body, bytes, mime, name)
-            index++
-        }
-
-        // SMIL compatibility part, exactly as the engine does it
-        val out = ByteArrayOutputStream()
-        SmilXmlSerializer.serialize(SmilHelper.createSmilDocument(body), out)
-        val smil = PduPart().apply {
-            contentId = "smil".toByteArray()
-            contentLocation = "smil.xml".toByteArray()
-            contentType = ContentType.APP_SMIL.toByteArray()
-            data = out.toByteArray()
-        }
-        body.addPart(0, smil)
-
+        val body = buildBody(text, attachments, hasEmailRecipient)
+        val size = attachments.sumOf { it.first.size.toLong() } +
+            if (text.isNotBlank()) text.toByteArray(Charsets.UTF_8).size else 0
         if (hasEmailRecipient) {
             val partDesc = (0 until body.partsNum).joinToString(", ") { i ->
                 val pp = body.getPart(i)
@@ -239,6 +204,60 @@ object SystemMmsSender {
             throw IllegalStateException("MMS send no longer queued")
         }
         return telephonyId
+    }
+
+    /** Actual send-path PDU body, exercised without a carrier in Android QA. */
+    internal fun buildBody(text: String, attachments: List<Triple<ByteArray, String, String>>,
+                           hasEmailRecipient: Boolean): PduBody {
+        val body = PduBody()
+        val used = HashSet<String>()
+        if (text.isNotBlank()) {
+            // EMAIL EXPERIMENT (08-09 log: the one email that got through
+            // carried the text as an attached text_0.txt): the gateway names
+            // the email attachment after our Content-Location. Sending the
+            // text part WITHOUT a filename gives it nothing to attach-as,
+            // which is the best available lever for getting it inlined as
+            // the email body. Phone-to-phone sends keep the filename —
+            // handsets expect it.
+            // EMAIL EXPERIMENT round 3 (user's call): national From is the
+            // strongest lever found — test it WITH the extensionless part so
+            // one clean result answers both delivery AND body inlining. If
+            // this bounces, text_N.txt (the once-delivered shape) returns.
+            if (hasEmailRecipient) {
+                addPart(body, text.toByteArray(Charsets.UTF_8), "text/plain", "text_body")
+            } else {
+                addPart(body, text.toByteArray(Charsets.UTF_8), "text/plain", "text_0.txt")
+            }
+        }
+        for ((bytes, mime, original) in attachments) {
+            // Content-ID is the filename stem; avoid collisions with body, SMIL and
+            // other parts. Keep the supplied filename unchanged when it is safe.
+            val stem = original.substringBeforeLast('.', original)
+            val suffix = original.substringAfterLast('.', "").let { if (it.isNotEmpty() && it != original) ".$it" else "" }
+            val reserved = setOf("smil", "text_0", "text_body")
+            var name = original
+            var n = 2
+            while (name.substringBeforeLast('.', name).lowercase(java.util.Locale.ROOT) in reserved ||
+                !used.add(name.substringBeforeLast('.', name).lowercase(java.util.Locale.ROOT))) {
+                name = "$stem-${n++}$suffix"
+            }
+            val transported = if (mime.equals("text/plain", true) || mime.equals("text/html", true))
+                "application/octet-stream" else mime
+            addPart(body, bytes, transported, name)
+        }
+
+        // SMIL compatibility part, exactly as the engine does it
+        val out = ByteArrayOutputStream()
+        SmilXmlSerializer.serialize(SmilHelper.createSmilDocument(body), out)
+        val smil = PduPart().apply {
+            contentId = "smil".toByteArray()
+            contentLocation = "smil.xml".toByteArray()
+            contentType = ContentType.APP_SMIL.toByteArray()
+            data = out.toByteArray()
+        }
+        body.addPart(0, smil)
+
+        return body
     }
 
     private fun addPart(pb: PduBody, bytes: ByteArray, mime: String, name: String): Int {

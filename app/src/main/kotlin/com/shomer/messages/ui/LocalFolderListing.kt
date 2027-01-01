@@ -34,7 +34,8 @@ internal fun listLocalFolder(
     for (entry in entries) {
         checkActive()
         if (entry.isDirectory && !entry.name.startsWith(".") && allowed(entry)) directories.add(entry)
-        else if (entry.isFile && suffixes.any { entry.name.endsWith(it, ignoreCase = true) } &&
+        else if (entry.isFile && !entry.name.startsWith(".") &&
+            (suffixes.isEmpty() || suffixes.any { entry.name.endsWith(it, ignoreCase = true) }) &&
             allowed(entry)) files.add(entry)
     }
     return LocalFolderListing(parent, directories.sortedBy { it.name.lowercase() },

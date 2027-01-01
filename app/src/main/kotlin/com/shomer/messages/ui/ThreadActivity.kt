@@ -2647,8 +2647,9 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             } catch (_: Exception) {}
         }
         FileBrowserDialog.show(this,
-            listOf(".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".3gp", ".m4a", ".amr", ".mp3", ".ogg", ".vcf"),
-            { uri, _ -> deliverPicked(listOf(uri)) })
+            emptyList(),
+            { uri, _ -> stagePickedUris(listOf(uri), localPicker = true) },
+            boundary = android.os.Environment.getExternalStorageDirectory())
     }
 
     /** Hand in-app picks to the same code as a picker app's result. */
@@ -2730,17 +2731,23 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             val uris = ArrayList<android.net.Uri>()
             uris.addAll(InAppPickers.resultUris(this, data))
             if (uris.isEmpty()) return
-            val previous = stagingJob
-            stagingJob = lifecycleScope.launch {
-                previous?.join()
-                var skipped = (uris.size - 64).coerceAtLeast(0)
-                for (uri in uris.take(64).distinct()) {
-                    val item = ComposeAttachments.stage(this@ThreadActivity, uri, pendingAttachments.toList())
-                    if (item == null) skipped++ else addAttachment(item.first, item.second, item.third)
-                }
-                if (skipped > 0) DsmsToast.makeText(
-                    this@ThreadActivity, getString(R.string.attach_skipped, skipped), Toast.LENGTH_LONG).show()
+            stagePickedUris(uris)
+        }
+    }
+
+    private fun stagePickedUris(uris: List<android.net.Uri>, localPicker: Boolean = false) {
+        if (!draftEditable || submitting) return
+        val previous = stagingJob
+        stagingJob = lifecycleScope.launch {
+            previous?.join()
+            val failures = AttachmentFailures((uris.size - 64).coerceAtLeast(0))
+            for (uri in uris.take(64).distinct()) {
+                val result = ComposeAttachments.stage(this@ThreadActivity, uri, pendingAttachments.toList(),
+                    localPicker = localPicker)
+                val item = result.item
+                if (item == null) failures.add(result.failure) else addAttachment(item.first, item.second, item.third)
             }
+            failures.show(this@ThreadActivity)
         }
     }
 
@@ -3157,7 +3164,12 @@ class ThreadActivity : BaseActivity(), com.shomer.messages.ui.ChatBackground.Hos
             return
         }
         // vCards and other files: hand off to the system app for that type
-        val mime = if (part.isVCard()) "text/x-vcard" else part.mimeType
+        val mime = if (part.isVCard()) "text/x-vcard"
+            else if (part.mimeType == DocumentAttachmentPolicy.BINARY)
+                DocumentAttachmentPolicy.extensionOf(part.fileName)?.let {
+                    android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(it)
+                } ?: part.mimeType
+            else part.mimeType
         val openLabel = when {
             part.isVCard() -> getString(R.string.open_in_contacts)
             part.isAudio() -> getString(R.string.open_in_player)

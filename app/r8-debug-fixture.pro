@@ -821,3 +821,17 @@
 -keep,includedescriptorclasses interface org.jetbrains.annotations.Nullable {
 }
 # classes=182 members=451
+
+# File attachment fixture ABI; isolated to the optimized debug test build.
+-keep class com.shomer.messages.ui.ComposeAttachments { *; }
+-keep class com.shomer.messages.ui.ComposeAttachments$* { *; }
+-keep,includedescriptorclasses class com.klinker.android.send_message.SystemMmsSender {
+    com.google.android.mms.pdu_alt.PduBody buildBody*(java.lang.String,java.util.List,boolean);
+}
+-keep,includedescriptorclasses class com.shomer.messages.data.PartEntity {
+    java.lang.String getFileName();
+}
+
+-keep,includedescriptorclasses class androidx.core.content.FileProvider {
+    public static android.net.Uri getUriForFile(android.content.Context,java.lang.String,java.io.File);
+}
