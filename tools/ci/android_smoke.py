@@ -191,10 +191,14 @@ def document_share():
         return
     assert shell("pm", "path", "com.shomer.attachmentfixture").startswith("package:")
     start("-n", "com.shomer.attachmentfixture/.ShareActivity")
+    wait_until("real share recipient picker", lambda nodes: any("New number" in n.get("text", "") for n in nodes))
+    dpad_to("New number", first="DPAD_UP")
     wait_until("PDF staged in real external composer", lambda nodes:
         any("fixture.pdf" in n.get("text", "") for n in resource(nodes, "attachChip")))
     key("HOME")
     start("-n", "com.shomer.attachmentfixture/.ShareActivity", "--ez", "multiple", "true")
+    wait_until("real multiple-share recipient picker", lambda nodes: any("New number" in n.get("text", "") for n in nodes))
+    dpad_to("New number", first="DPAD_UP")
     wait_until("two documents staged via SEND_MULTIPLE", lambda nodes:
         any("2" in n.get("text", "") for n in resource(nodes, "attachChip")))
     root_emulator()

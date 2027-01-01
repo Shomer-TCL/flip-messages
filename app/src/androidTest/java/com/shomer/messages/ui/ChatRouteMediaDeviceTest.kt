@@ -53,7 +53,8 @@ class ChatRouteMediaDeviceTest {
                 staged.add(item)
                 assertEquals(mime, item.second)
                 assertEquals(source.name, item.third)
-                assertArrayEquals(source.readBytes(), File(item.first).readBytes())
+                assertArrayEquals(java.nio.file.Files.readAllBytes(source.toPath()),
+                    java.nio.file.Files.readAllBytes(File(item.first).toPath()))
                 assertNotNull("own private provider blocked on external share", ComposeAttachments.stage(ctx, uri, emptyList(), true).failure)
             }
             assertNotNull("raw external file URI rejected", ComposeAttachments.stage(ctx,
