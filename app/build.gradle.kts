@@ -20,11 +20,10 @@ val releaseStore = if (hasReleaseSigning) {
 
 // Research only: off by default; measures R8 independently of ART profile changes.
 val r8Experiment = providers.gradleProperty("SHOMER_R8_EXPERIMENT").map { it == "true" }.orElse(false).get()
-val r8InstrumentRelease = providers.gradleProperty("SHOMER_R8_INSTRUMENT_RELEASE").map { it == "true" }.orElse(false).get()
-require(!r8InstrumentRelease || r8Experiment) { "Release instrumentation requires the R8 experiment" }
+val r8InstrumentDebug = providers.gradleProperty("SHOMER_R8_INSTRUMENT_DEBUG").map { it == "true" }.orElse(false).get()
+require(!r8InstrumentDebug || r8Experiment) { "Optimized debug instrumentation requires the R8 experiment" }
 
 android {
-    if (r8InstrumentRelease) testBuildType = "release"
     namespace = "com.shomer.messages"
     compileSdk = 34
 
@@ -57,12 +56,17 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "r8-experiment.pro"
             )
-            signingConfig = if (r8InstrumentRelease && releaseStore == null)
-                signingConfigs.getByName("debug") // disposable CI only
-            else signingConfigs.findByName("release")
+            signingConfig = signingConfigs.findByName("release")
         }
         debug {
             applicationIdSuffix = ".debug"
+            isMinifyEnabled = r8InstrumentDebug
+            isShrinkResources = false
+            if (r8InstrumentDebug) proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "r8-experiment.pro",
+                "r8-debug-fixture.pro"
+            )
         }
     }
 
