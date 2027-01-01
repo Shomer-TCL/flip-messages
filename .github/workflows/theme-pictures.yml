@@ -25,7 +25,7 @@ jobs:
         run: |
           set -euo pipefail
           git merge-base --is-ancestor "$ARTIFACT_HEAD" "$GITHUB_SHA"
-          test "$(git diff --name-only "$ARTIFACT_HEAD" "$GITHUB_SHA")" = $'.github/workflows/theme-pictures.yml\ntools/perf/compare.py'
+          test "$(git diff --name-only "$ARTIFACT_HEAD" "$GITHUB_SHA")" = $'.github/workflows/theme-pictures.yml\ntools/perf/compare-runner.sh\ntools/perf/compare.py'
           prior=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN")
           jq -e --arg sha "$ARTIFACT_HEAD" '.head_sha==$sha and .status=="completed" and .path==".github/workflows/theme-pictures.yml"' <<< "$prior"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN/jobs?filter=all" | jq -e '[.jobs[]|select(.name=="build" and .conclusion=="success")]|length==1'
@@ -67,29 +67,7 @@ jobs:
           arch: x86_64
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -memory 2048
           disable-animations: true
-          script: |
-            # AOSP adbd may briefly restart right after boot. Require actual stable root.
-            test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
-            test "$(adb shell getprop ro.build.type | tr -d '\r')" = userdebug
-            last=''; steady=0
-            for i in $(seq 1 18); do
-              pid=$(adb shell pidof system_server 2>/dev/null | tr -d '\r' || true)
-              if [ -n "$pid" ] && [ "$pid" = "$last" ]; then steady=$((steady+1)); else steady=0; fi
-              last="$pid"
-              [ "$steady" -ge 5 ] && break
-              sleep 3
-            done
-            test "$steady" -ge 5
-            for i in $(seq 1 6); do
-              [ "$(adb shell id -u 2>/dev/null | tr -d '\r' || true)" = 0 ] && break
-              adb root || true
-              sleep 3
-              timeout 20 adb wait-for-device || true
-            done
-            test "$(adb shell id -u | tr -d '\r')" = 0
-            adb shell input keyevent KEYCODE_WAKEUP
-            adb shell wm dismiss-keyguard
-            python3 tools/perf/compare.py candidate/old.apk candidate/test.apk || { mkdir -p "$RUNNER_TEMP/profile-comparison"; adb logcat -d > "$RUNNER_TEMP/profile-comparison/failure-logcat.txt"; adb exec-out screencap -p > "$RUNNER_TEMP/profile-comparison/failure.png"; exit 1; }
+          script: bash tools/perf/compare-runner.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
