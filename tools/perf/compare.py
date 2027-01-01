@@ -27,6 +27,7 @@ def install(apk,profile,name):
         target=d/"base.apk";target.write_bytes(apk.read_bytes())
         md=dm(apk,name);(d/"base.dm").write_bytes(md.read_bytes())
         assert "Success" in s.adb("install-multiple",str(target),str(d/"base.dm"))
+        target.unlink();(d/"base.dm").unlink();d.rmdir()
     else: assert "Success" in s.adb("install",str(apk))
     s.shell("cmd","role","add-role-holder","android.app.role.SMS",P)
     for perm in ("READ_CONTACTS","READ_PHONE_STATE"):s.shell("pm","grant",P,"android.permission."+perm)
