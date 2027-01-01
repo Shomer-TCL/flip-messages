@@ -95,10 +95,15 @@ if [[ -n "${SHOMER_EXACT_RELEASE_APK:-}" ]]; then
   target_pkg="$SHOMER_TARGET_PACKAGE"
   apks=("$SHOMER_EXACT_RELEASE_APK")
   test -s "${apks[0]}"
-  if [[ "$shard" == native || "$shard" == incoming-mms || "$shard" == routes-media ]]; then
-    test -s "${SHOMER_EXACT_RELEASE_TEST_APK:?Release instrumentation requires exact companion test APK}"
-  fi
-  test_apk="${SHOMER_EXACT_RELEASE_TEST_APK:-}"
+  [[ "$shard" != native && "$shard" != incoming-mms && "$shard" != routes-media ]]
+  test_apk=""
+elif [[ -n "${SHOMER_R8_DEBUG_APK:-}" ]]; then
+  [[ "$shard" == native || "$shard" == incoming-mms || "$shard" == routes-media ]]
+  export SHOMER_TARGET_PACKAGE=com.shomer.messages.debug
+  target_pkg="$SHOMER_TARGET_PACKAGE"
+  apks=("$SHOMER_R8_DEBUG_APK")
+  test_apk="${SHOMER_R8_DEBUG_TEST_APK:?Optimized debug instrumentation requires matching test APK}"
+  test -s "${apks[0]}" && test -s "$test_apk"
 else
   target_pkg=com.shomer.messages.debug
   apks=(app/build/outputs/apk/debug/*.apk)
