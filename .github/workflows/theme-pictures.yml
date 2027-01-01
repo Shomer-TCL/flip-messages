@@ -91,7 +91,6 @@ jobs:
           name: raw-messages-r8-apks
           path: ${{ runner.temp }}/r8-exact
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: ${{ inputs.reuse_raw_run != '' }}
         with:
           persist-credentials: false
           fetch-depth: 0
