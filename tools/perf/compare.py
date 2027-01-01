@@ -1,0 +1,117 @@
+"""Measured exact-release A/B comparison; only on disposable Android 11 AOSP."""
+import hashlib, json, os, pathlib, re, statistics, subprocess, sys, time, zipfile
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/"ci"))
+import android_smoke as s
+s.PACKAGE="com.shomer.messages"
+P=s.PACKAGE
+OUT=pathlib.Path(os.environ["RUNNER_TEMP"])/"profile-comparison"
+OUT.mkdir(exist_ok=True)
+BASE=pathlib.Path(sys.argv[1]); CAND=pathlib.Path(sys.argv[2])
+assert hashlib.sha256(BASE.read_bytes()).hexdigest()=="62317b10ee0f510a69471286c02cd2afe6915921a1b84787a228b2989624f69a"
+assert s.shell("getprop","ro.kernel.qemu")=="1" and s.shell("getprop","ro.build.version.sdk")=="30"
+ACT=P+"/com.shomer.messages.ui.MainActivity"
+records=[]
+def dm(apk,name):
+    path=OUT/(name+".dm")
+    with zipfile.ZipFile(apk) as z, zipfile.ZipFile(path,"w",compression=zipfile.ZIP_DEFLATED) as w:
+        for src,dest in (("assets/dexopt/baseline.prof","primary.prof"),("assets/dexopt/baseline.profm","primary.profm")):
+            d=z.read(src); assert len(d)>0;w.writestr(dest,d)
+    return path
+
+def install(apk,profile,name):
+    subprocess.run(["adb","uninstall",P],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    if profile:
+        # install-multiple requires the dex metadata stem to match the APK stem.
+        d=OUT/name;d.mkdir(exist_ok=True)
+        target=d/"base.apk";target.write_bytes(apk.read_bytes())
+        md=dm(apk,name);(d/"base.dm").write_bytes(md.read_bytes())
+        assert "Success" in s.adb("install-multiple",str(target),str(d/"base.dm"))
+    else: assert "Success" in s.adb("install",str(apk))
+    s.shell("cmd","role","add-role-holder","android.app.role.SMS",P)
+    for perm in ("READ_CONTACTS","READ_PHONE_STATE"):s.shell("pm","grant",P,"android.permission."+perm)
+    s.shell("am","force-stop",P)
+    if profile:
+        # Both arms get their own packaged baseline profile installed in exactly
+        # the same way; never compare no-profile with speed-profile.
+        result=s.shell("am","broadcast","-a","androidx.profileinstaller.action.SKIP_FILE","-e","EXTRA_SKIP_FILE_OPERATION","WRITE_SKIP_FILE","-n",P+"/androidx.profileinstaller.ProfileInstallReceiver")
+        assert "result=10" in result,result
+        s.shell("am","force-stop",P)
+    dump=s.shell("dumpsys","package","dexopt")
+    match=re.search(r"(?ms)^\s*\["+re.escape(P)+r"\]\s*\n.*?(?=^\s*\[|\Z)",dump)
+    assert match, "missing package dexopt status"
+    status=match.group(0)
+    (OUT/(name+"-dexopt.txt")).write_text(status)
+    if profile:assert "status=speed-profile" in status,status
+    else:assert "status=speed-profile" not in status,status
+    return status
+
+def cold_launch():
+    s.shell("am","force-stop",P)
+    start=time.monotonic()
+    output=s.shell("am","start","-W","-n",ACT)
+    m=re.search(r"TotalTime:\s*(\d+)",output)
+    assert m and "Status: ok" in output,output
+    # Time to initial display (Android am) and coarse content readiness
+    # measured independently; accessibility dump time is included only in latter.
+    def ready():
+        if "SoftkeyConfigActivity" in s.resumed_activity():s.key("BACK")
+        nodes=s.screen_nodes()
+        return ".ui.MainActivity" in s.resumed_activity() and bool(s.resource(nodes,"convoList")) and "Opening Messages storage" not in s.on_screen()
+    s.wait_for("actual list content ready",ready,seconds=60)
+    return int(m.group(1)),int((time.monotonic()-start)*1000)
+
+def seed():
+    # clear stock SMS provider on rooted disposable emulator only; prevents
+    # carry-over from previous arm. New role app receives entirely synthetic fixture.
+    s.key("HOME")
+    for i in range(8):
+        n="20255501"+str(11+i%4)
+        body=f"ProfileSynthetic {i:02d}"
+        s.adb("emu","sms","send",n,body)
+        s.wait_for("seed provider row",lambda:body in s.shell("content","query","--uri","content://sms","--projection","body"),seconds=35)
+    s.open_list()
+    s.wait_for("fixture rendered",lambda:"ProfileSynthetic" in s.on_screen(),seconds=35)
+
+def pss():
+    dump=s.shell("dumpsys","meminfo",P)
+    m=re.search(r"TOTAL PSS:\s*(\d+)",dump)
+    if not m:m=re.search(r"(?m)^\s*TOTAL\s+(\d+)",dump)
+    return int(m.group(1)) if m else None
+
+def one(label,apk,profile,arm):
+    install(apk,profile,arm)
+    s.shell("content","delete","--uri","content://sms")
+    if not profile:
+        initial,ready=cold_launch()
+        records.append(dict(arm=label,mode="apk-only",iteration=1,initial_display_ms=initial,list_ready_wall_ms=ready))
+        return
+    seed()
+    for n in range(6):
+        initial,ready=cold_launch()
+        s.wait_for("list fixture retained",lambda:"ProfileSynthetic" in s.on_screen())
+        time.sleep(1)
+        rss=pss()
+        wait_start=time.monotonic()
+        s.dpad_to("0111")
+        s.wait_for("thread with fixture",lambda:".ui.ThreadActivity" in s.resumed_activity() and "ProfileSynthetic" in s.on_screen())
+        thread_wall=int((time.monotonic()-wait_start)*1000)
+        records.append(dict(arm=label,mode="speed-profile",block=arm,iteration=n+1,initial_display_ms=initial,list_ready_wall_ms=ready,thread_ready_wall_ms=thread_wall,pss_kib=rss))
+        print(records[-1],flush=True)
+    # Saved fixture / actual external composer functionality before uninstall.
+    s.draft_entry()
+    s.key("BACK")
+    s.open_list()
+
+s.shell("svc","data","disable");s.shell("svc","wifi","disable")
+s.shell("wm","size","240x320");s.shell("wm","density","160")
+s.hide_soft_keyboard()
+for label,apk,profile,arm in (("base",BASE,False,"base-apk-only"),("candidate",CAND,False,"candidate-apk-only"),
+    ("base",BASE,True,"A1"),("candidate",CAND,True,"B1"),("candidate",CAND,True,"B2"),("base",BASE,True,"A2")):
+    one(label,apk,profile,arm)
+    (OUT/"results.json").write_text(json.dumps(records,indent=2))
+summary={}
+for label in ("base","candidate"):
+    rows=[r for r in records if r["arm"]==label and r["mode"]=="speed-profile"]
+    summary[label]={k:statistics.median(r[k] for r in rows if r[k] is not None) for k in ("initial_display_ms","list_ready_wall_ms","thread_ready_wall_ms","pss_kib") if any(r[k] is not None for r in rows)}
+(OUT/"summary.json").write_text(json.dumps(summary,indent=2))
+print("Directional emulator medians (ABBA; UI dump wall time is coarse):",summary,flush=True)
