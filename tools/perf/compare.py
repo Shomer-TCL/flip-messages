@@ -12,6 +12,7 @@ assert hashlib.sha256(BASE.read_bytes()).hexdigest()=="62317b10ee0f510a69471286c
 assert s.shell("getprop","ro.kernel.qemu")=="1" and s.shell("getprop","ro.build.version.sdk")=="30"
 ACT=P+"/com.shomer.messages.ui.MainActivity"
 records=[]
+install_modes={}
 def dm(apk,name):
     path=OUT/(name+".dm")
     with zipfile.ZipFile(apk) as z, zipfile.ZipFile(path,"w",compression=zipfile.ZIP_DEFLATED) as w:
@@ -43,8 +44,25 @@ def install(apk,profile,name):
     assert match, "missing package dexopt status"
     status=match.group(0)
     (OUT/(name+"-dexopt.txt")).write_text(status)
+    mode=re.findall(r"\[status=([^\]]+)\]\s+\[reason=([^\]]+)\]",status)
+    assert len(mode)==1, status
+    compiler,reason=mode[0]
+    # APK-only is the ordinary package install path as shipped by the Store.
+    # Android 11 can report speed-profile even without an accompanying DM;
+    # the real reason and profile file sizes distinguish that case.
+    sizes={}
+    for kind,path in (("current",f"/data/misc/profiles/cur/0/{P}/primary.prof"),("reference",f"/data/misc/profiles/ref/{P}/primary.prof")):
+        sizes[kind]=s.shell("sh","-c",f"'if [ -e {path} ]; then stat -c %s {path}; else echo missing; fi'")
+        assert sizes[kind]=="missing" or sizes[kind].isdigit(),sizes
+    actual={"compiler":compiler,"reason":reason,"profile_bytes":sizes,"dm_supplied":profile}
+    install_modes[name]=actual
+    (OUT/"install-modes.json").write_text(json.dumps(install_modes,indent=2))
+    print(f"{name}: {actual}",flush=True)
+    comparable=next((v for k,v in install_modes.items() if k!=name and v["dm_supplied"]==profile),None)
+    if comparable:
+        assert (compiler,reason)==(comparable["compiler"],comparable["reason"]),(actual,comparable)
     if profile:
-        assert "status=speed-profile" in status,status
+        assert compiler=="speed-profile" and reason=="install-dm",status
         base_path=s.shell("pm","path",P).removeprefix("package:")
         ref=f"/data/misc/profiles/ref/{P}/primary.prof"
         assert s.shell("test","-s",ref)==""  # root, must exist and be nonempty
@@ -52,7 +70,7 @@ def install(apk,profile,name):
         original=filter_profile(dump.splitlines())
         (OUT/(name+"-installed-first-party.txt")).write_text("\n".join(original)+"\n")
         print(f"{name}: installed profile has {sum('->' in rule for rule in original)} first-party methods",flush=True)
-    else:assert "status=speed-profile" not in status,status
+    else:assert not reason.endswith("-dm"),status
     return status
 
 def cold_launch():
@@ -94,7 +112,7 @@ def one(label,apk,profile,arm):
     install(apk,profile,arm)
     if not profile:
         initial,ready=cold_launch()
-        records.append(dict(arm=label,mode="apk-only",iteration=1,initial_display_ms=initial,list_ready_wall_ms=ready))
+        records.append(dict(arm=label,mode="apk-only",iteration=1,initial_display_ms=initial,list_ready_wall_ms=ready,actual_install=install_modes[arm]))
         return
     seed()
     s.soft_key_bar("always")
