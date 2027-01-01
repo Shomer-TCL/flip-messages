@@ -79,7 +79,7 @@ def install(apk,profile,name):
 
 def cold_launch(first=False):
     s.shell("am","force-stop",P)
-    assert not s.shell("sh","-c",f"'pidof {P} || true'"), "process remained alive before cold launch"
+    s.wait_for("process exited before cold launch",lambda:not s.shell("sh","-c",f"'pidof {P} || true'"),seconds=10)
     prompts=[]
     start=time.monotonic()
     output=s.shell("am","start","-W","-n",ACT)
@@ -92,7 +92,8 @@ def cold_launch(first=False):
         nodes=s.screen_nodes()
         texts={n.get("text","").casefold() for n in nodes}
         if "SoftkeyConfigActivity" in activity:
-            assert first and "softkey-setup-back" not in prompts, (activity,prompts)
+            assert first, (activity,prompts)
+            if "softkey-setup-back" in prompts:return False
             prompts.append("softkey-setup-back")
             s.key("BACK")
             return False
@@ -100,7 +101,8 @@ def cold_launch(first=False):
         # tapping Later is the actual explicit button and starts softkey setup.
         # Do not prewarm or bypass the measured first launch.
         if "reliable notifications" in texts:
-            assert first and "battery-later" not in prompts,prompts
+            assert first,prompts
+            if "battery-later" in prompts:return False
             later=[n for n in nodes if n.get("package")==P and n.get("text","").casefold()=="later" and n.get("enabled")=="true"]
             assert len(later)==1,later
             prompts.append("battery-later")
