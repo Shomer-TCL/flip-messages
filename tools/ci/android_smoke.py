@@ -8,7 +8,8 @@ import json
 import time
 import xml.etree.ElementTree as ET
 
-PACKAGE = "com.shomer.messages.debug"
+PACKAGE = os.environ.get("SHOMER_TARGET_PACKAGE", "com.shomer.messages.debug")
+assert PACKAGE in ("com.shomer.messages", "com.shomer.messages.debug")
 DUMP_PATH = "/data/local/tmp/shomer-e2e.xml"
 SHOTS = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "shots")
 assert os.environ.get("ANDROID_SERIAL") == "emulator-5554"

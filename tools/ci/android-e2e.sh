@@ -89,8 +89,15 @@ python3 -c 'import os; assert os.path.getsize(os.environ["SHOMER_KEYBOARD_APK"])
 fi
 
 shopt -s nullglob
-apks=(app/build/outputs/apk/debug/*.apk)
-(( ${#apks[@]} == 1 ))
+if [[ -n "${SHOMER_EXACT_RELEASE_APK:-}" ]]; then
+  [[ "$shard" != native && "$shard" != incoming-mms && "$shard" != routes-media && -n "$shard" ]]
+  export SHOMER_TARGET_PACKAGE=com.shomer.messages
+  apks=("$SHOMER_EXACT_RELEASE_APK")
+  test -s "${apks[0]}"
+else
+  apks=(app/build/outputs/apk/debug/*.apk)
+  (( ${#apks[@]} == 1 ))
+fi
 adb shell svc data disable
 adb shell svc wifi disable
 adb install "${apks[0]}"
