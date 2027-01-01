@@ -97,6 +97,7 @@ def one(label,apk,profile,arm):
         records.append(dict(arm=label,mode="apk-only",iteration=1,initial_display_ms=initial,list_ready_wall_ms=ready))
         return
     seed()
+    s.soft_key_bar("always")
     for n in range(6):
         initial,ready=cold_launch()
         s.wait_for("list fixture retained",lambda:"ProfileSynthetic" in s.on_screen())
