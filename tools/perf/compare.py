@@ -10,6 +10,27 @@ OUT.mkdir(exist_ok=True)
 BASE=pathlib.Path(sys.argv[1]); CAND=pathlib.Path(sys.argv[2])
 assert hashlib.sha256(BASE.read_bytes()).hexdigest()=="62317b10ee0f510a69471286c02cd2afe6915921a1b84787a228b2989624f69a"
 assert s.shell("getprop","ro.kernel.qemu")=="1" and s.shell("getprop","ro.build.version.sdk")=="30"
+# Natural first launch uses the shipped old APK and exact test-signed candidate.
+# Controlled DM arms use the same throwaway certificate for both, with byte
+# equality for every non-signature APK member (including all DEX/profile inputs).
+def payload(path):
+    with zipfile.ZipFile(path) as z:
+        return {n:hashlib.sha256(z.read(n)).hexdigest() for n in z.namelist()
+                if not re.match(r"^META-INF/(?:MANIFEST[.]MF|[^/]+[.](?:SF|RSA|DSA|EC))$",n,re.I)}
+def signer(path):
+    tool=sorted(pathlib.Path(os.environ["ANDROID_HOME"],"build-tools").glob("*/apksigner"),
+                key=lambda x:tuple(map(int,re.findall(r"\d+",x.parent.name))))[-1]
+    out=subprocess.check_output([str(tool),"verify","--print-certs",str(path)],text=True)
+    cert=re.findall(r"certificate SHA-256 digest:\s*([a-fA-F0-9]+)",out)
+    assert len(cert)==1, out
+    return tool,cert[0].lower()
+OLD_DM=pathlib.Path(os.environ["RUNNER_TEMP"])/"old-dm-test.apk"
+tool,candidate_cert=signer(CAND)
+subprocess.run([str(tool),"sign","--ks",str(pathlib.Path(os.environ["RUNNER_TEMP"])/"temporary.jks"),
+                "--ks-pass","pass:throwaway","--out",str(OLD_DM),str(BASE)],check=True)
+assert payload(BASE)==payload(OLD_DM),"Old controlled APK payload differs"
+assert signer(OLD_DM)[1]==candidate_cert,"Controlled APK signers differ"
+print("Controlled DM old/candidate certificates match; old APK payload identical",flush=True)
 ACT=P+"/com.shomer.messages.ui.MainActivity"
 records=[]
 install_modes={}
@@ -64,7 +85,13 @@ def install(apk,profile,name):
     print(f"{name}: {actual}",flush=True)
     comparable=next((v for k,v in install_modes.items() if k!=name and v["dm_supplied"]==profile),None)
     if comparable:
-        assert (compiler,reason)==(comparable["compiler"],comparable["reason"]),(actual,comparable)
+        matched=(compiler,reason)==(comparable["compiler"],comparable["reason"])
+        if profile:
+            assert matched,(actual,comparable)
+        else:
+            actual["comparable_compiler"]=matched
+            (OUT/"install-modes.json").write_text(json.dumps(install_modes,indent=2))
+            if not matched:print("APK-only modes differ; natural observations are descriptive only, no speedup claim",flush=True)
     if profile:
         assert compiler=="speed-profile" and reason=="install-dm",status
         base_path=s.shell("pm","path",P).removeprefix("package:")
@@ -178,7 +205,7 @@ s.shell("svc","data","disable");s.shell("svc","wifi","disable")
 s.shell("wm","size","240x320");s.shell("wm","density","160")
 s.hide_soft_keyboard()
 for label,apk,profile,arm in (("base",BASE,False,"base-apk-only"),("candidate",CAND,False,"candidate-apk-only"),
-    ("base",BASE,True,"A1"),("candidate",CAND,True,"B1"),("candidate",CAND,True,"B2"),("base",BASE,True,"A2")):
+    ("base",OLD_DM,True,"A1"),("candidate",CAND,True,"B1"),("candidate",CAND,True,"B2"),("base",OLD_DM,True,"A2")):
     one(label,apk,profile,arm)
     (OUT/"results.json").write_text(json.dumps(records,indent=2))
 old_rules=set((OUT/"A1-installed-first-party.txt").read_text().splitlines())
@@ -188,5 +215,9 @@ summary={}
 for label in ("base","candidate"):
     rows=[r for r in records if r["arm"]==label and r["mode"]=="speed-profile"]
     summary[label]={k:statistics.median(r[k] for r in rows if r[k] is not None) for k in ("initial_display_ms","list_ready_wall_ms","thread_ready_wall_ms","pss_kib") if any(r[k] is not None for r in rows)}
+apk_only=[r for r in records if r["mode"]=="apk-only"]
+assert len(apk_only)==2
+summary["apk_only"]={"observations":apk_only,"comparable_compiler":install_modes["candidate-apk-only"]["comparable_compiler"],
+                     "interpretation":"Single natural first-launch observations; no speedup claim (different signing/possible compiler mode)."}
 (OUT/"summary.json").write_text(json.dumps(summary,indent=2))
 print("Directional emulator medians (ABBA; UI dump wall time is coarse):",summary,flush=True)
