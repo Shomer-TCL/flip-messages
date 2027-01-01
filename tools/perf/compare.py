@@ -2,6 +2,7 @@
 import hashlib, json, os, pathlib, re, statistics, subprocess, sys, time, zipfile
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/"ci"))
 import android_smoke as s
+from filter_profile import filter_profile
 s.PACKAGE="com.shomer.messages"
 P=s.PACKAGE
 OUT=pathlib.Path(os.environ["RUNNER_TEMP"])/"profile-comparison"
@@ -41,7 +42,15 @@ def install(apk,profile,name):
     assert match, "missing package dexopt status"
     status=match.group(0)
     (OUT/(name+"-dexopt.txt")).write_text(status)
-    if profile:assert "status=speed-profile" in status,status
+    if profile:
+        assert "status=speed-profile" in status,status
+        base_path=s.shell("pm","path",P).removeprefix("package:")
+        ref=f"/data/misc/profiles/ref/{P}/primary.prof"
+        assert s.shell("test","-s",ref)==""  # root, must exist and be nonempty
+        dump=s.shell("profman","--dump-classes-and-methods","--profile-file="+ref,"--apk="+base_path)
+        original=filter_profile(dump.splitlines())
+        (OUT/(name+"-installed-first-party.txt")).write_text("\n".join(original)+"\n")
+        print(f"{name}: installed profile has {sum('->' in rule for rule in original)} first-party methods",flush=True)
     else:assert "status=speed-profile" not in status,status
     return status
 
@@ -112,6 +121,9 @@ for label,apk,profile,arm in (("base",BASE,False,"base-apk-only"),("candidate",C
     ("base",BASE,True,"A1"),("candidate",CAND,True,"B1"),("candidate",CAND,True,"B2"),("base",BASE,True,"A2")):
     one(label,apk,profile,arm)
     (OUT/"results.json").write_text(json.dumps(records,indent=2))
+old_rules=set((OUT/"A1-installed-first-party.txt").read_text().splitlines())
+new_rules=set((OUT/"B1-installed-first-party.txt").read_text().splitlines())
+assert sum("->" in r for r in new_rules-old_rules)>=20,"No substantial measured first-party rules in installed candidate profile"
 summary={}
 for label in ("base","candidate"):
     rows=[r for r in records if r["arm"]==label and r["mode"]=="speed-profile"]
