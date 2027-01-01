@@ -25,33 +25,56 @@ jobs:
           restore-keys: |
             shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-android-e2e-android-11-
             shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-release-unsigned-release-apk-
-      - name: Build exact isolated R8 release and matching release instrumentation
+      - name: Build isolated R8 release and separate optimized debug instrumentation
         run: |
           set -euo pipefail
           test "$GITHUB_REF_NAME" = shulem-messages-r8-experiment
           test ! -e app/src/main/baseline-prof.txt
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
           sdkmanager 'platforms;android-34' 'platform-tools'
-          # No production signing environment or secret is supplied; exact
-          # release + matching test APK are signed with ephemeral Android debug key.
-          ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g -PSHOMER_R8_EXPERIMENT=true -PSHOMER_R8_INSTRUMENT_RELEASE=true :app:testDebugUnitTest :app:assembleRelease :app:assembleReleaseAndroidTest
+          # Production remains non-debuggable and unsigned; fake transport hook
+          # exists only in the separate optimized .debug variant.
+          ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g -PSHOMER_R8_EXPERIMENT=true -PSHOMER_R8_INSTRUMENT_DEBUG=true :app:testDebugUnitTest :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest
           mkdir -p "$RUNNER_TEMP/r8-exact"
-          cp app/build/outputs/apk/release/*.apk "$RUNNER_TEMP/r8-exact/release.apk"
-          cp app/build/outputs/apk/androidTest/release/*.apk "$RUNNER_TEMP/r8-exact/androidTest.apk"
+          cp app/build/outputs/apk/release/*.apk "$RUNNER_TEMP/r8-exact/unsigned.apk"
+          cp app/build/outputs/apk/debug/*.apk "$RUNNER_TEMP/r8-exact/debug.apk"
+          cp app/build/outputs/apk/androidTest/debug/*.apk "$RUNNER_TEMP/r8-exact/androidTest.apk"
           test -s app/build/outputs/mapping/release/mapping.txt
-          cp app/build/outputs/mapping/release/*.txt "$RUNNER_TEMP/r8-exact/"
+          test -s app/build/outputs/mapping/debug/mapping.txt
+          mkdir "$RUNNER_TEMP/r8-exact/release-mapping" "$RUNNER_TEMP/r8-exact/debug-mapping"
+          cp app/build/outputs/mapping/release/*.txt "$RUNNER_TEMP/r8-exact/release-mapping/"
+          cp app/build/outputs/mapping/debug/*.txt "$RUNNER_TEMP/r8-exact/debug-mapping/"
           cp -r app/build/test-results/testDebugUnitTest "$RUNNER_TEMP/r8-exact/unit-results"
           tools=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)
+          "$tools/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --key-pass pass:android --out "$RUNNER_TEMP/r8-exact/release.apk" "$RUNNER_TEMP/r8-exact/unsigned.apk"
           "$tools/aapt" dump badging "$RUNNER_TEMP/r8-exact/release.apk" > "$RUNNER_TEMP/r8-exact/badging.txt"
           grep -F "package: name='com.shomer.messages' versionCode='12' versionName='0.2.3'" "$RUNNER_TEMP/r8-exact/badging.txt"
           ! grep -F 'application-debuggable' "$RUNNER_TEMP/r8-exact/badging.txt"
+          "$tools/aapt" dump badging "$RUNNER_TEMP/r8-exact/debug.apk" > "$RUNNER_TEMP/r8-exact/debug-badging.txt"
+          grep -F "package: name='com.shomer.messages.debug'" "$RUNNER_TEMP/r8-exact/debug-badging.txt"
+          grep -F 'application-debuggable' "$RUNNER_TEMP/r8-exact/debug-badging.txt"
           "$tools/aapt" dump xmltree "$RUNNER_TEMP/r8-exact/androidTest.apk" AndroidManifest.xml > "$RUNNER_TEMP/r8-exact/androidTest-manifest.txt"
-          grep -F 'android:targetPackage' "$RUNNER_TEMP/r8-exact/androidTest-manifest.txt" | grep -F 'com.shomer.messages'
-          "$tools/apksigner" verify --print-certs "$RUNNER_TEMP/r8-exact/release.apk" | tee "$RUNNER_TEMP/r8-exact/release-cert.txt"
-          "$tools/apksigner" verify --print-certs "$RUNNER_TEMP/r8-exact/androidTest.apk" | tee "$RUNNER_TEMP/r8-exact/test-cert.txt"
-          test "$(grep 'certificate SHA-256 digest:' "$RUNNER_TEMP/r8-exact/release-cert.txt")" = "$(grep 'certificate SHA-256 digest:' "$RUNNER_TEMP/r8-exact/test-cert.txt")"
+          grep -F 'android:targetPackage' "$RUNNER_TEMP/r8-exact/androidTest-manifest.txt" | grep -F 'com.shomer.messages.debug'
+          for apk in release debug androidTest; do
+            "$tools/apksigner" verify --print-certs "$RUNNER_TEMP/r8-exact/$apk.apk" > "$RUNNER_TEMP/r8-exact/$apk-cert.txt"
+          done
+          test "$(grep 'certificate SHA-256 digest:' "$RUNNER_TEMP/r8-exact/debug-cert.txt")" = "$(grep 'certificate SHA-256 digest:' "$RUNNER_TEMP/r8-exact/androidTest-cert.txt")"
+          python3 - <<'PY'
+          import os,pathlib,zipfile,re
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])/"r8-exact"
+          def payload(p):
+              with zipfile.ZipFile(p) as z:
+                  return {n:z.read(n) for n in z.namelist() if not re.match(r"^META-INF/(?:MANIFEST[.]MF|[^/]+[.](?:SF|RSA|DSA|EC))$",n,re.I)}
+          assert payload(d/"unsigned.apk")==payload(d/"release.apk"),"Signing changed production payload"
+          def hook(p):
+              with zipfile.ZipFile(p) as z:
+                  return any(b"installForInstrumentation" in z.read(n) for n in z.namelist() if re.fullmatch(r"classes\d*[.]dex",n))
+          assert not hook(d/"release.apk"),"Debug fake carrier hook leaked into production"
+          assert hook(d/"debug.apk"),"Debug fixture hook removed"
+          print("Exact production APK payload verified, debug carrier hook isolated")
+          PY
           cd "$RUNNER_TEMP/r8-exact"
-          sha256sum release.apk androidTest.apk > apks.sha256
+          sha256sum unsigned.apk release.apk debug.apk androidTest.apk > apks.sha256
           printf '%s\n' "$GITHUB_SHA" > commit.txt
       - name: Measure actual APK and DEX footprint against exact shipped baseline
         run: |
@@ -75,7 +98,7 @@ jobs:
           path: ${{ runner.temp }}/r8-exact
           compression-level: 0
   android-11:
-    name: Exact R8 release / ${{ matrix.shard }}
+    name: R8 ${{ (matrix.shard == 'native' || matrix.shard == 'incoming-mms' || matrix.shard == 'routes-media') && 'optimized debug instrumentation' || 'exact production release' }} / ${{ matrix.shard }}
     runs-on: ubuntu-24.04
     needs: build
     timeout-minutes: 30
@@ -87,9 +110,6 @@ jobs:
     env:
       ANDROID_SERIAL: emulator-5554
       SHOMER_SMOKE_SHARD: ${{ matrix.shard }}
-      SHOMER_TARGET_PACKAGE: com.shomer.messages
-      SHOMER_EXACT_RELEASE_APK: candidate/release.apk
-      SHOMER_EXACT_RELEASE_TEST_APK: candidate/androidTest.apk
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -116,8 +136,20 @@ jobs:
         with:
           path: /usr/local/lib/android/sdk/system-images/android-30/default/x86_64
           key: shomer-android11-aosp-x86_64-v1-${{ runner.os }}-${{ runner.arch }}
-      - name: Exercise exact optimized release on disposable Android 11
-        run: bash tools/ci/android-e2e.sh
+      - name: Exercise exact production release OR separate optimized debug instrumentation
+        run: |
+          case "$SHOMER_SMOKE_SHARD" in
+            native|incoming-mms|routes-media)
+              export SHOMER_R8_DEBUG_APK=candidate/debug.apk
+              export SHOMER_R8_DEBUG_TEST_APK=candidate/androidTest.apk
+              echo "This instrumentation-only group uses the separate optimized .debug APK, not production."
+              ;;
+            *)
+              export SHOMER_EXACT_RELEASE_APK=candidate/release.apk
+              echo "This black-box group uses exact optimized production release payload."
+              ;;
+          esac
+          bash tools/ci/android-e2e.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -127,7 +159,7 @@ jobs:
             ${{ runner.temp }}/*.txt
           if-no-files-found: ignore
   exact-qa:
-    name: All exact optimized release QA groups
+    name: All 16 exact production release + 3 optimized debug instrumentation groups
     runs-on: ubuntu-24.04
     needs: [build, android-11]
     if: always()
