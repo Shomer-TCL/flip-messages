@@ -18,10 +18,8 @@ val releaseStore = if (hasReleaseSigning) {
     }
 } else null
 
-// Research only: off by default; measures R8 independently of ART profile changes.
-val r8Experiment = providers.gradleProperty("SHOMER_R8_EXPERIMENT").map { it == "true" }.orElse(false).get()
+// Production R8: measured code shrinking/optimization, names and resources retained.
 val r8InstrumentDebug = providers.gradleProperty("SHOMER_R8_INSTRUMENT_DEBUG").map { it == "true" }.orElse(false).get()
-require(!r8InstrumentDebug || r8Experiment) { "Optimized debug instrumentation requires the R8 experiment" }
 
 android {
     namespace = "com.shomer.messages"
@@ -31,8 +29,8 @@ android {
         applicationId = "com.shomer.messages"
         minSdk = 23
         targetSdk = 34
-        versionCode = 12
-        versionName = "0.2.3"
+        versionCode = 13
+        versionName = "0.2.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
     }
@@ -50,9 +48,9 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = r8Experiment
+            isMinifyEnabled = true
             isShrinkResources = false // isolate code optimization, no resource changes
-            if (r8Experiment) proguardFiles(
+            proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "r8-experiment.pro"
             )
