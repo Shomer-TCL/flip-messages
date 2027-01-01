@@ -1,77 +1,141 @@
-name: Theme pictures
-
-# Manual only: one look at the main screens in light and dark on an Android 11 emulator.
+name: Messages isolated R8 research (not a release)
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  pictures:
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 40
     steps:
-      - name: Put Android SDK command-line tools on PATH
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+          key: shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-android-e2e-android-11-${{ hashFiles('**/*.gradle.kts', '**/*.gradle', '**/gradle.properties', '**/*.versions.toml', '**/gradle.lockfile', 'gradle/**') }}
+          restore-keys: |
+            shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-android-e2e-android-11-
+            shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-release-unsigned-release-apk-
+      - name: Build exact isolated R8 release and matching release instrumentation
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = shulem-messages-r8-experiment
+          test ! -e app/src/main/baseline-prof.txt
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          sdkmanager 'platforms;android-34' 'platform-tools'
+          # No production signing environment or secret is supplied; exact
+          # release + matching test APK are signed with ephemeral Android debug key.
+          ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g -PSHOMER_R8_EXPERIMENT=true -PSHOMER_R8_INSTRUMENT_RELEASE=true :app:testDebugUnitTest :app:assembleRelease :app:assembleReleaseAndroidTest
+          mkdir -p "$RUNNER_TEMP/r8-exact"
+          cp app/build/outputs/apk/release/*.apk "$RUNNER_TEMP/r8-exact/release.apk"
+          cp app/build/outputs/apk/androidTest/release/*.apk "$RUNNER_TEMP/r8-exact/androidTest.apk"
+          test -s app/build/outputs/mapping/release/mapping.txt
+          cp app/build/outputs/mapping/release/*.txt "$RUNNER_TEMP/r8-exact/"
+          cp -r app/build/test-results/testDebugUnitTest "$RUNNER_TEMP/r8-exact/unit-results"
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)
+          "$tools/aapt" dump badging "$RUNNER_TEMP/r8-exact/release.apk" > "$RUNNER_TEMP/r8-exact/badging.txt"
+          grep -F "package: name='com.shomer.messages' versionCode='12' versionName='0.2.3'" "$RUNNER_TEMP/r8-exact/badging.txt"
+          ! grep -F 'application-debuggable' "$RUNNER_TEMP/r8-exact/badging.txt"
+          "$tools/aapt" dump xmltree "$RUNNER_TEMP/r8-exact/androidTest.apk" AndroidManifest.xml > "$RUNNER_TEMP/r8-exact/androidTest-manifest.txt"
+          grep -F 'android:targetPackage' "$RUNNER_TEMP/r8-exact/androidTest-manifest.txt" | grep -F 'com.shomer.messages'
+          "$tools/apksigner" verify --print-certs "$RUNNER_TEMP/r8-exact/release.apk" | tee "$RUNNER_TEMP/r8-exact/release-cert.txt"
+          "$tools/apksigner" verify --print-certs "$RUNNER_TEMP/r8-exact/androidTest.apk" | tee "$RUNNER_TEMP/r8-exact/test-cert.txt"
+          test "$(grep 'certificate SHA-256 digest:' "$RUNNER_TEMP/r8-exact/release-cert.txt")" = "$(grep 'certificate SHA-256 digest:' "$RUNNER_TEMP/r8-exact/test-cert.txt")"
+          cd "$RUNNER_TEMP/r8-exact"
+          sha256sum release.apk androidTest.apk > apks.sha256
+          printf '%s\n' "$GITHUB_SHA" > commit.txt
+      - name: Measure actual APK and DEX footprint against exact shipped baseline
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 3 -o "$RUNNER_TEMP/old.apk" https://github.com/Shomer-TCL/flip-messages/releases/download/v0.2.3/shomer-messages-0.2.3.apk
+          echo "62317b10ee0f510a69471286c02cd2afe6915921a1b84787a228b2989624f69a  $RUNNER_TEMP/old.apk" | sha256sum -c
+          python3 - <<'PY'
+          import os,pathlib,zipfile,re,json
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          out={}
+          for name,p in (("original",root/"old.apk"),("r8",root/"r8-exact/release.apk")):
+              with zipfile.ZipFile(p) as z:
+                  dex=[i for i in z.infolist() if re.fullmatch(r"classes\d*[.]dex",i.filename)]
+                  out[name]={"apk_bytes":p.stat().st_size,"dex_count":len(dex),"dex_bytes":sum(i.file_size for i in dex),"dex_compressed_bytes":sum(i.compress_size for i in dex)}
+                  out[name]["library_profile_bytes"]=sum(i.file_size for i in z.infolist() if i.filename.startswith("assets/dexopt/"))
+          (root/"r8-exact/footprint.json").write_text(json.dumps(out,indent=2));print(out)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: exact-messages-r8-research
+          path: ${{ runner.temp }}/r8-exact
+          compression-level: 0
+  android-11:
+    name: Exact R8 release / ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    needs: build
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 19
+      matrix:
+        shard: [native, auto-reply, launch, reopen, menu, hide, keys, password-initial, password-changes, password-lockout, keywords, schedules, whitelist-projection, whitelist-restoration, blacklist, backup, incoming-stress, incoming-mms, routes-media]
+    env:
+      ANDROID_SERIAL: emulator-5554
+      SHOMER_SMOKE_SHARD: ${{ matrix.shard }}
+      SHOMER_TARGET_PACKAGE: com.shomer.messages
+      SHOMER_EXACT_RELEASE_APK: candidate/release.apk
+      SHOMER_EXACT_RELEASE_TEST_APK: candidate/androidTest.apk
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Pin SDK and AVD paths
         run: |
           for d in "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator"; do
             printf '%s\n' "$d" >> "$GITHUB_PATH"
           done
           mkdir -p "$HOME/.android/avd"
           printf 'ANDROID_AVD_HOME=%s\n' "$HOME/.android/avd" >> "$GITHUB_ENV"
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          persist-credentials: false
-      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Restore Gradle and pinned Maven dependency caches
-        continue-on-error: true
-        id: shomer_dependencies
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.gradle/wrapper/dists
-            ~/.gradle/caches/modules-2/files-2.1
-            ~/.gradle/caches/modules-2/metadata-*
-            ~/.m2/repository/org/robolectric/android-all-instrumented
-          key: shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-theme-pictures-pictures-${{ hashFiles('**/*.gradle.kts', '**/*.gradle', '**/gradle.properties', '**/*.versions.toml', '**/gradle.lockfile', 'gradle/**', '.github/upstream-commit', 'patches/**', '.github/workflows/theme-pictures.yml') }}
-          restore-keys: |
-            shomer-deps-v2-${{ runner.os }}-${{ runner.arch }}-jdk17-gradle8.7-agp8.4.2-theme-pictures-pictures-
-      - name: Build the debug APK
+          name: exact-messages-r8-research
+          path: candidate
+      - name: Verify byte-identical release and matching instrumentation
         run: |
-          sdkmanager 'platforms;android-34' 'platform-tools'
-          ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g :app:assembleDebug
-      - name: Save dependency cache from trusted successful build
-        continue-on-error: true
-        if: github.event_name != 'pull_request' && steps.shomer_dependencies.outputs.cache-hit != 'true'
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.gradle/wrapper/dists
-            ~/.gradle/caches/modules-2/files-2.1
-            ~/.gradle/caches/modules-2/metadata-*
-            ~/.m2/repository/org/robolectric/android-all-instrumented
-          key: ${{ steps.shomer_dependencies.outputs.cache-primary-key }}
-      - name: Restore Android 11 system image (no device data)
-        continue-on-error: true
-        id: image_cache
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+          (cd candidate && sha256sum -c apks.sha256 && test "$(cat commit.txt)" = "$GITHUB_SHA")
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: /usr/local/lib/android/sdk/system-images/android-30/default/x86_64
           key: shomer-android11-aosp-x86_64-v1-${{ runner.os }}-${{ runner.arch }}
-      - name: Take the pictures
-        run: bash .github/theme/emulator.sh com.shomer.messages.debug app/build/outputs/apk/debug/*.apk "$RUNNER_TEMP/pics"
-      - name: Save Android 11 system image after successful photo test
-        continue-on-error: true
-        if: steps.image_cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: /usr/local/lib/android/sdk/system-images/android-30/default/x86_64
-          key: ${{ steps.image_cache.outputs.cache-primary-key }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: Exercise exact optimized release on disposable Android 11
+        run: bash tools/ci/android-e2e.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: theme-pictures
-          path: ${{ runner.temp }}/pics
+          name: r8-evidence-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/shots
+            ${{ runner.temp }}/*.txt
+          if-no-files-found: ignore
+  exact-qa:
+    name: All exact optimized release QA groups
+    runs-on: ubuntu-24.04
+    needs: [build, android-11]
+    if: always()
+    steps:
+      - name: Fail closed on any missing/failed group
+        env:
+          BUILD: ${{ needs.build.result }}
+          NATIVE: ${{ needs.android-11.result }}
+        run: |
+          test "$BUILD" = success
+          test "$NATIVE" = success
