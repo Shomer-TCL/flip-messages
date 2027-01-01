@@ -56,7 +56,7 @@ def cold_launch():
     def ready():
         if "SoftkeyConfigActivity" in s.resumed_activity():s.key("BACK")
         nodes=s.screen_nodes()
-        return ".ui.MainActivity" in s.resumed_activity() and bool(s.resource(nodes,"convoList")) and "Opening Messages storage" not in s.on_screen()
+        return ".ui.MainActivity" in s.resumed_activity() and bool(s.resource(nodes,"convoList")) and not any("Opening Messages storage" in n.get("text","") for n in nodes)
     s.wait_for("actual list content ready",ready,seconds=60)
     return int(m.group(1)),int((time.monotonic()-start)*1000)
 
@@ -79,8 +79,9 @@ def pss():
     return int(m.group(1)) if m else None
 
 def one(label,apk,profile,arm):
-    install(apk,profile,arm)
+    s.shell("am","force-stop",P)
     s.shell("content","delete","--uri","content://sms")
+    install(apk,profile,arm)
     if not profile:
         initial,ready=cold_launch()
         records.append(dict(arm=label,mode="apk-only",iteration=1,initial_display_ms=initial,list_ready_wall_ms=ready))
@@ -91,12 +92,14 @@ def one(label,apk,profile,arm):
         s.wait_for("list fixture retained",lambda:"ProfileSynthetic" in s.on_screen())
         time.sleep(1)
         rss=pss()
+        s.dpad_to("0111",press=False)
         wait_start=time.monotonic()
-        s.dpad_to("0111")
+        s.key("DPAD_CENTER")
         s.wait_for("thread with fixture",lambda:".ui.ThreadActivity" in s.resumed_activity() and "ProfileSynthetic" in s.on_screen())
         thread_wall=int((time.monotonic()-wait_start)*1000)
         records.append(dict(arm=label,mode="speed-profile",block=arm,iteration=n+1,initial_display_ms=initial,list_ready_wall_ms=ready,thread_ready_wall_ms=thread_wall,pss_kib=rss))
         print(records[-1],flush=True)
+        (OUT/"results.json").write_text(json.dumps(records,indent=2))
     # Saved fixture / actual external composer functionality before uninstall.
     s.draft_entry()
     s.key("BACK")
