@@ -9,6 +9,11 @@ def run():
     assert s.shell("getprop","ro.kernel.qemu")=="1"
     s.hide_soft_keyboard()
     s.become_the_sms_app()
+    # AOSP emulator reports touch phone. Match the existing hardware-keypad
+    # fixture used by the already verified native softkey group.
+    s.soft_key_bar("always")
+    s.open_list()
+    assert s.labels()==("Options","New msg"),s.labels()
     # Existing release's native delivery journey, through emulator modem only.
     s.key("HOME")
     for number, body in (("2025550111","ProfileSynthetic Alpha"),("2025550122","ProfileSynthetic Beta"),("2025550111","ProfileSynthetic Gamma")):
