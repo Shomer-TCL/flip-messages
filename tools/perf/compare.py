@@ -32,7 +32,11 @@ def install(apk,profile,name):
     else: assert "Success" in s.adb("install",str(apk))
     s.shell("cmd","role","add-role-holder","android.app.role.SMS",P)
     for perm in ("READ_CONTACTS","READ_PHONE_STATE"):s.shell("pm","grant",P,"android.permission."+perm)
+    # No Activity or ProfileInstaller broadcast is started on APK-only arms.
+    # Verify role grant through actual gate disappearance after measured launch.
     s.shell("am","force-stop",P)
+    if not profile:
+        s.shell("dumpsys","deviceidle","whitelist","-"+P)
     if profile:
         # Both arms get their own packaged baseline profile installed in exactly
         # the same way; never compare no-profile with speed-profile.
@@ -73,8 +77,10 @@ def install(apk,profile,name):
     else:assert not reason.endswith("-dm"),status
     return status
 
-def cold_launch():
+def cold_launch(first=False):
     s.shell("am","force-stop",P)
+    assert not s.shell("sh","-c",f"'pidof {P} || true'"), "process remained alive before cold launch"
+    prompts=[]
     start=time.monotonic()
     output=s.shell("am","start","-W","-n",ACT)
     m=re.search(r"TotalTime:\s*(\d+)",output)
@@ -82,11 +88,32 @@ def cold_launch():
     # Time to initial display (Android am) and coarse content readiness
     # measured independently; accessibility dump time is included only in latter.
     def ready():
-        if "SoftkeyConfigActivity" in s.resumed_activity():s.key("BACK")
+        activity=s.resumed_activity()
         nodes=s.screen_nodes()
-        return ".ui.MainActivity" in s.resumed_activity() and bool(s.resource(nodes,"convoList")) and not any("Opening Messages storage" in n.get("text","") for n in nodes)
-    s.wait_for("actual list content ready",ready,seconds=60)
-    return int(m.group(1)),int((time.monotonic()-start)*1000)
+        texts={n.get("text","").casefold() for n in nodes}
+        if "SoftkeyConfigActivity" in activity:
+            assert first and "softkey-setup-back" not in prompts, (activity,prompts)
+            prompts.append("softkey-setup-back")
+            s.key("BACK")
+            return False
+        # Source MainActivity.runOnboardingChain: battery dialog is noncancelable;
+        # tapping Later is the actual explicit button and starts softkey setup.
+        # Do not prewarm or bypass the measured first launch.
+        if "reliable notifications" in texts:
+            assert first and "battery-later" not in prompts,prompts
+            later=[n for n in nodes if n.get("package")==P and n.get("text","").casefold()=="later" and n.get("enabled")=="true"]
+            assert len(later)==1,later
+            prompts.append("battery-later")
+            s.tap(later[0])
+            return False
+        # Role and runtime permissions must already be granted by install().
+        # Fail if the real app still shows its default-SMS gate.
+        assert not s.resource(nodes,"gateButton"),"SMS role not granted: gate shown"
+        empty=[n for n in s.resource(nodes,"emptyLabel") if n.get("text")=="No conversations yet"]
+        visible=bool(s.resource(nodes,"convoList")) or (first and bool(empty))
+        return ".ui.MainActivity" in activity and visible and not any("Opening Messages storage" in n.get("text","") for n in nodes)
+    s.wait_for("actual list content ready",ready,seconds=90 if first else 60)
+    return int(m.group(1)),int((time.monotonic()-start)*1000),prompts
 
 def seed():
     # clear stock SMS provider on rooted disposable emulator only; prevents
@@ -111,13 +138,24 @@ def one(label,apk,profile,arm):
     s.shell("content","delete","--uri","content://sms")
     install(apk,profile,arm)
     if not profile:
-        initial,ready=cold_launch()
-        records.append(dict(arm=label,mode="apk-only",iteration=1,initial_display_ms=initial,list_ready_wall_ms=ready,actual_install=install_modes[arm]))
+        initial,ready,prompts=cold_launch(first=True)
+        item=dict(arm=label,mode="apk-only",iteration=1,initial_display_ms=initial,list_ready_wall_ms=ready,readiness_includes_onboarding=True,onboarding=prompts,actual_install=install_modes[arm])
+        records.append(item)
+        print(item,flush=True)
+        if label=="candidate":
+            assert prompts==records[0]["onboarding"],(prompts,records[0])
         return
-    seed()
+    # Match the existing native fixture and measured capture: grant role /
+    # battery exemption and complete onboarding BEFORE steady-state timings.
+    # ProfileInstaller already skipped and verified on these matched DM arms.
+    s.become_the_sms_app()
     s.soft_key_bar("always")
+    s.open_list()
+    assert s.labels()==("Options","New msg"),s.labels()
+    seed()
     for n in range(6):
-        initial,ready=cold_launch()
+        initial,ready,prompts=cold_launch()
+        assert not prompts
         s.wait_for("list fixture retained",lambda:"ProfileSynthetic" in s.on_screen())
         time.sleep(1)
         rss=pss()
