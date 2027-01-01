@@ -28,6 +28,7 @@ jobs:
       - name: Build exact profile-only release and unit tests
         run: |
           test -s app/src/main/baseline-prof.txt
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
           sdkmanager 'platforms;android-34' 'platform-tools'
           ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx3g :app:testDebugUnitTest :app:assembleRelease
           mkdir -p "$RUNNER_TEMP/candidate"
