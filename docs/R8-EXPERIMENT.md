@@ -73,3 +73,46 @@ separate APK-only initial launch). Measure exact APK/DEX footprint,
 initial display, thread/search readiness, own process PSS, and repeated
 warm/cold opens. Emulator results directional, physical TCL acceptance
 required. No ROM settings modified.
+
+
+## 0.2.4 production candidate (after measured result)
+The 0.2.3 isolated R8 experiment (`f28c391429b1f51903681c3b52a47f8519a2b21b`)
+passed all sixteen exact non-debuggable APK black-box Android groups.
+The matched speed-profile APK+DM comparison (run 53184876038, 12 cold
+runs per arm) measured list PSS 45,487.5→35,015 KiB, thread PSS
+49,434.5→38,729 KiB and median initial display 326→307.5 ms.
+These are emulator measurements, not physical TCL guarantees.
+APK size fell 8,403,518→4,405,700 and DEX 15,885,676→4,283,708 bytes.
+The final candidate remains profile-only-library as before; no first-party
+profile, no obfuscation, no resource shrinking, no logic/permission changes.
+Release R8 is now default; ordinary developer debug is unchanged.
+
+Three external optimized-debug instrumentation groups previously failed on
+separate-APK test-only ABI references. The debug-only fixture rules now
+retain the audited externally referenced DEX ABI, not production code.
+Derivation inputs were the verified artifact 18419376802 from run
+53183193248 (archive SHA256
+874e86a4caeaa67dafd28e7e4f630dc8ef1e6f4bbf1b6246f58abfa2ad90b880),
+specifically androidTest.apk, old-original.apk and debug.apk.
+Read DEX string/type/proto/method/field/class tables and actual class-data
+declarations; exclude definitions belonging to the test APK itself.
+For each referenced application/library type, member and field, retain
+its symbolic owner and matching declaration obtained through ancestors.
+Resolve internal Kotlin debug names against matching unoptimized release
+names; retain test callback declarations on superclass/interfaces and
+matching generated Room DAO and AppDb implementations. Keep exact
+signatures and descriptor classes; do not issue app-wide or production
+keep rules. This retains 182 external owners and 451 exact member signatures
+(including duplicate inherited symbolic references). A symbolic declaration
+may be inherited and need not exist directly in its named class.
+The test-only carrier interfaces remain preserved. Optimized-debug
+instrumentation is explicitly not a production performance measurement.
+
+Run the branch-scoped exact-production workflow (theme-pictures.yml)
+with no prior-run input to build and retain final unsigned production APK,
+optimized debug APK and matching AndroidTest APK once. Audit release
+version, manifest (only version fields may differ), permissions, exact
+payload, optimizer reports and debug-hook isolation, then require all 19
+native groups. No release unless every group passes. The regular Android
+end-to-end workflow remains unchanged. User-facing Store notes should only
+describe lighter/faster Messages and not include developer test details.
