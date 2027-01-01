@@ -81,6 +81,15 @@ jobs:
           set -euo pipefail
           curl -fLsS --retry 3 -o "$RUNNER_TEMP/old.apk" https://github.com/Shomer-TCL/flip-messages/releases/download/v0.2.3/shomer-messages-0.2.3.apk
           echo "62317b10ee0f510a69471286c02cd2afe6915921a1b84787a228b2989624f69a  $RUNNER_TEMP/old.apk" | sha256sum -c
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)
+          "$tools/aapt" dump badging "$RUNNER_TEMP/old.apk" > "$RUNNER_TEMP/r8-exact/old-badging.txt"
+          for which in old-badging badging; do
+            grep -E '^(uses-permission|uses-feature|sdkVersion|targetSdkVersion)' "$RUNNER_TEMP/r8-exact/$which.txt" | sort > "$RUNNER_TEMP/r8-exact/$which-policy.txt"
+          done
+          diff -u "$RUNNER_TEMP/r8-exact/old-badging-policy.txt" "$RUNNER_TEMP/r8-exact/badging-policy.txt"
+          "$tools/aapt" dump xmltree "$RUNNER_TEMP/old.apk" AndroidManifest.xml > "$RUNNER_TEMP/r8-exact/old-manifest.txt"
+          "$tools/aapt" dump xmltree "$RUNNER_TEMP/r8-exact/release.apk" AndroidManifest.xml > "$RUNNER_TEMP/r8-exact/release-manifest.txt"
+          diff -u "$RUNNER_TEMP/r8-exact/old-manifest.txt" "$RUNNER_TEMP/r8-exact/release-manifest.txt"
           python3 - <<'PY'
           import os,pathlib,zipfile,re,json
           root=pathlib.Path(os.environ["RUNNER_TEMP"])
